@@ -699,15 +699,15 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16ToutRowK(const __grid_consta
 #endif
 
 template <int CC, bool CL2>
-static cudaError_t launchToutRowOne(int sms, const ParamsTout16& pt, cudaStream_t stream) {
+static cudaError_t launchToutRowOne(int dev, int sms, const ParamsTout16& pt, cudaStream_t stream) {
   constexpr size_t sm = (size_t)LayTG16<CC>::SMEM;
   const int pairTiles = (pt.totalTiles + 1) / 2;
   if constexpr (CL2) {
-    static LF_TLS bool readyCl = false;
-    if (!readyCl) {
+    static LF_TLS int readyDev = -1;
+    if (readyDev != dev) {
       cudaError_t e = cudaFuncSetAttribute((ginw90F16ToutRowK<CC, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
       if (e != cudaSuccess) return e;
-      readyCl = true;
+      readyDev = dev;
     }
     const int clTiles = (pairTiles + 1) / 2;
     const unsigned grid = (unsigned)std::min(clTiles * 2, sms & ~1);
@@ -720,11 +720,11 @@ static cudaError_t launchToutRowOne(int sms, const ParamsTout16& pt, cudaStream_
     cfg.attrs = attr; cfg.numAttrs = 1;
     return cudaLaunchKernelEx(&cfg, (ginw90F16ToutRowK<CC, true>), pt);
   } else {
-    static LF_TLS bool ready = false;
-    if (!ready) {
+    static LF_TLS int readyDev = -1;
+    if (readyDev != dev) {
       cudaError_t e = cudaFuncSetAttribute((ginw90F16ToutRowK<CC, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
       if (e != cudaSuccess) return e;
-      ready = true;
+      readyDev = dev;
     }
     const unsigned grid = (unsigned)std::min(pairTiles, sms);
     ginw90F16ToutRowK<CC, false><<<grid, NTHR, sm, stream>>>(pt);
@@ -734,12 +734,13 @@ static cudaError_t launchToutRowOne(int sms, const ParamsTout16& pt, cudaStream_
 
 cudaError_t launchF16ToutGinTU(int C, int sms, const ParamsTout16& pt, cudaStream_t stream) {
   bool clOk = false;
-  cudaError_t e = clusterLaunchOk(clOk);
+  int dev = -1;
+  cudaError_t e = clusterLaunchOk(clOk, dev);
   if (e != cudaSuccess) return e;
   const int pairTiles = (pt.totalTiles + 1) / 2;
   const bool useCl2 = clOk && pairTiles >= 2;
   if (C == 320) {
-    return useCl2 ? launchToutRowOne<320, true>(sms, pt, stream) : launchToutRowOne<320, false>(sms, pt, stream);
+    return useCl2 ? launchToutRowOne<320, true>(dev, sms, pt, stream) : launchToutRowOne<320, false>(dev, sms, pt, stream);
   }
   fprintf(stderr, "ginw90::launchF16ToutGinTU: unsupported width C=%d\n", C);
   return cudaErrorInvalidValue;

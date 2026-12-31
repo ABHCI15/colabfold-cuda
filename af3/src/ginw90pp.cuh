@@ -778,10 +778,11 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
 #endif
 }
 
-static cudaError_t clusterLaunchOk(bool& ok) {
+// Share the ordinal with the launcher. Both cluster support and each kernel's
+// dynamic shared memory opt-in belong to the active device.
+static cudaError_t clusterLaunchOk(bool& ok, int& dev) {
   static LF_TLS int cached = -1;
   static LF_TLS int cachedDev = -1;
-  int dev = 0;
   cudaError_t e = cudaGetDevice(&dev);
   if (e != cudaSuccess) return e;
   if (cached < 0 || cachedDev != dev) {
@@ -796,14 +797,14 @@ static cudaError_t clusterLaunchOk(bool& ok) {
 }
 
 template <int CC, bool HACC, bool CL2>
-static cudaError_t launchRS128One(int sms, const Params& p, cudaStream_t stream) {
+static cudaError_t launchRS128One(int dev, int sms, const Params& p, cudaStream_t stream) {
   constexpr size_t sm = (size_t)LayRSH<CC>::SMEM;
   if constexpr (CL2) {
-    static LF_TLS bool readyCl = false;
-    if (!readyCl) {
+    static LF_TLS int readyDev = -1;
+    if (readyDev != dev) {
       cudaError_t e = cudaFuncSetAttribute((ginw90F16RS128K<CC, HACC, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
       if (e != cudaSuccess) return e;
-      readyCl = true;
+      readyDev = dev;
     }
     const int clTiles = (p.tiles + 1) / 2;
     const unsigned grid = (unsigned)std::min(clTiles * 2, sms & ~1);
@@ -816,11 +817,11 @@ static cudaError_t launchRS128One(int sms, const Params& p, cudaStream_t stream)
     cfg.attrs = attr; cfg.numAttrs = 1;
     return cudaLaunchKernelEx(&cfg, (ginw90F16RS128K<CC, HACC, true>), p);
   } else {
-    static LF_TLS bool ready = false;
-    if (!ready) {
+    static LF_TLS int readyDev = -1;
+    if (readyDev != dev) {
       cudaError_t e = cudaFuncSetAttribute((ginw90F16RS128K<CC, HACC, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
       if (e != cudaSuccess) return e;
-      ready = true;
+      readyDev = dev;
     }
     const unsigned grid = (unsigned)std::min(p.tiles, sms);
     ginw90F16RS128K<CC, HACC, false><<<grid, NTHR, sm, stream>>>(p);
@@ -832,15 +833,16 @@ cudaError_t launchF16RS128TU(int C, bool hacc, int sms, const Params& p, cudaStr
 #if LF_GINW16_RS320
   if (C == 320 && (!hacc || LF_GINW16_RS320_HACC)) {
     bool clOk320 = false;
-    cudaError_t e = clusterLaunchOk(clOk320);
+    int dev = -1;
+    cudaError_t e = clusterLaunchOk(clOk320, dev);
     if (e != cudaSuccess) return e;
     if (!hacc) {
-      return (clOk320 && p.tiles >= 2) ? launchRS128One<320, false, true>(sms, p, stream)
-                                       : launchRS128One<320, false, false>(sms, p, stream);
+      return (clOk320 && p.tiles >= 2) ? launchRS128One<320, false, true>(dev, sms, p, stream)
+                                       : launchRS128One<320, false, false>(dev, sms, p, stream);
     }
 #if LF_GINW16_RS320_HACC
-    return (clOk320 && p.tiles >= 2) ? launchRS128One<320, true, true>(sms, p, stream)
-                                     : launchRS128One<320, true, false>(sms, p, stream);
+    return (clOk320 && p.tiles >= 2) ? launchRS128One<320, true, true>(dev, sms, p, stream)
+                                     : launchRS128One<320, true, false>(dev, sms, p, stream);
 #endif
   }
 #endif
@@ -849,13 +851,17 @@ cudaError_t launchF16RS128TU(int C, bool hacc, int sms, const Params& p, cudaStr
     return cudaErrorInvalidValue;
   }
   if (hacc) {
-    return launchRS128One<384, true, false>(sms, p, stream);
+    int dev = -1;
+    cudaError_t e = cudaGetDevice(&dev);
+    if (e != cudaSuccess) return e;
+    return launchRS128One<384, true, false>(dev, sms, p, stream);
   }
   bool clOk = false;
-  cudaError_t e = clusterLaunchOk(clOk);
+  int dev = -1;
+  cudaError_t e = clusterLaunchOk(clOk, dev);
   if (e != cudaSuccess) return e;
-  return (clOk && p.tiles >= 2) ? launchRS128One<384, false, true>(sms, p, stream)
-                                : launchRS128One<384, false, false>(sms, p, stream);
+  return (clOk && p.tiles >= 2) ? launchRS128One<384, false, true>(dev, sms, p, stream)
+                                : launchRS128One<384, false, false>(dev, sms, p, stream);
 }
 
 #if LF_GOUT16_GIN_WIDE
@@ -1482,14 +1488,14 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128RowK(const __grid_const
 }
 
 template <int CC, bool CL2>
-static cudaError_t launchRS128RowOne(int sms, const ParamsRow16& p, cudaStream_t stream) {
+static cudaError_t launchRS128RowOne(int dev, int sms, const ParamsRow16& p, cudaStream_t stream) {
   constexpr size_t sm = (size_t)LayRSH<CC>::SMEM;
   if constexpr (CL2) {
-    static LF_TLS bool readyCl = false;
-    if (!readyCl) {
+    static LF_TLS int readyDev = -1;
+    if (readyDev != dev) {
       cudaError_t e = cudaFuncSetAttribute((ginw90F16RS128RowK<CC, true>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
       if (e != cudaSuccess) return e;
-      readyCl = true;
+      readyDev = dev;
     }
     const int clTiles = (p.g.tiles + 1) / 2;
     const unsigned grid = (unsigned)std::min(clTiles * 2, sms & ~1);
@@ -1502,11 +1508,11 @@ static cudaError_t launchRS128RowOne(int sms, const ParamsRow16& p, cudaStream_t
     cfg.attrs = attr; cfg.numAttrs = 1;
     return cudaLaunchKernelEx(&cfg, (ginw90F16RS128RowK<CC, true>), p);
   } else {
-    static LF_TLS bool ready = false;
-    if (!ready) {
+    static LF_TLS int readyDev = -1;
+    if (readyDev != dev) {
       cudaError_t e = cudaFuncSetAttribute((ginw90F16RS128RowK<CC, false>), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
       if (e != cudaSuccess) return e;
-      ready = true;
+      readyDev = dev;
     }
     const unsigned grid = (unsigned)std::min(p.g.tiles, sms);
     ginw90F16RS128RowK<CC, false><<<grid, NTHR, sm, stream>>>(p);
@@ -1522,14 +1528,15 @@ void launchPackWoutRow16TU(const half* Wout, half* outWout, int C, cudaStream_t 
 
 cudaError_t launchF16RS128RowTU(int C, int sms, const ParamsRow16& p, cudaStream_t stream) {
   bool clOk = false;
-  cudaError_t e = clusterLaunchOk(clOk);
+  int dev = -1;
+  cudaError_t e = clusterLaunchOk(clOk, dev);
   if (e != cudaSuccess) return e;
   const bool useCl2 = clOk && p.g.tiles >= 2;
   if (C == 320) {
-    return useCl2 ? launchRS128RowOne<320, true>(sms, p, stream) : launchRS128RowOne<320, false>(sms, p, stream);
+    return useCl2 ? launchRS128RowOne<320, true>(dev, sms, p, stream) : launchRS128RowOne<320, false>(dev, sms, p, stream);
   }
   if (C == 384) {
-    return useCl2 ? launchRS128RowOne<384, true>(sms, p, stream) : launchRS128RowOne<384, false>(sms, p, stream);
+    return useCl2 ? launchRS128RowOne<384, true>(dev, sms, p, stream) : launchRS128RowOne<384, false>(dev, sms, p, stream);
   }
   fprintf(stderr, "ginw90::launchF16RS128RowTU: unsupported width C=%d\n", C);
   return cudaErrorInvalidValue;
