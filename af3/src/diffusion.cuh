@@ -7485,6 +7485,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
     const bool rope = M.flag("trunk.dialect.seqIndexRope");
     const bool blk16 = std::is_same_v<T, half> && !tok && !shardedQ && C == 768 && diffBlk16Active();
     bool useO8 = false, useO8Lt = false, qkvOnly = false, tokNoGateOk = false;
+#if LF_CHAI_QKV_NOGATE_SM80 && LF_DIFF_ATTN80 && defined(LF_AF3_MAIN_TU) && !defined(LF_EF2_BUILD)
+    bool sm80NoGateOk = false;
+#endif
     if constexpr (std::is_same_v<T, half>) {
       const bool on = fp8Denoiser() && true && true
                              && true;
@@ -7531,6 +7534,49 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                                          lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD,
                                          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD);
       if (tokNoGateOk) qkvOnly = true;
+#endif
+#if LF_CHAI_QKV_NOGATE_SM80 && LF_DIFF_ATTN80 && defined(LF_AF3_MAIN_TU) && !defined(LF_EF2_BUILD)
+      if (!qkvOnly && ADA_RAW && !tok && !shardedQ && MASK_ALL_ONES && !FLASH_QHI && !flashRegStaged() &&
+          !kqNorm && !rope && !blk16 && !fp8Denoiser() && !diffE8Lt() && !useO8 && !useO8Lt &&
+          !tc.biasIsE8 && !tc.pn16 && !useDiffI8 &&
+#if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
+          !useRht64 &&
+#endif
+#if LF_DIFF_QKV_MC_I8 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90)
+          !mcQkvSlab &&
+#endif
+#if LF_DIFF16_ANY_SM80
+          !useDiff16Qkv &&
+#endif
+#if LF_DIFF_BG80_V4
+          !tc.diffBg80V4On && !tc.diffBg80V4Used &&
+#endif
+#if LF_DIFF_BG80
+          !tc.diffBg80On && !tc.diffBg80Used &&
+#endif
+#if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
+          !(sparseAllowed() && DC_ROOM_OK && diffcluster80::eligible(ccOf(), n, heads, D)) &&
+#endif
+#if LF_DIFFLSE16
+          !(tc.diffLse16On && difflse16::ON && sparseAllowed()) &&
+#endif
+#if LF_DIFF_ATTN80_PVI8 && defined(LF_AF3_MAIN_TU)
+          !(tc.pvI8On && diffPvI8Allowed() && lfmath::allowApprox() && haccAllowed() &&
+            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && diffattn80_pvi8::eligible(ccOf(), n, heads, D)) &&
+#endif
+#if LF_DIFF_BSTORE80
+          !(tc.biasHasI8 && lfmath::allowApprox() && n >= LF_DIFF_BSTORE80_MIN_N) &&
+#endif
+#if LF_DIFF_ATTN80_BK32
+          !(LF_FA2_A16 && n <= 2400 && haccAllowed() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD) &&
+#endif
+          b < (int)tc.biasHalf.size() && tc.biasHalf[b] &&
+          D == 48 && C == 768 && Wd == 768 && (tc.stride & 7) == 0 && krows >= 64 && grows >= 64 &&
+          !(NS == 1 && n <= 192) &&
+          diffattn80::canRunQkvOnly(qkvg, tc.biasHalf[b], tc.stride, o, n, heads, NS, Wopt(B + ".qBias"))) {
+        sm80NoGateOk = true;
+        qkvOnly = true;
+      }
 #endif
 #if LF_CHAI_DIFF_SM12 && LF_FG2R48_L2_SM12 && LF_DT_F16_SM12 && defined(LF_AF3_MAIN_TU) && defined(LF_FL90) && !defined(LF_EF2_BUILD)
       if (!qkvOnly && chaiQkvOnlyBudget && ADA_RAW && (ccOf() == 120 || ccOf() == 121) && !tok && !shardedQ &&
@@ -8297,6 +8343,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (!tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not take the attention it was asked to write e4m3\n"); lfExit(1); }
         if (vtBlk && !tk90::TOK90_VT8_RAN) { fprintf(stderr, "diffusion: tok90 did not consume TOK90_VT8\n"); lfExit(1); }
       } else if (qkvOnly) {
+#if LF_CHAI_QKV_NOGATE_SM80 && LF_DIFF_ATTN80 && defined(LF_AF3_MAIN_TU) && !defined(LF_EF2_BUILD)
+        if (sm80NoGateOk) {
+          if (!diffattn80::tryRunQkvOnly(qkvg, biasPtr, tc.stride, o, n, heads, NS, 1.f / sqrtf((float)D), Wopt(B + ".qBias")))
+            lfFailJob("diffusion: diffattn80 did not take sm80 qkvOnly attention");
+        } else
+#endif
 #if LF_CHAI_DIFF_SM12 && LF_FG2R48_L2_SM12 && defined(LF_AF3_MAIN_TU)
         if ((ccOf() == 120 || ccOf() == 121) &&
             flashGrid2R48L2Sm12Try<half, true>(qkvg, biasPtr, tc.stride, o, n, heads, NS, 1.f / sqrtf((float)D), W(B + ".qBias"))) {
