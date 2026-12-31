@@ -151,6 +151,36 @@ inline const float* pairOnes(size_t P) {
 inline void trimulFast(float* z, const std::string& p, int l, bool outgoing) {
   const int T = D_.T, C = 256;
   const std::string Tn = ef2Triangle(p, l, !outgoing);
+  // ef2Triangle packs only half weights. Both calls to the plain blocked
+  // form need the interleaved float projection and gate.
+  auto blocked = [&] {
+    const char* names[2][2] = {{"projection", "p_in/weight"}, {"gate", "g_in/weight"}};
+    for (auto& [name, src] : names) {
+      if (WF.count("f/" + Tn + name)) continue;
+      float* d = wpool<float>((size_t)C * 2 * C);
+      interleaveFloatK<<<blocks((size_t)C * 2 * C), 256, 0, STREAM>>>(PL(p + src, l), d, C, !outgoing);
+      deviceWeight("f/" + Tn + name, d, (size_t)C * 2 * C);
+    }
+    triangleBlockedEf2(z, nullptr, T, C, Tn, outgoing);
+  };
+  // Below sm_75 the fused kernel emulates its matrix instructions. The
+  // unfused form needs thirteen planes against five in the old estimate.
+  // Decide before the short-pair branch releases MSA scratch. Credit only
+  // storage this shape can reuse, even across jobs of different sizes.
+  if (T >= BIOEMU2_FUSED_MIN && m8Runnable()) {
+    const int Lp = (T + 7) / 8 * 8;
+    const size_t h = (size_t)T * T * C * sizeof(half);
+    const size_t hp = (size_t)Lp * Lp * C * sizeof(half);
+    const bool fits = roomFor(4 * hp + 9 * h, {
+      {"ftri.a", hp}, {"ftri.b", hp}, {"ftri.prod", 2 * hp}, {"ftri.xn", h},
+      {"ftri.pg", 5 * h}, {"ftri.cn", h}, {"ftri.out", 2 * h}
+    });
+    if (proc().mem) fprintf(stderr, "  memory triangle T=%d: %s\n", T,
+                            fits ? "unfused triangleFast (roomFor yes)" : "blocked fallback (roomFor no)");
+    if (fits) triangleFast(z, pairOnes((size_t)T * T), T, C, Tn, outgoing);
+    else blocked();
+    return;
+  }
   if (shortPair((size_t)T * T, C)) {
     int Lp = (T + 7) / 8 * 8; size_t plane = (size_t)Lp * Lp;
     if (!roomFor(5 * plane * C * 2, { "ftri.a", "ftri.b", "ftri.t2", "ftri.prod", "ftri.xn", "ftri.pg", "ftri.cn", "ftri.out" })) {
@@ -158,17 +188,7 @@ inline void trimulFast(float* z, const std::string& p, int l, bool outgoing) {
       if (T >= BIOEMU2_FUSED_MIN && fused256Fits() && bf16Mma()) {
         triangleBlockedFusedEf2(z, nullptr, T, C, Tn, outgoing);
       } else {
-        // (the plain blocked form - fewer than BIOEMU2_FUSED_MIN tokens, or no bf16 tensor instructions - reads the
-        // f32 interleaved projection and gate, which ef2Triangle derives only in f16: without them W() refused the
-        // fold at "model has no f/be2/.../gate" - a short input on a card short of room)
-        const char* names[2][2] = {{"projection", "p_in/weight"}, {"gate", "g_in/weight"}};
-        for (auto& [name, src] : names) {
-          if (WF.count("f/" + Tn + name)) continue;
-          float* d = wpool<float>((size_t)C * 2 * C);
-          interleaveFloatK<<<blocks((size_t)C * 2 * C), 256, 0, STREAM>>>(PL(p + src, l), d, C, !outgoing);
-          deviceWeight("f/" + Tn + name, d, (size_t)C * 2 * C);
-        }
-        triangleBlockedEf2(z, nullptr, T, C, Tn, outgoing);
+        blocked();
       }
       return;
     }
@@ -179,7 +199,7 @@ inline void trimulFast(float* z, const std::string& p, int l, bool outgoing) {
 inline void pairTransitionFast(float* z, const std::string& p, int l) {
   const int T = D_.T, C = 256;
   const std::string Tn = ef2Transition(p, l);
-  if (T >= BIOEMU2_FUSED_MIN && fused256Fits()) transition256(z, (size_t)T * T, C, Tn);
+  if (T >= BIOEMU2_FUSED_MIN && fused256Fits() && !m8Runnable()) transition256(z, (size_t)T * T, C, Tn);
   else transitionFast(z, (size_t)T * T, C, Tn);
 }
 
