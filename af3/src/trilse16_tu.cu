@@ -406,6 +406,16 @@ __global__ void __launch_bounds__(128, 6) selectTriLse16TCK(
     for (int j = tid; j < 16; j += 128) {
       const int qb = qb0 + j;
       if (qb < nq64) {
+#if LF_TRILSE16_SUB && !LF_TRICENT16
+        uint64_t* dstBase = tileMask + (((size_t)(rp * heads + h) * (size_t)nq64 + (size_t)qb) * 8u + (size_t)(row & 1) * 4u) * (size_t)MASK_WORDS;
+        for (int qs = 0; qs < 4; ++qs) {
+          for (int w = 0; w < MASK_WORDS; ++w) {
+            const int rem = nk - w * 64;
+            const uint64_t full = (rem >= 64) ? ~0ull : ((rem > 0) ? ((1ull << rem) - 1ull) : 0ull);
+            dstBase[qs * MASK_WORDS + w] = full;
+          }
+        }
+#else
         uint64_t* dst = tileMask + (((size_t)(rp * heads + h) * (size_t)nq64 + (size_t)qb) * (size_t)MASK_WORDS);
 #pragma unroll
         for (int w = 0; w < MASK_WORDS; ++w) {
@@ -413,6 +423,7 @@ __global__ void __launch_bounds__(128, 6) selectTriLse16TCK(
           const uint64_t full = (rem >= 64) ? ~0ull : ((rem > 0) ? ((1ull << rem) - 1ull) : 0ull);
           if (full) atomicOr(reinterpret_cast<unsigned long long*>(&dst[w]), (unsigned long long)full);
         }
+#endif
       }
     }
     return;
@@ -572,6 +583,43 @@ __global__ void __launch_bounds__(128, 6) selectTriLse16TCK(
       mmaM8N8K4(d8, qma[k4i][0] & 0x7FFF7FFFu, qma[k4i][1] & 0x7FFF7FFFu, bh.x, bh.y);
     }
 
+#if LF_TRILSE16_SUB && !LF_TRICENT16
+    uint32_t m16a = 0u, m16b = 0u;
+    auto chkAB = [&](int k, float v0, float v2, int bit) {
+      if (k >= nk) return;
+      if (q0Ok && (forceDense || k == ownKb || k == tailKb || v0 >= thr0 || k == qw0)) m16a |= (1u << bit);
+      if (q2Ok && (forceDense || k == ownKb || k == tailKb || v2 >= thr2 || k == qw2)) m16b |= (1u << bit);
+    };
+    chkAB(k0, d8[0], d8[2], c0);
+    chkAB(k1, d8[1], d8[3], c0 + 1);
+    chkAB(k4, d8[4], d8[6], c0 + 4);
+    chkAB(k5, d8[5], d8[7], c0 + 5);
+    m16a |= __shfl_xor_sync(0xffffffffu, m16a, 2);
+    m16a |= __shfl_xor_sync(0xffffffffu, m16a, 8);
+    m16b |= __shfl_xor_sync(0xffffffffu, m16b, 2);
+    m16b |= __shfl_xor_sync(0xffffffffu, m16b, 8);
+
+    if (qbOk && (lane & 0xA) == 0) {
+      const int word  = kb0 >> 6;
+      const int shift = kb0 & 63;
+      const uint64_t cfWord = (word == 0) ? cf0 : (word == 1) ? cf1 : (word == 2) ? cf2 : cf3;
+      const uint32_t cf16 = (uint32_t)((cfWord >> shift) & 0xFFFFull);
+      const uint32_t nkRem = (uint32_t)min(16, max(0, nk - kb0));
+      const uint32_t valid16 = (nkRem >= 16u) ? 0xFFFFu : ((1u << nkRem) - 1u);
+      const uint32_t outA = (m16a | cf16) & valid16;
+      const uint32_t outB = (m16b | cf16) & valid16;
+      if (q0Ok && outA) {
+        const int subA = (pr0 & 3);
+        uint64_t* dst = tileMask + (((size_t)(rp * heads + h) * (size_t)nq64 + (size_t)myQb) * 8u + (size_t)((row & 1) * 4 + subA)) * (size_t)MASK_WORDS;
+        dst[word] |= ((uint64_t)outA) << shift;
+      }
+      if (q2Ok && outB) {
+        const int subB = (pr2 & 3);
+        uint64_t* dst = tileMask + (((size_t)(rp * heads + h) * (size_t)nq64 + (size_t)myQb) * 8u + (size_t)((row & 1) * 4 + subB)) * (size_t)MASK_WORDS;
+        dst[word] |= ((uint64_t)outB) << shift;
+      }
+    }
+#else
     uint32_t m16 = 0u;
     auto chk = [&](int k, float v0, float v2, int bit) {
       if (k >= nk) return;
@@ -602,6 +650,7 @@ __global__ void __launch_bounds__(128, 6) selectTriLse16TCK(
         atomicOr(reinterpret_cast<unsigned long long*>(&dst[word]), ((unsigned long long)out16) << shift);
       }
     }
+#endif
     __syncthreads();
   }
 #endif
@@ -679,6 +728,41 @@ __global__ void __launch_bounds__(128, 4) triLse16AttnK(
   __shared__ uint64_t sMask[MASK_WORDS];
 #endif
 
+#if LF_TRILSE16_SUB && !LF_TRICENT16
+  __shared__ uint8_t sSub[MAX_NK16];
+  const int nk16 = (n + BK - 1) / BK;
+  if (tid == 0) {
+    const uint64_t* mBase = tileMask + (((size_t)rh * (size_t)gridDim.x + (size_t)qb) * 8u * (size_t)MASK_WORDS);
+    int cnt = 0;
+#pragma unroll
+    for (int w = 0; w < MASK_WORDS; ++w) {
+      uint64_t mw[8];
+      uint64_t bits = 0ull;
+#pragma unroll
+      for (int s = 0; s < 8; ++s) {
+        mw[s] = mBase[s * MASK_WORDS + w];
+        bits |= mw[s];
+      }
+      while (bits) {
+        const int b = __ffsll((long long)bits) - 1;
+        bits &= (bits - 1);
+        const int kb = (w << 6) + b;
+        if (kb < nk16) {
+          uint8_t sub = 0u;
+#pragma unroll
+          for (int s = 0; s < 8; ++s) sub |= (uint8_t)(((mw[s] >> b) & 1ull) << s);
+          sSub[cnt] = sub;
+          sKb[cnt++] = (uint16_t)kb;
+        }
+      }
+    }
+    if (cnt == 0 && nk16 > 0) {
+      sSub[cnt] = 0xFFu;
+      sKb[cnt++] = (uint16_t)(nk16 - 1);
+    }
+    sKb[MAX_NK16] = (uint16_t)cnt;
+  }
+#else
   const int nk16 = (n + BK - 1) / BK;
   if (tid == 0) {
     const uint64_t* mPtr = tileMask + (((size_t)rh * (size_t)gridDim.x + (size_t)qb) * (size_t)MASK_WORDS);
@@ -704,6 +788,7 @@ __global__ void __launch_bounds__(128, 4) triLse16AttnK(
     }
     sKb[MAX_NK16] = (uint16_t)cnt;
   }
+#endif
   __syncthreads();
   const int nTiles = (int)sKb[MAX_NK16];
 
@@ -772,7 +857,15 @@ __global__ void __launch_bounds__(128, 4) triLse16AttnK(
 #else
     const int kBase = (int)sKb[it] * BK;
     nextVk = min(BK, n - kBase);
-    if (kvKey < nextVk) {
+#if LF_TRILSE16_SUB && !LF_TRICENT16
+    const uint8_t pSub = sSub[it];
+    const bool needKV = (pSub & (kvRow ? 0xF0u : 0x0Fu)) != 0u;
+    const bool needB  = (pSub & (0x11u << (bq >> 4))) != 0u;
+#else
+    const bool needKV = true;
+    const bool needB  = true;
+#endif
+    if (needKV && kvKey < nextVk) {
       const half* kp = kvBasePtr + (size_t)(kBase + kvKey) * W4 + WD + kvCol;
       regK = *reinterpret_cast<const uint4*>(kp);
       regV = *reinterpret_cast<const uint4*>(kp + WD);
@@ -780,9 +873,9 @@ __global__ void __launch_bounds__(128, 4) triLse16AttnK(
       regK = make_uint4(0u, 0u, 0u, 0u);
       regV = make_uint4(0u, 0u, 0u, 0u);
     }
-    if (bRowOk && bc + 8 <= nextVk) {
+    if (needB && bRowOk && bc + 8 <= nextVk) {
       regB = *reinterpret_cast<const uint4*>(biasHead + (size_t)(q0 + bq) * (size_t)biasStride + kBase + bc);
-    } else if (bRowOk && bc < nextVk) {
+    } else if (needB && bRowOk && bc < nextVk) {
       alignas(16) half tmp[8];
       const half* bp = biasHead + (size_t)(q0 + bq) * (size_t)biasStride + kBase + bc;
 #pragma unroll
@@ -824,12 +917,30 @@ __global__ void __launch_bounds__(128, 4) triLse16AttnK(
 #pragma unroll
     for (int i = 0; i < 8; ++i) { o8_0[e][i] = 0.f; o8_1[e][i] = 0.f; }
 
+#if LF_TRILSE16_SUB && !LF_TRICENT16
+  bool first0 = true, first1 = true;
+  const uint8_t bit0 = (uint8_t)(1u << (rg * 4 + wq * 2 + 0));
+  const uint8_t bit1 = (uint8_t)(1u << (rg * 4 + wq * 2 + 1));
+#endif
   for (int it = 0; it < nTotal; ++it) {
     const int cur = it & 1;
     const int curVk = nextVk;
     if (it + 1 < nTotal) prefetchAny(it + 1);
 
     if (rowOk) {
+#if LF_TRILSE16_SUB && !LF_TRICENT16
+      const uint8_t sm = sSub[it];
+      if (wq0 < n && (sm & bit0)) {
+        nativeD8Step32(qma[0], sK[cur][rg], sVT[cur][rg], sB[cur] + (wq * QW) * BK,
+                       curVk, lane, first0, mx0_0, mx1_0, s0_0, s1_0, o8_0);
+        first0 = false;
+      }
+      if (wq0 + 16 < n && (sm & bit1)) {
+        nativeD8Step32(qma[1], sK[cur][rg], sVT[cur][rg], sB[cur] + (wq * QW + 16) * BK,
+                       curVk, lane, first1, mx0_1, mx1_1, s0_1, s1_1, o8_1);
+        first1 = false;
+      }
+#else
       if (wq0 < n) {
         nativeD8Step32(qma[0], sK[cur][rg], sVT[cur][rg], sB[cur] + (wq * QW) * BK,
                        curVk, lane, it == 0, mx0_0, mx1_0, s0_0, s1_0, o8_0);
@@ -838,6 +949,7 @@ __global__ void __launch_bounds__(128, 4) triLse16AttnK(
         nativeD8Step32(qma[1], sK[cur][rg], sVT[cur][rg], sB[cur] + (wq * QW + 16) * BK,
                        curVk, lane, it == 0, mx0_1, mx1_1, s0_1, s1_1, o8_1);
       }
+#endif
     }
 
     if (it + 1 < nTotal) {
@@ -949,7 +1061,11 @@ bool launch(const half* qkvg, const half* bias, int stride, half* out,
   half*     vMean    = reinterpret_cast<half*>(base + wl.offVMean);
 #endif
 
+#if LF_TRILSE16_SUB && !LF_TRICENT16
+  const size_t maskBytes = (size_t)rp * (size_t)heads * (size_t)nq64 * 8u * (size_t)MASK_WORDS * sizeof(uint64_t);
+#else
   const size_t maskBytes = (size_t)rp * (size_t)heads * (size_t)nq64 * (size_t)MASK_WORDS * sizeof(uint64_t);
+#endif
   cudaError_t err = cudaMemsetAsync(rowBad, 0, rows * sizeof(unsigned), stream);
   if (err == cudaSuccess) err = cudaMemsetAsync(tileMask, 0, maskBytes, stream);
   if (err != cudaSuccess) {

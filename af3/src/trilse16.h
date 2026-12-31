@@ -56,6 +56,11 @@
 #ifndef LF_TRILSE16_ALL_MODELS
 #define LF_TRILSE16_ALL_MODELS 0
 #endif
+// TriLSE16-Sub: per-sub-tile exact bitmask gating for QB=64/RR=2 (0=off/exact #1591/#1707 parity,
+// 1=8-way subMask with race-free writes and inactive K/V, bias-strip, and TC skipping). 100% level 2.
+#ifndef LF_TRILSE16_SUB
+#define LF_TRILSE16_SUB 0
+#endif
 
 // TriCent16 (opt-in exact-token + true-Q tile-centroid hybrid softmax inside TriLSE16).
 // Default OFF (LF_TRICENT16=0 -> 0-byte exact parity with TriLSE16 #1591/#1707).
@@ -170,6 +175,12 @@ inline WorkLayout layout(int n, int heads, size_t rows) {
   const size_t nk16 = (size_t)(n + BK - 1) / BK;
   const size_t nq64 = (size_t)(n + QB - 1) / QB;
   const size_t rp   = (rows + 1u) / 2u;
+#if LF_TRILSE16_SUB && !LF_TRICENT16
+  // 8 independent qw=16 sub-tiles per (rp, h, qb64): race-free, zero atomicOr.
+  const size_t maskElems = rp * (size_t)heads * nq64 * 8u * (size_t)MASK_WORDS;
+#else
+  const size_t maskElems = rp * (size_t)heads * nq64 * (size_t)MASK_WORDS;
+#endif
   const size_t qkBytes = rows * (size_t)heads * nk16 * (size_t)D_HEAD * sizeof(half);
   WorkLayout w{};
   size_t cur = 0;
@@ -178,7 +189,7 @@ inline WorkLayout layout(int n, int heads, size_t rows) {
   w.offKMid   = cur; cur = align16(cur + qkBytes);
   w.offKHalf  = cur; cur = align16(cur + qkBytes);
   w.offRowBad = cur; cur = align16(cur + rows * sizeof(unsigned));
-  w.offMask   = cur; cur = align16(cur + rp * (size_t)heads * nq64 * (size_t)MASK_WORDS * sizeof(uint64_t));
+  w.offMask   = cur; cur = align16(cur + maskElems * sizeof(uint64_t));
 #if LF_TRICENT16
   w.offBCent  = cur; cur = align16(cur + (size_t)heads * nk16 * nk16 * sizeof(half));
   w.offKCent  = cur; cur = align16(cur + qkBytes);
@@ -210,6 +221,9 @@ inline size_t bytesPerRow(int n, int heads) {
   const size_t qkMult = 3u;
 #endif
   return qkMult * (size_t)heads * nk16 * (size_t)D_HEAD * sizeof(half) +
+#if LF_TRILSE16_SUB && !LF_TRICENT16
+         8u *
+#endif
          (size_t)heads * nq64 * (size_t)MASK_WORDS * sizeof(uint64_t) + 64u;
 }
 
