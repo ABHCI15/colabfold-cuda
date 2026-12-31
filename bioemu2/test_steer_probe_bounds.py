@@ -302,6 +302,87 @@ class TestSteerProbeBounds(unittest.TestCase):
             self.assertNotIn("AddressSanitizer", res_pot.stderr)
             self.assertNotIn("runtime error:", res_pot.stderr)
 
+    def test_rejects_bad_chain_indices_and_preserves_padded_sentinel_chain(self):
+        with TemporaryDirectory() as tmp:
+            bad_cases = [
+                ("neg_pair_a", {"symmetric_chain_pairs": [[-1], [0]]}),
+                ("oob_pair_a", {"symmetric_chain_pairs": [[1], [0]]}),
+                ("neg_pair_b", {"symmetric_chain_pairs": [[0], [-1]]}),
+                ("oob_pair_b", {"symmetric_chain_pairs": [[0], [5]]}),
+                ("neg_active_chain", {
+                    "atom_pad_mask": [1, 1],
+                    "atom_chain_id": [-1, 0],
+                    "chain_sizes": [2],
+                    "symmetric_chain_pairs": [[0], [0]],
+                }),
+                ("oob_active_chain", {
+                    "atom_pad_mask": [1, 1],
+                    "atom_chain_id": [0, 2],
+                    "chain_sizes": [2],
+                    "symmetric_chain_pairs": [[0], [0]],
+                }),
+            ]
+            for name, patch in bad_cases:
+                topo = minimal_topology()
+                topo["steer"]["host"].update(patch)
+                p = Path(tmp) / f"{name}.json"
+                p.write_text(json.dumps(topo), encoding="utf-8")
+                res = self.run_probe("potentials", str(p))
+                self.assertEqual(res.returncode, 1, f"{name}: rc={res.returncode} stderr={res.stderr}")
+                self.assertNotIn("AddressSanitizer", res.stderr)
+                self.assertNotIn("runtime error:", res.stderr)
+
+            # Positive control: ignored padding row (pad[a] == 0) with sentinel chain_id = -1 must still pass.
+            topo_pad = minimal_topology()
+            topo_pad["steer"]["host"].update({
+                "atom_pad_mask": [1, 1, 0],
+                "atom_chain_id": [0, 1, -1],
+                "atom_vdw_radius": [1.7, 1.7, 0.0],
+                "chain_sizes": [1, 1],
+                "symmetric_chain_pairs": [[0], [1]],
+                "interchain_steric_atom_mask": [0, 0, 0],
+                "polymer_steric_atom_mask": [0, 0, 0],
+            })
+            topo_pad["coords"] = [[0.0, 0.0, 0.0, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0]]
+            p_ok = Path(tmp) / "padded_sentinel_chain.json"
+            p_ok.write_text(json.dumps(topo_pad), encoding="utf-8")
+            res_ok = self.run_probe("potentials", str(p_ok))
+            self.assertEqual(res_ok.returncode, 0, f"padded sentinel failed: rc={res_ok.returncode} stderr={res_ok.stderr}")
+            parsed = json.loads(res_ok.stdout)
+            self.assertEqual(len(parsed["times"]), 1)
+            self.assertNotIn("AddressSanitizer", res_ok.stderr)
+            self.assertNotIn("runtime error:", res_ok.stderr)
+
+    def test_rejects_short_eps_vs_x0_and_fractional_particles_or_steps(self):
+        with TemporaryDirectory() as tmp:
+            topo_p = Path(tmp) / "topo.json"
+            topo_p.write_text(json.dumps(minimal_topology()), encoding="utf-8")
+
+            # ref and x0 have 9 elements (> 3*nPad=6), while eps only has 6 elements -> previously OOB read!
+            samp_short_eps = minimal_sample_dump()
+            samp_short_eps["ref"] = [0.0, 0.0, 0.0, 1.5, 0.0, 0.0, 3.0, 0.0, 0.0]
+            samp_short_eps["draws"]["x0"] = [[0.0, 0.0, 0.0, 1.5, 0.0, 0.0, 3.0, 0.0, 0.0]]
+            samp_short_eps["draws"]["eps"] = [[[0.0] * 6] for _ in range(samp_short_eps["steps"])]
+            p_eps = Path(tmp) / "short_eps_vs_x0.json"
+            p_eps.write_text(json.dumps(samp_short_eps), encoding="utf-8")
+            res_eps = self.run_probe("sample", str(p_eps), str(topo_p))
+            self.assertEqual(res_eps.returncode, 1, f"short_eps_vs_x0: rc={res_eps.returncode} stderr={res_eps.stderr}")
+            self.assertIn("draws.eps", res_eps.stderr)
+            self.assertNotIn("AddressSanitizer", res_eps.stderr)
+            self.assertNotIn("runtime error:", res_eps.stderr)
+
+            # Fractional particles or steps must be rejected cleanly.
+            for field, val in (("particles", 1.5), ("steps", 2.5)):
+                samp_frac = minimal_sample_dump()
+                samp_frac[field] = val
+                p_frac = Path(tmp) / f"frac_{field}.json"
+                p_frac.write_text(json.dumps(samp_frac), encoding="utf-8")
+                res_frac = self.run_probe("sample", str(p_frac), str(topo_p))
+                self.assertEqual(res_frac.returncode, 1, f"frac_{field}: rc={res_frac.returncode} stderr={res_frac.stderr}")
+                self.assertIn("positive integers", res_frac.stderr)
+                self.assertNotIn("AddressSanitizer", res_frac.stderr)
+                self.assertNotIn("runtime error:", res_frac.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
