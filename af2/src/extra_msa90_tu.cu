@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
+#include <set>
 
 namespace extra90 {
 
@@ -98,16 +99,17 @@ lnBf16_64K(const __nv_bfloat16* __restrict__ src, half* __restrict__ dst, size_t
     v[2 * e] = f.x; v[2 * e + 1] = f.y;
     sum += f.x + f.y;
   }
-  sum += __shfl_xor_sync(0xffffffffu, sum, 4);
-  sum += __shfl_xor_sync(0xffffffffu, sum, 2);
-  sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+  const unsigned mask8 = 0xffu << (threadIdx.x & 24);
+  sum += __shfl_xor_sync(mask8, sum, 4);
+  sum += __shfl_xor_sync(mask8, sum, 2);
+  sum += __shfl_xor_sync(mask8, sum, 1);
   const float mean = sum * (1.f / 64.f);
   float q = 0.f;
 #pragma unroll
   for (int e = 0; e < 8; ++e) { const float d = v[e] - mean; q += d * d; }
-  q += __shfl_xor_sync(0xffffffffu, q, 4);
-  q += __shfl_xor_sync(0xffffffffu, q, 2);
-  q += __shfl_xor_sync(0xffffffffu, q, 1);
+  q += __shfl_xor_sync(mask8, q, 4);
+  q += __shfl_xor_sync(mask8, q, 2);
+  q += __shfl_xor_sync(mask8, q, 1);
   const float inv = rsqrtf(q * (1.f / 64.f) + 1e-5f);
   uint4 out;
   half2* hp = reinterpret_cast<half2*>(&out);
@@ -1000,13 +1002,34 @@ void tu_lnBf16_64(const __nv_bfloat16* src, half* dst, size_t rows,
   lnBf16_64K<<<(unsigned)((rows + 31) / 32), 256, 0, stream>>>(src, dst, rows, lnS, lnO);
 }
 
+static int extraDev() {
+  int dev = -1;
+  cudaError_t err = cudaGetDevice(&dev);
+  if (err != cudaSuccess || dev < 0) { fprintf(stderr, "extra90 cudaGetDevice failed: %s\n", cudaGetErrorString(err)); exit(1); }
+  return dev;
+}
+
+static int extraSms(int dev) {
+  static thread_local int lastDev = -1;
+  static thread_local int sms = 0;
+  if (lastDev != dev) {
+    int s = 0;
+    cudaError_t err = cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev);
+    if (err != cudaSuccess || s <= 0) { fprintf(stderr, "extra90 cudaDeviceGetAttribute(SMs) failed: %s\n", cudaGetErrorString(err)); exit(1); }
+    sms = s;
+    lastDev = dev;
+  }
+  return sms;
+}
+
 void tu_extraTransBf16(const __nv_bfloat16* extraIn, __nv_bfloat16* extraOut, size_t rows,
                        const float* lnS, const float* lnO,
                        const half* w1, const float* b1, const half* w2, const float* b2,
                        cudaStream_t stream) {
-  static const int sms = [] { int dev, s; cudaGetDevice(&dev); cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev); return s; }();
-  static thread_local bool ready = false;
-  if (!ready) { setSmem((const void*)extraTransBf16K, (int)ET_SMEM, "extraTransBf16K"); ready = true; }
+  const int dev = extraDev();
+  const int sms = extraSms(dev);
+  static thread_local std::set<int> readyDevs;
+  if (!readyDevs.count(dev)) { setSmem((const void*)extraTransBf16K, (int)ET_SMEM, "extraTransBf16K"); readyDevs.insert(dev); }
   const size_t tiles = (rows + 15) / 16;
   const unsigned grid = (unsigned)std::min<size_t>((tiles + ET_WARPS - 1) / ET_WARPS, (size_t)sms * 8);
   extraTransBf16K<<<grid, ET_WARPS * 32, ET_SMEM, stream>>>(extraIn, extraOut, rows, lnS, lnO, w1, b1, w2, b2);
@@ -1014,7 +1037,7 @@ void tu_extraTransBf16(const __nv_bfloat16* extraIn, __nv_bfloat16* extraOut, si
 
 void tu_projAdd128To64Bf16(const half* x, const half* wo, const float* bo,
                            __nv_bfloat16* y, size_t rows, cudaStream_t stream) {
-  static const int sms = [] { int dev, s; cudaGetDevice(&dev); cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev); return s; }();
+  const int sms = extraSms(extraDev());
   const size_t tiles = (rows + 15) / 16;
   const unsigned grid = (unsigned)std::min<size_t>((tiles + 3) / 4, (size_t)sms * 16);
   projAdd128To64Bf16K<<<grid, 128, 0, stream>>>(x, wo, bo, y, rows);
@@ -1040,9 +1063,10 @@ void tu_gaOutBf16(const half* gate, const float* avg, const half* wo, const floa
 void tu_lnQkvg64Bf16(const __nv_bfloat16* x, const float* lnS, const float* lnO,
                      const half* W, const float* qb, half* out,
                      size_t rows, cudaStream_t stream) {
-  static const int sms = [] { int dev, s; cudaGetDevice(&dev); cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev); return s; }();
-  static thread_local bool ready = false;
-  if (!ready) { setSmem((const void*)lnQkvg64Bf16K, (int)LQ_SMEM, "lnQkvg64Bf16K"); ready = true; }
+  const int dev = extraDev();
+  const int sms = extraSms(dev);
+  static thread_local std::set<int> readyDevs;
+  if (!readyDevs.count(dev)) { setSmem((const void*)lnQkvg64Bf16K, (int)LQ_SMEM, "lnQkvg64Bf16K"); readyDevs.insert(dev); }
   const size_t tiles = (rows + 15) / 16;
   const unsigned grid = (unsigned)std::min<size_t>((tiles + LQ_WARPS - 1) / LQ_WARPS, (size_t)sms * 8);
   lnQkvg64Bf16K<<<grid, LQ_WARPS * 32, LQ_SMEM, stream>>>(x, lnS, lnO, W, qb, out, rows);
@@ -1050,7 +1074,7 @@ void tu_lnQkvg64Bf16(const __nv_bfloat16* x, const float* lnS, const float* lnO,
 
 void tu_projAdd64Bf16(const half* x, const half* wo, const float* bo,
                       __nv_bfloat16* y, size_t rows, cudaStream_t stream) {
-  static const int sms = [] { int dev, s; cudaGetDevice(&dev); cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev); return s; }();
+  const int sms = extraSms(extraDev());
   const size_t tiles = (rows + 15) / 16;
   const unsigned grid = (unsigned)std::min<size_t>((tiles + 3) / 4, (size_t)sms * 16);
   projAdd64Bf16K<<<grid, 128, 0, stream>>>(x, wo, bo, y, rows);
