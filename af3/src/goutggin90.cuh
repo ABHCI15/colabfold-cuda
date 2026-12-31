@@ -15,6 +15,9 @@
 #ifndef LF_RF3_SEER16_COL
 #define LF_RF3_SEER16_COL 0
 #endif
+#ifndef LF_AF2_GG_HACC
+#define LF_AF2_GG_HACC 0
+#endif
 
 struct FuseGin {
   bool want = false, done = false, swapBias = false, k8 = false, q8 = false, q16Pre = false;
@@ -2859,7 +2862,12 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   // LN folding is algebraic, as on the unbiased path. HACC/GO_E8 stay opt-in;
   // the biased specialization keeps gate, output and pair-bias sums in FP32.
   const bool ggFold = ggFoldEnv && ggSm && (!k8 || q8);
+#if LF_AF2_GG_HACC && !defined(LF_AF3_MAIN_TU)
+  const bool ggHaccBase = n >= 256 && ((k8 ? haccAllowed() : fl90::trunkHacc16()) ||
+      (!fl90::SPARSE_PASS && approxAllowed(2) && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD));
+#else
   const bool ggHaccBase = n >= 256 && (k8 ? haccAllowed() : fl90::trunkHacc16());
+#endif
   const bool canPackCol = (ggFold && (ggHaccBase || (k8 && fl90::vsmoothV8tOn()))) || biased;
   const int pv8 = fl90::pv8Level();
   // A biased column can pack without ggFold, but only ggFold can supply the V-Smooth correction.
