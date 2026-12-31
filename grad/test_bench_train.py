@@ -139,6 +139,7 @@ case "$query" in
     esac
     ;;
   memory.used)
+    if [ -f samples ]; then cat samples; exit 0; fi
     case "$gpu" in
       "") printf "99999\\n4096\\n" ;;
       0000:81:00.0) echo "2048" ;;
@@ -303,6 +304,21 @@ echo "step    2  loss 0.1  1500 ms"
                 nvcc_args = self.nvcc_log.read_text(encoding="utf-8")
                 self.assertIn(f"-arch=sm_{expected_cc}", nvcc_args)
                 self.assertIn(f"| 256 | 1.50 | {expected_gib} | on the card |", r.stdout)
+
+    def test_peak_requires_a_numeric_memory_sample(self):
+        self._prepare_work()
+        cases = [
+            ("", "N/A"),
+            ("[N/A]\n", "N/A"),
+            ("0\n", "0.0"),
+            ("2048\n8192\r\n4096\n99999 error\n", "8.0"),
+        ]
+        for samples, peak in cases:
+            with self.subTest(samples=samples):
+                (self.root / "samples").write_text(samples, encoding="utf-8", newline="\n")
+                r = self._run(["--dir=work", "--python=mock-python", "256"])
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(f"| 256 | 1.50 | {peak} | on the card |", r.stdout)
 
     def test_nvidia_smi_failure_aborts_before_build(self):
         self._prepare_work("work")

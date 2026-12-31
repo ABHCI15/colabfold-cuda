@@ -175,7 +175,7 @@ printf "| tokens | step (s) | peak (GiB) | pairs |\n|---:|---:|---:|---|\n"
 for n in "${crops[@]}"; do
   ms=""
   for off in "" "--offload-pairs"; do
-    : > "$work/mem.txt"
+    : > "$work/mem.txt" || exit 1
     (while true; do nvidia-smi -i "$gpu" --query-gpu=memory.used --format=csv,noheader,nounits; sleep 0.2; done) >> "$work/mem.txt" & W=$!
     log="$work/t$n.txt"
     off_args=()
@@ -203,6 +203,9 @@ for n in "${crops[@]}"; do
     break
   done
   if [ -z "$ms" ]; then echo "| $n | out of memory | | |"; break; fi
-  peak=$(sort -n "$work/mem.txt" | tail -1)
-  awk -v n="$n" -v ms="$ms" -v p="$peak" -v o="${off:-on the card}" 'BEGIN { printf "| %d | %.2f | %.1f | %s |\n", n, ms / 1000, p / 1024, o }'
+  # Missing or unsupported memory readings are distinct from a measured zero.
+  awk -v n="$n" -v ms="$ms" -v o="${off:-on the card}" '
+    /^[[:space:]]*[0-9]+[[:space:]]*$/ { if (!seen || $1 + 0 > peak) peak = $1 + 0; seen = 1 }
+    END { printf "| %d | %.2f | %s | %s |\n", n, ms / 1000, seen ? sprintf("%.1f", peak / 1024) : "N/A", o }
+  ' "$work/mem.txt" || exit 1
 done
