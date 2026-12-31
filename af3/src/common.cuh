@@ -2629,7 +2629,19 @@ inline int ccOf() {
     // A program holding only a V100's code runs on a newer card from its PTX, but the kernels chosen there by the card
     // are empty in it: a 100-residue AlphaFold2 fold on an A100 came out at pLDDT 85 for 49, silently. Refused. (A T4's
     // and an A100's code do run on newer cards, and a V100's on a T4.)
-    cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, m8ProbeK));
+    // and the other way round: a program holding only NEWER code than the card fails here, where the message
+    // would be cudaErrorNoKernelImage at this line. Name both architectures instead, as the refusal below does -
+    // a build for the wrong card is the ordinary mistake on a shared box, and the raw error does not say so.
+    cudaFuncAttributes a;
+    if (const cudaError_t e = cudaFuncGetAttributes(&a, m8ProbeK); e != cudaSuccess) {
+      if (e == cudaErrorNoKernelImageForDevice || e == cudaErrorInvalidDeviceFunction) {
+        (void)cudaGetLastError();
+        fprintf(stderr, "Error: this program holds no code this card can run: it is sm_%d%d and the build left "
+                        "that out - build it again here, or with --archs=\"%d%d\"\n", ma, mi, ma, mi);
+        lfExit(1);
+      }
+      CK(e);
+    }
     if (ma >= 8 && a.ptxVersion < 75) {
       fprintf(stderr, "Error: this program was built for a V100 (sm_70) alone and this card is sm_%d%d: build it again here, or with --archs=\"70 %d%d\"\n", ma, mi, ma, mi);
       lfExit(1);
