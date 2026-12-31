@@ -24,6 +24,8 @@
 #endif
 
 // Opt-in DiffLSE16 v2 (ID43_ns_pure: 6-term static bias with B_lse2 + entropy-adaptive margin).
+// Enable both LF_DIFFLSE16=1 and LF_DIFFLSE16_V2=1. The runtime gate below
+// requires sm_70, so Ada and newer cards only exercise the fallback.
 // Zero new workspace bytes, zero new kernels, zero CUDA-Graph step scalars.
 // Default 0 -> exact 0-byte parity with PR #1661 DiffLSE16.
 #ifndef LF_DIFFLSE16_V2
@@ -42,6 +44,8 @@
 #ifndef LF_DIFFLSE16_TAU_MILLI
 #define LF_DIFFLSE16_TAU_MILLI 2375
 #endif
+// In #1956, 16855 kept more exact keys and reduced held-out dump errors.
+// The V100 timing table compares 14000 to v1 and OFF. It does not time 16855.
 #ifndef LF_DIFFLSE16_DELTA_MILLI
 #define LF_DIFFLSE16_DELTA_MILLI 14000
 #endif
