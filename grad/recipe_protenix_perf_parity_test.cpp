@@ -170,7 +170,38 @@ static Fixture buildFixture(int nChains, int tokensPerChain, bool interleaved,
   return f;
 }
 
+// A single chain of distinct token IDs has one possible segment length and
+// no boundary ties. Replay the distributions with this standard library so
+// the default test catches an extra draw without a platform-specific digest.
+static void checkCropDraws() {
+  constexpr int n = 17, budget = 9;
+  const Fixture fx = buildFixture(1, n, false, {});
+  ProtenixRecipe recipe;
+  int checked = 0;
+  for (uint64_t seed = 0; seed < 256 && checked < 4; ++seed) {
+    std::mt19937_64 expected(seed);
+    if (std::uniform_real_distribution<double>(0.0, 1.0)(expected) >= 0.2) continue;
+    std::vector<int> order{0};
+    std::shuffle(order.begin(), order.end(), expected);
+    // A distribution with equal bounds may still advance the generator.
+    (void)std::uniform_int_distribution<int>(budget, budget)(expected);
+    const int start = std::uniform_int_distribution<int>(0, n - budget)(expected);
+    std::vector<int> want;
+    for (int i = 0; i < budget; ++i) want.push_back(start + i);
+
+    std::mt19937_64 actual(seed);
+    std::string strategy;
+    const auto keep = recipe.cropTokens(fx.e, fx.L, budget, actual, strategy);
+    check(strategy == "ContiguousCropping" && !recipe.lastSpatial, "single-chain crop strategy");
+    check(keep == want, "single-chain contiguous token range");
+    check(actual == expected, "single-chain crop changed generator state");
+    ++checked;
+  }
+  check(checked == 4, "single-chain crop draw checks did not run");
+}
+
 static void runParity() {
+  checkCropDraws();
   ProtenixRecipe R;
   check(R.msaRows([] { Example e; e.P = 50000; return e; }()) == 16384, "msaRows cap");
   check(R.msaRows([] { Example e; e.P = 32; return e; }()) == 32, "msaRows small");
