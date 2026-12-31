@@ -6,7 +6,7 @@
 #define AF3_Z_F16 1
 #endif
 #include "tout90_kernels.cuh"
-#if LF_GIN90
+// (the list holds on every architecture, as the launchers' own instantiations did in one unit: below sm_90a the bodies are empty)
 namespace tout90 {
 template __global__ void tout90K<2, 2>(const __grid_constant__ Params p);
 template __global__ void toutGin90K<false, false, 0, false, false, 0, false, false, 2, 0, false, false, false, true, false, -1>(const __grid_constant__ ParamsTG p);
@@ -165,5 +165,4 @@ template __global__ void toutgTin90K8H<3, 2>(const __grid_constant__ ParamsTT8 p
 template __global__ void toutgTin90K8H<3, 3>(const __grid_constant__ ParamsTT8 p);
 template __global__ void toutgTin90K8H<3, 4>(const __grid_constant__ ParamsTT8 p);
 }
-#endif
 #endif  // AF3_ONE_UNIT

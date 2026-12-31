@@ -483,13 +483,19 @@ TR90_DEVI float2 ldsF2(const float* p) {
 // rstd error 0.4% rms at |mean| / sd = 2, 9% at 10): the kernel recomputes a warp's moments in f32 when any of its rows has
 // mean^2 > 2 var. Retries and held frames (PV_HACC_OFF / HOLD) take the f32 moments.
 __device__ __forceinline__ void bfMoments16(const uint32_t (&x)[16], float& s, float& q) {
-  if constexpr (zs::F16) {   // (#875: the packed chains square in the storage format; half overflows there, so f32 moments)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800   // (no bf16 pair arithmetic below sm_80: f32 moments, the packed chains are not parsed)
+  constexpr bool F32 = true;
+#else
+  constexpr bool F32 = zs::F16;
+#endif
+  if constexpr (F32) {   // (#875: the packed chains square in the storage format; half overflows there, so f32 moments)
     float ss = 0.f, qq = 0.f;
 #pragma unroll
     for (int nb = 0; nb < 16; ++nb) { const float a = zs::lo(x[nb]), b = zs::hi(x[nb]); ss += a + b; qq = fmaf(a, a, fmaf(b, b, qq)); }
     s = ss; q = qq;
     return;
   }
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
   __nv_bfloat162 sa = __float2bfloat162_rn(0.f), sb = sa, qa = sa, qb = sa;
 #pragma unroll
   for (int nb = 0; nb < 16; nb += 2) {
@@ -498,6 +504,7 @@ __device__ __forceinline__ void bfMoments16(const uint32_t (&x)[16], float& s, f
   }
   const float2 s1 = __bfloat1622float2(sa), s2 = __bfloat1622float2(sb), q1 = __bfloat1622float2(qa), q2 = __bfloat1622float2(qb);
   s = (s1.x + s1.y) + (s2.x + s2.y); q = (q1.x + q1.y) + (q2.x + q2.y);
+#endif
 }
 #if LF_GIN90 && defined(__CUDA_ARCH_FEAT_SM90_ALL)
 // (#899: one LayerNorm row pair normalized, scaled and shifted as packed f16 and packed to e4m3 from f16. The shift comes from the ROUNDED

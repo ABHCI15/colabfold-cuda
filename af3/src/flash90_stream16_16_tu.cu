@@ -6,7 +6,7 @@
 #define AF3_Z_F16 1
 #endif
 #include "flash90_stream16.cuh"
-#if LF_FL90
+// (the list holds on every architecture, as the launchers' own instantiations did in one unit: below sm_90a the bodies are empty)
 namespace fl90 {
 template __global__ void streamRows16_4x2K<16, false, 0, false, false>(const __grid_constant__ Params p);
 template __global__ void streamRows16_4x2K<16, false, 0, false, true>(const __grid_constant__ Params p);
@@ -124,5 +124,4 @@ template __global__ void streamRows16_4x4K<16, true, 4128, false, false, false, 
 template __global__ void streamRows16_4x4K<16, true, 4128, false, false, false, true>(const __grid_constant__ Params p);
 template __global__ void streamRows16_4x4K<16, true, 4128, false, false, true, false>(const __grid_constant__ Params p);
 }
-#endif
 #endif  // AF3_ONE_UNIT

@@ -12,7 +12,7 @@
 namespace gout90 {
 #include "goutggin90_kernels.cuh"
 }
-#if LF_GIN90
+// (the list holds on every architecture, as the launchers' own instantiations did in one unit: below sm_90a the bodies are empty)
 namespace gout90 {
 template __global__ void goutgGin90K<false, false, gout90::ParamsGG, false, false, false, false, false, 2, false, false, false, false, 0>(const __grid_constant__ ParamsGG p);
 template __global__ void goutgGin90K<false, false, gout90::ParamsGG, true, false, false, false, false, 2, false, false, false, false, 0>(const __grid_constant__ ParamsGG p);
@@ -80,5 +80,4 @@ template __global__ void goutgGin90K<true, true, gout90::ParamsGGE, true, true, 
 template __global__ void goutgGin90K<true, true, gout90::ParamsGGE, true, true, true, true, true, 2, false, false, false, false, 0>(const __grid_constant__ ParamsGGE p);
 template __global__ void goutgGin90K<true, true, gout90::ParamsGGE, true, true, true, true, true, 2, false, true, false, false, 0>(const __grid_constant__ ParamsGGE p);
 }
-#endif
 #endif  // AF3_ONE_UNIT

@@ -18,7 +18,7 @@ TokWords tokWords0() {
   if (!e) e = cudaGetSymbolAddress(&b, TOK_S192_OVF_MAX);
   return { (unsigned*)o, (unsigned*)a, (int*)b, e };
 }
-#if LF_FL90
+// (the list holds on every architecture, as the launchers' own instantiations did in one unit: below sm_90a the bodies are empty)
 template __global__ void tok90_5s3q_pv8tK<false, 16, false, false, false, false>(const __grid_constant__ VtParams p);
 template __global__ void tok90_5s3q_pv8tK<false, 16, true, false, false, false>(const __grid_constant__ VtParams p);
 template __global__ void tok90_5s3q_pv8tK<false, 32, false, false, false, false>(const __grid_constant__ VtParams p);
@@ -132,6 +132,5 @@ template __global__ void tok90R3OneWaveK<true, tk90::R2TailParams, true, 9, 1, f
 template __global__ void tok90R3FullW128K<false>(const __grid_constant__ Params p);
 template __global__ void tok90R3FullW128K<true>(const __grid_constant__ Params p);
 // (not a template: tok90R400_128ctaK)
-#endif
 }
 #endif  // AF3_ONE_UNIT
