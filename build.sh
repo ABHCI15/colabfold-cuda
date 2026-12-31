@@ -5,8 +5,9 @@
 #   bash build.sh [af3] [plm] [af2] [ef2] [bioemu2] [rfd4p] [msap] [mfold]   the ports named
 #   bash build.sh featurise                    the featurisers alone (no GPU, no nvcc)
 #
-# The featurisers (cpp/featurise: host C++, a job JSON in and each port's input out, and the weight fetcher) are
-# built first and always. Each port is compiled for CUDA device zero (sm_75 a T4, sm_89 an L4, sm_80 an
+# Every build gets the shared host tools in cpp/featurise. The separate RFD4-Proteina tool
+# and probes are built for rfd4p, featurise and the default build with no named port.
+# Each port is compiled for CUDA device zero (sm_75 a T4, sm_89 an L4, sm_80 an
 # A100), in parallel, each to a temporary file moved into place only when whole, so cf-<port> is either absent or a
 # finished binary. A port already built for this card from these sources is left alone. While a build runs,
 # build.pid beside this script holds its pid (and /tmp/localfold-cuda-build, for LocalFold's Colab worker, which waits
@@ -61,12 +62,15 @@ if [ -n "$archs" ]; then
     case "${a%a}" in *[!0-9]*|'') echo "--archs= takes compute capabilities like \"75 80 90\", not '$a'" >&2; exit 1 ;; esac
   done
 fi
-[ ${#ports[@]} -gt 0 ] || ports=(af3 af2 ef2)
-outputs=("$here"/cpp/featurise/{featurise,standalone.o} "$here"/cpp/rfd4p/featurise/{rfd4p-featurise,featurise.o,assign-probe,superpose-probe})
+want_rf=""
+[ ${#ports[@]} -gt 0 ] || { ports=(af3 af2 ef2); want_rf=1; }
+outputs=("$here"/cpp/featurise/{featurise,standalone.o})
 for port in "${ports[@]}"; do      # (named before anything is forked: a typo must not leave half a build running)
   case "$port" in af3|af2|plm|ef2|msap|mfold|bioemu2|rfd4p|featurise) ;; *) echo "unknown port $port (af3, af2, plm, ef2, msap, mfold, bioemu2, rfd4p, featurise)" >&2; exit 1 ;; esac
+  case "$port" in rfd4p|featurise) want_rf=1 ;; esac
   [ "$port" = featurise ] || outputs+=("$here/cf-$port")
 done
+[ -z "$want_rf" ] || outputs+=("$here"/cpp/rfd4p/featurise/{rfd4p-featurise,featurise.o,assign-probe,superpose-probe})
 # A directory passes -x on a warm build and takes the .building file inside it on a cold one.
 for dest in "${outputs[@]}"; do
   [ ! -d "$dest" ] || { echo "build output is a directory: $dest" >&2; exit 1; }
@@ -404,40 +408,42 @@ done
 # RFD4-Proteina's featuriser is its OWN binary, not a link to the one above: its pipeline shares
 # nothing with AF3's - a contig and a selection language rather than a job of chains - and the only
 # code the two have in common is jsmath and the JSON reader, which it includes.
-rfbin="$here/cpp/rfd4p/featurise/rfd4p-featurise"
-# The stamp covers the featuriser, both probes and their headers. After compiling by hand, rm <binary>.stamp.
-rf_src=("$here"/cpp/rfd4p/featurise/{featurise,assign-probe,superpose-probe}.cpp)
-rf_main="$here/cpp/rfd4p/featurise/tool_main.cpp"       # (older cpp checkouts have none: there the tool compiles from featurise.cpp itself)
-[ ! -f "$rf_main" ] || rf_src+=("$rf_main")
-mapfile -t host_files < <(includes "${rf_src[@]}")
-rfstamp="$(cat ${host_files[@]+"${host_files[@]}"} "${rf_src[@]}" "$here"/cpp/rfd4p/featurise/*.h \
-  "$here"/cpp/rfd4p/featurise/*.inc \
-  "$here"/cpp/rfd4p/src/assign.h "$here"/cpp/rfd4p/src/superpose.h "$here"/cpp/rfd4p/src/schedule.h \
-  "$here"/cpp/rfd4p/src/metrics_tags.h \
-  "$here"/cpp/featurise/*.h \
-  | sha256sum | cut -c1-16)"
-rfobj="$here/cpp/rfd4p/featurise/featurise.o"
-rfpid=""
-if [ ! -x "$rfbin" ] || [ ! -f "$rfobj" ] ||
-   [ ! -x "$here/cpp/rfd4p/featurise/assign-probe" ] || [ ! -x "$here/cpp/rfd4p/featurise/superpose-probe" ] ||
-   [ "$(cat "$rfbin.stamp" 2>/dev/null)" != "$rfstamp" ]; then
-  # ...and the same code as an object the fold links, by the same g++ with the same flags, so a
-  # `--job` fold reads the featuriser's own bytes.
-  # (and the assignment probe beside it, which the gate diffs against output.js's own solver)
-  rm -f "$rfbin.stamp" || { wait; exit 1; }
-  ( run_build_job 1024 g++ -std=c++17 -O2 "$here/cpp/rfd4p/featurise/assign-probe.cpp" \
-      -o "$here/cpp/rfd4p/featurise/assign-probe" >> "$log" 2>&1 \
-    && run_build_job 1024 g++ -std=c++17 -O2 "$here/cpp/rfd4p/featurise/superpose-probe.cpp" \
-      -o "$here/cpp/rfd4p/featurise/superpose-probe" >> "$log" 2>&1 \
-    && run_build_job 1536 g++ -std=c++17 -O2 -ffp-contract=off -pthread -DRFD4P_FEATURISE_NO_MAIN \
-         -c "$here/cpp/rfd4p/featurise/featurise.cpp" -o "$rfobj.building" \
-         >> "$log" 2>&1 \
-    && { if [ -f "$rf_main" ]; then tool=(-x c++ "$rf_main" -x none "$rfobj.building"); else tool=("$here/cpp/rfd4p/featurise/featurise.cpp"); fi
-         run_build_job 2048 g++ -std=c++17 -O2 -ffp-contract=off -pthread "${tool[@]}" -ldl -o "$rfbin.building" >> "$log" 2>&1; } \
-    && mv "$rfbin.building" "$rfbin" && mv "$rfobj.building" "$rfobj" && echo "$rfstamp" > "$rfbin.stamp" \
-    && echo "built rfd4p-featurise" >> "$log" \
-    || { echo "FAILED rfd4p-featurise" >> "$log"; echo failed > "$rfbin.stamp"; exit 1; } ) &
-  rfpid=$!; pids+=("$rfpid")
+if [ -n "$want_rf" ]; then
+  rfbin="$here/cpp/rfd4p/featurise/rfd4p-featurise"
+  # The stamp covers the featuriser, both probes and their headers. After compiling by hand, rm <binary>.stamp.
+  rf_src=("$here"/cpp/rfd4p/featurise/{featurise,assign-probe,superpose-probe}.cpp)
+  rf_main="$here/cpp/rfd4p/featurise/tool_main.cpp"       # (older cpp checkouts have none: there the tool compiles from featurise.cpp itself)
+  [ ! -f "$rf_main" ] || rf_src+=("$rf_main")
+  mapfile -t host_files < <(includes "${rf_src[@]}")
+  rfstamp="$(cat ${host_files[@]+"${host_files[@]}"} "${rf_src[@]}" "$here"/cpp/rfd4p/featurise/*.h \
+    "$here"/cpp/rfd4p/featurise/*.inc \
+    "$here"/cpp/rfd4p/src/assign.h "$here"/cpp/rfd4p/src/superpose.h "$here"/cpp/rfd4p/src/schedule.h \
+    "$here"/cpp/rfd4p/src/metrics_tags.h \
+    "$here"/cpp/featurise/*.h \
+    | sha256sum | cut -c1-16)"
+  rfobj="$here/cpp/rfd4p/featurise/featurise.o"
+  rfpid=""
+  if [ ! -x "$rfbin" ] || [ ! -f "$rfobj" ] ||
+     [ ! -x "$here/cpp/rfd4p/featurise/assign-probe" ] || [ ! -x "$here/cpp/rfd4p/featurise/superpose-probe" ] ||
+     [ "$(cat "$rfbin.stamp" 2>/dev/null)" != "$rfstamp" ]; then
+    # ...and the same code as an object the fold links, by the same g++ with the same flags, so a
+    # `--job` fold reads the featuriser's own bytes.
+    # (and the assignment probe beside it, which the gate diffs against output.js's own solver)
+    rm -f "$rfbin.stamp" || { wait; exit 1; }
+    ( run_build_job 1024 g++ -std=c++17 -O2 "$here/cpp/rfd4p/featurise/assign-probe.cpp" \
+        -o "$here/cpp/rfd4p/featurise/assign-probe" >> "$log" 2>&1 \
+      && run_build_job 1024 g++ -std=c++17 -O2 "$here/cpp/rfd4p/featurise/superpose-probe.cpp" \
+        -o "$here/cpp/rfd4p/featurise/superpose-probe" >> "$log" 2>&1 \
+      && run_build_job 1536 g++ -std=c++17 -O2 -ffp-contract=off -pthread -DRFD4P_FEATURISE_NO_MAIN \
+           -c "$here/cpp/rfd4p/featurise/featurise.cpp" -o "$rfobj.building" \
+           >> "$log" 2>&1 \
+      && { if [ -f "$rf_main" ]; then tool=(-x c++ "$rf_main" -x none "$rfobj.building"); else tool=("$here/cpp/rfd4p/featurise/featurise.cpp"); fi
+           run_build_job 2048 g++ -std=c++17 -O2 -ffp-contract=off -pthread "${tool[@]}" -ldl -o "$rfbin.building" >> "$log" 2>&1; } \
+      && mv "$rfbin.building" "$rfbin" && mv "$rfobj.building" "$rfobj" && echo "$rfstamp" > "$rfbin.stamp" \
+      && echo "built rfd4p-featurise" >> "$log" \
+      || { echo "FAILED rfd4p-featurise" >> "$log"; echo failed > "$rfbin.stamp"; exit 1; } ) &
+    rfpid=$!; pids+=("$rfpid")
+  fi
 fi
 # (no GPU: the featurisers still build, the ports cannot)
 if [ "${ports[*]}" = featurise ]; then

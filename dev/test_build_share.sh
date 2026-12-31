@@ -75,6 +75,11 @@ both() {        # the unit of one text once, the other twice, whatever the order
   [ ! -s "$r/bin/only" ] || { echo "FAIL: LF_AF2_ONLY in shared build" >&2; exit 1; }
   want both "$(calls "$r")" "af2 flash90_two_tu;af3 flash90_one_tu;af3 flash90_two_tu"
   [ -x "$r/cf-af3" ] && [ -x "$r/cf-af2" ]; want "left over" "$(ls -d "$r"/.jobs.* "$r"/cf-*.o 2>/dev/null || true)" ""
+  local rf="$r/cpp/rfd4p/featurise"
+  [ ! -e "$rf/rfd4p-featurise" ] || { echo "FAIL: af2 af3 built the RFD4-Proteina tool" >&2; exit 1; }
+  run "$r"
+  [ -x "$rf/rfd4p-featurise" ] && [ -x "$rf/assign-probe" ] && [ -x "$rf/superpose-probe" ] ||
+    { echo "FAIL: default build skipped the RFD4-Proteina tools" >&2; exit 1; }
 }
 alone() {       # af2 alone, and af2 beside an af3 that is up to date, compile their own
   local r; r="$(sandbox alone)"; run "$r" af2; want alone "$(calls "$r")" "af2 flash90_one_tu;af2 flash90_two_tu"

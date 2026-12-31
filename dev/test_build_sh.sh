@@ -252,13 +252,25 @@ if grep -q "compute_," "$SB3/bin/nvcc.log" || ! grep -q "arch=compute_80,code=co
   exit 1
 fi
 
+# A named AF3 build needs the shared host object, with no RFD4-Proteina tool or probes.
+rf="$SB3/cpp/rfd4p/featurise"
+for out in rfd4p-featurise rfd4p-featurise.stamp featurise.o assign-probe superpose-probe; do
+  [ ! -e "$rf/$out" ] || { echo "FAIL: af3 built $out" >&2; exit 1; }
+done
+PATH="$SB3/bin:/usr/bin:/bin" bash "$SB3/build.sh" --archs="75 80 " af3 featurise >/dev/null 2>&1
+[ -x "$rf/rfd4p-featurise" ] && [ -f "$rf/featurise.o" ] && [ -x "$rf/superpose-probe" ] ||
+  { echo "FAIL: af3 featurise skipped RFD4-Proteina tools" >&2; exit 1; }
+
 # A searchable directory can pass -x with a matching stamp. Neither mv nor ln
 # should install anything inside a directory occupying an output name.
 for dest in "$SB3"/{cf-af3,cpp/featurise/{featurise,fetch-weights,standalone.o},cpp/rfd4p/featurise/assign-probe}; do
   mv "$dest" "$dest.saved"
   mkdir "$dest"
   echo keep > "$dest/featurise"
-  if PATH="$SB3/bin:/usr/bin:/bin" bash "$SB3/build.sh" --archs="75 80 " af3 >/dev/null 2>&1; then
+  if [ "$dest" = "$rf/assign-probe" ]; then
+    PATH="$SB3/bin:/usr/bin:/bin" bash "$SB3/build.sh" --archs="75 80 " af3 >/dev/null 2>&1
+  fi
+  if PATH="$SB3/bin:/usr/bin:/bin" bash "$SB3/build.sh" --archs="75 80 " af3 featurise >/dev/null 2>&1; then
     echo "FAIL: accepted a directory at $dest" >&2; exit 1
   fi
   grep -qx keep "$dest/featurise"
@@ -898,11 +910,14 @@ echo '#include "../src/generate.cuh"' > "$rf/featurise.cpp"
 printf '#include "../../../rfd4p/src/decoder.cuh"\n#include "../../../rfd4p/src/sampler.cuh"\n' \
   > "$SB4/cpp/rfd4p/src/generate.cuh"
 touch "$SB4/rfd4p/src/"{decoder,sampler}.cuh
-run4
+run4 featurise
 for name in decoder sampler; do
   before="$(cat "$rf/rfd4p-featurise.stamp")"
   echo change > "$SB4/rfd4p/src/$name.cuh"
   run4
+  [ "$(cat "$rf/rfd4p-featurise.stamp")" = "$before" ] ||
+    { echo "FAIL: af3 alone refreshed the RFD4-Proteina tool" >&2; exit 1; }
+  run4 featurise
   [ "$(cat "$rf/rfd4p-featurise.stamp")" != "$before" ] ||
     { echo "FAIL: missed transitive rfd4p header $name.cuh" >&2; exit 1; }
   want4 "host-only edit to $name.cuh" 0 0 0
