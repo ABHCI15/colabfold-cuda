@@ -119,6 +119,24 @@ int main() {
     check("recompute_uses_replay", sbFitWidth(false, 0.5, nKwide, nN), nN);
   }
 
+  // sbScaled carries the kept cost by the atom ratio. That it is the right ratio is measured, not assumed: on an
+  // RTX 4090 with OpenBind-0 the diffusion saves are a fixed allocation per atom per sample -- five chunks over
+  // crops 256..512 and widths 4..24 give 62088 B an atom with a spread of 1.5 B, 0.002%. So a cost measured at one
+  // crop has to reproduce the cost measured at another through this function, in both directions. The numbers are
+  // the measured kept bytes of a 4-wide chunk at each crop; the constant itself is model-specific and is not
+  // asserted here, only the scaling that makes it one.
+  {
+    auto near = [](double a, double b) { return (a > b ? a - b : b - a) <= 2e-4 ? 1 : 0; };
+    const double k256 = 1.4211 / 4, k384 = 2.1316 / 4, k512 = 2.8422 / 4;   // GiB a sample
+    const size_t a256 = 256 * 24, a384 = 384 * 24, a512 = 512 * 24;
+    check("kept_scales_up_256_to_384", near(sbScaled(k256, a256, a384), k384), 1);
+    check("kept_scales_up_256_to_512", near(sbScaled(k256, a256, a512), k512), 1);
+    check("kept_scales_down_512_to_384", near(sbScaled(k512, a512, a384), k384), 1);
+    check("kept_scales_down_512_to_256", near(sbScaled(k512, a512, a256), k256), 1);
+    // and the failure this guards: carrying the cost without scaling it misses by the atom ratio
+    check("unscaled_512_misses_at_256", near(k512, k256), 0);
+  }
+
   // Edges: nothing to keep, and a fit that cannot hold even one sample.
   check("keep_none", sbKeepWins(48, 0, 48, chunkMs, replayMs) ? 1 : 0, 0);
   check("fit_floor_is_one", sbFitIn(1, 1 << 30, 48), 1);
