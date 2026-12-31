@@ -5234,6 +5234,18 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
         M.meta(B + ".singleAttention.dimension") == 24 && plBytes <= cardBytes() / 16)
       return true;
 #endif
+#ifndef LF_ST_FORK_LONG_SM89
+#define LF_ST_FORK_LONG_SM89 0
+#endif
+#if LF_ST_FORK_LONG_SM89 != 0 && LF_ST_FORK_LONG_SM89 != 1
+#error "LF_ST_FORK_LONG_SM89 must be 0 or 1"
+#endif
+#if LF_ST_FORK_LONG_SM89
+    if (stForkLong && std::is_same_v<T, half> && !extraBias && !TIGHT_STACK &&
+        ccOf() == 89 && n <= 4096 &&
+        M.meta(B + ".singleAttention.dimension") == 24 && plBytes <= cardBytes() / 16)
+      return true;
+#endif
     return stForkLong && std::is_same_v<T, half> && !TIGHT_STACK && lnhTinWanted(C, extraBias, B) &&
            M.meta(B + ".singleAttention.dimension") == 24;
   };
