@@ -309,6 +309,11 @@ Chains are named A, B, C, ... in the job's order, polymers before ligands, whate
 The mmCIF is written as AlphaFold 3 writes it (entities, polymer sequences and chains declared, pLDDT in
 `B_iso_or_equiv`), so AlphaFold 3's own reader and gemmi both load it.
 
+Its first lines carry `--out`'s basename, as `data_<name>` and `_entry.id '<name>'`. **Two folds written to
+different paths therefore differ in those two lines whatever else they do**, so a parity check that hashes the
+files has to write both to the same path, or replace both fields before hashing. Comparing the hashes of
+`a.cif` and `b.cif` reports a difference that is only ever their names.
+
 Samples are ranked by AlphaFold 3's ranking score, `0.8 ipTM + 0.2 pTM + 0.5 fraction_disordered - 100 has_clash`
 (pTM alone for one chain); `has_clash` and `fraction_disordered` are exact against AlphaFold 3's own functions.
 Protenix-2, Mol-1, Nucleo, OpenDDE and OpenDDE-v2 use Protenix's score and clash test instead: `0.8 ipTM + 0.2 pTM - 100 has_clash`,
