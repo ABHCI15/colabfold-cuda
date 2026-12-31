@@ -31,6 +31,31 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#include <cfenv>
+#include <type_traits>
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64))
+#include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#endif
+#if !defined(__CUDACC__) && defined(__x86_64__) && \
+    ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#define OF3_X86_RUNTIME_AVX2 1
+#else
+#define OF3_X86_RUNTIME_AVX2 0
+#endif
+#if OF3_X86_RUNTIME_AVX2 && \
+    ((defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 9) || (defined(__clang__) && __clang_major__ >= 10))
+#define OF3_X86_RUNTIME_AVX512 1
+#else
+#define OF3_X86_RUNTIME_AVX512 0
+#endif
+#if defined(__GLIBC__) || defined(__APPLE__)
+#define OF3_ZIV_EXP_OK 1
+#else
+#define OF3_ZIV_EXP_OK 0
+#endif
 
 namespace of3 {
 
@@ -124,6 +149,617 @@ static inline void evalLddt4(double del, double& eOut, double& deOut) noexcept {
   }
   eOut = e;
   deOut = de;
+}
+
+static constexpr double EXP_INV_LN2_128 = 184.66496523378731618097;
+static constexpr double EXP_LN2_128_HI = 0x1.62e42fefa39efp-8;
+static constexpr double EXP_LN2_128_LO = 0x1.abc9e3b39803fp-63;
+#if defined(__GLIBC__)
+// Double-double Ziv residual thresholds matching glibc >= 2.27 (<= 0.502 ULP max error):
+// 0.94 * 2^-53 = 0.47 ULP on [1, 2) and 0.94 * 2^-54 on [0.5, 1), leaving >15x safety margin.
+static constexpr double EXP_ZIV_THR_GE1 = 0.94 * 0x1p-53;
+static constexpr double EXP_ZIV_THR_LT1 = 0.94 * 0x1p-54;
+#else
+static constexpr double EXP_ZIV_THR_GE1 = 0.90 * 0x1p-53;
+static constexpr double EXP_ZIV_THR_LT1 = 0.90 * 0x1p-54;
+#endif
+
+static inline int ctz64(uint64_t m) noexcept {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+  unsigned long idx = 0;
+  _BitScanForward64(&idx, m);
+  return (int)idx;
+#elif defined(_MSC_VER)
+  unsigned long idx = 0;
+  if ((uint32_t)m != 0u) {
+    _BitScanForward(&idx, (uint32_t)m);
+    return (int)idx;
+  }
+  _BitScanForward(&idx, (uint32_t)(m >> 32));
+  return (int)idx + 32;
+#else
+  return __builtin_ctzll(m);
+#endif
+}
+
+alignas(64) static constexpr double EXP_T_HI[128] = {
+  1.00000000000000000e+00, 1.00542990111280273e+00, 1.01088928605170048e+00, 1.01637831491095310e+00,
+  1.02189714865411663e+00, 1.02744594911876375e+00, 1.03302487902122841e+00, 1.03863410196137873e+00,
+  1.04427378242741375e+00, 1.04994408580068721e+00, 1.05564517836055716e+00, 1.06137722728926209e+00,
+  1.06714040067682370e+00, 1.07293486752597556e+00, 1.07876079775711986e+00, 1.08461836221330921e+00,
+  1.09050773266525769e+00, 1.09642908181637688e+00, 1.10238258330784089e+00, 1.10836841172367873e+00,
+  1.11438674259589243e+00, 1.12043775240960675e+00, 1.12652161860824185e+00, 1.13263851959871920e+00,
+  1.13878863475669156e+00, 1.14497214443180417e+00, 1.15118922995298267e+00, 1.15744007363375112e+00,
+  1.16372485877757748e+00, 1.17004376968325019e+00, 1.17639699165028122e+00, 1.18278471098434101e+00,
+  1.18920711500272103e+00, 1.19566439203982733e+00, 1.20215673145270308e+00, 1.20868432362658162e+00,
+  1.21524735998046896e+00, 1.22184603297275762e+00, 1.22848053610687002e+00, 1.23515106393693341e+00,
+  1.24185781207348400e+00, 1.24860097718920482e+00, 1.25538075702469110e+00, 1.26219735039425074e+00,
+  1.26905095719173322e+00, 1.27594177839639200e+00, 1.28287001607877826e+00, 1.28983587340666572e+00,
+  1.29683955465100964e+00, 1.30388126519193581e+00, 1.31096121152476441e+00, 1.31807960126606405e+00,
+  1.32523664315974132e+00, 1.33243254708316150e+00, 1.33966752405330292e+00, 1.34694178623294580e+00,
+  1.35425554693689265e+00, 1.36160902063822475e+00, 1.36900242297459052e+00, 1.37643597075453017e+00,
+  1.38390988196383202e+00, 1.39142437577192624e+00, 1.39897967253831124e+00, 1.40657599381901544e+00,
+  1.41421356237309515e+00, 1.42189260216916558e+00, 1.42961333839197002e+00, 1.43737599744898237e+00,
+  1.44518080697704665e+00, 1.45302799584905262e+00, 1.46091779418064704e+00, 1.46885043333698184e+00,
+  1.47682614593949935e+00, 1.48484516587275239e+00, 1.49290772829126484e+00, 1.50101406962642558e+00,
+  1.50916442759342284e+00, 1.51735904119821474e+00, 1.52559815074453842e+00, 1.53388199784095591e+00,
+  1.54221082540794074e+00, 1.55058487768499997e+00, 1.55900440023783693e+00, 1.56746963996555300e+00,
+  1.57598084510788650e+00, 1.58453826525249375e+00, 1.59314215134226700e+00, 1.60179275568269341e+00,
+  1.61049033194925428e+00, 1.61923513519486373e+00, 1.62802742185734783e+00, 1.63686744976696441e+00,
+  1.64575547815396495e+00, 1.65469176765619430e+00, 1.66367658032673638e+00, 1.67271017964159663e+00,
+  1.68179283050742900e+00, 1.69092479926930528e+00, 1.70010635371852348e+00, 1.70933776310046293e+00,
+  1.71861929812247793e+00, 1.72795123096183767e+00, 1.73733383527370622e+00, 1.74676738619916905e+00,
+  1.75625216037329945e+00, 1.76578843593327273e+00, 1.77537649252652119e+00, 1.78501661131893496e+00,
+  1.79470907500310717e+00, 1.80445416780662393e+00, 1.81425217550039886e+00, 1.82410338540705341e+00,
+  1.83400808640934243e+00, 1.84396656895862598e+00, 1.85397912508338547e+00, 1.86404604839778898e+00,
+  1.87416763411029996e+00, 1.88434417903233453e+00, 1.89457598158696561e+00, 1.90486334181767414e+00,
+  1.91520656139714740e+00, 1.92560594363612503e+00, 1.93606179349229435e+00, 1.94657441757923322e+00,
+  1.95714412417540018e+00, 1.96777122323317588e+00, 1.97845602638795093e+00, 1.98919884696726634e+00,
+};
+alignas(64) static constexpr double EXP_T_LO[128] = {
+  0.00000000000000000e+00, 9.49918653545503176e-17, -1.52347786033685772e-17, -5.77217007319966003e-17,
+  5.10922502897344389e-17, -4.95607417464537044e-17, 7.60083887402708849e-18, 5.99627378885251062e-17,
+  8.55188970553796489e-17, 5.59293784812700259e-17, 1.75932573877209198e-18, -1.19735370853656576e-17,
+  -7.89985396684158212e-17, -3.83966884335882381e-18, -6.65666043605659260e-17, 3.16615284581634612e-17,
+  -3.04678207981247115e-17, -5.91993348444931582e-17, 5.26603687157069439e-17, -8.78681384518052662e-17,
+  1.04102784568455710e-16, -6.20108590655417875e-17, 5.16585675879545674e-17, 3.23735616673800026e-17,
+  8.91281267602540778e-17, 4.64128989217001066e-17, 3.25071021886382721e-17, -9.12387123113440029e-17,
+  3.82920483692409350e-17, -1.84774420179000469e-18, 5.55420325421807896e-17, 1.54297543007907606e-17,
+  3.98201523146564611e-17, 4.61660367048148140e-17, 6.64498149925230124e-17, -4.74672594522898410e-17,
+  -7.71263069268148813e-17, -1.06110212114026912e-16, -1.89878163130252995e-17, -1.07552443443078414e-16,
+  4.65802759183693679e-17, -8.26181099902196355e-17, -6.71138982129687842e-18, -3.08446488747384647e-17,
+  2.66793213134218610e-18, 9.91543024421429033e-17, 1.71359491824356097e-17, 8.94925753089759172e-17,
+  2.53825027948883150e-17, 8.64767559826787118e-17, -7.18153613551945386e-17, -5.45795582714915350e-17,
+  -2.85873121003886137e-17, -5.10158663091674396e-17, 8.92728259483173198e-17, 3.22406510125467917e-17,
+  7.70094837980298946e-17, 1.53378766127066805e-18, 9.59379791911884877e-17, -6.89858893587180104e-17,
+  -6.77051165879478629e-17, -4.90617486528898932e-17, -9.61421320905132307e-17, 7.03491481213642219e-18,
+  -9.66729331345291345e-17, -1.60778289158902441e-17, -1.20316424890536552e-17, -4.20403401646755661e-17,
+  -3.02375813499398732e-17, -5.77994860939610610e-17, -5.60037718607521580e-17, 8.46588275653362761e-17,
+  -3.48399455689279580e-17, 1.07800867644074808e-16, 1.41929201542840358e-17, -6.41376727579023504e-17,
+  -1.01645532775429504e-16, -4.30869947204334080e-17, -1.10249417123425609e-16, 8.87522684443844614e-17,
+  7.94983480969762086e-17, -1.46007065906893852e-17, 3.78120705335752750e-17, -1.03520617688497220e-16,
+  -1.01369164712783040e-17, -1.93377170345857029e-17, -1.00944065423119637e-16, -6.05491745352778434e-17,
+  2.47071925697978879e-17, 2.09413341542290924e-17, -6.71295508470708409e-17, 7.69832507131987557e-17,
+  -1.01256799136747726e-16, 9.64329430319602866e-17, 5.89099269671309967e-17, -5.47671596459956308e-17,
+  8.19901002058149652e-17, -9.66967147439488017e-17, -8.02371937039770025e-18, -9.86877945663293108e-17,
+  -1.85138041826311099e-17, -1.07509818612046424e-16, 3.16438929929295695e-17, -1.07522904835075145e-16,
+  2.96014069544887331e-17, 9.46131501808326787e-17, 6.42973179655657203e-17, 1.53304001210313138e-17,
+  1.82274584279120868e-17, -5.17722240879331788e-17, -9.96953153892034882e-17, -1.01596278622770831e-16,
+  3.28310722424562720e-17, -5.93974202694996455e-17, 9.76188749072759354e-17, 6.54091268062057171e-17,
+  -6.12276341300414256e-17, -8.22659312553371091e-17, 3.40340353521652967e-17, 6.53385751471827863e-17,
+  -1.06199460561959626e-16, -9.91496376969374093e-17, 1.03323859606763257e-16, 6.81102234953387718e-17,
+  8.96076779103666777e-17, -1.03149280115311315e-16, 4.03887531092781666e-17, 8.20513263836919942e-18,
+};
+
+static inline bool isRoundNearest() noexcept {
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64))
+  return (_mm_getcsr() & _MM_ROUND_MASK) == _MM_ROUND_NEAREST;
+#else
+  return std::fegetround() == FE_TONEAREST;
+#endif
+}
+
+static inline int hwSimdExpMode() noexcept {
+#if OF3_ZIV_EXP_OK && !defined(__CUDACC__)
+#if defined(__AVX512F__)
+  return 2;
+#elif OF3_X86_RUNTIME_AVX512
+  static const int mode = __builtin_cpu_supports("avx512f") ? 2 :
+                          (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+  return mode;
+#elif defined(__AVX2__) && defined(__FMA__)
+  return 1;
+#elif OF3_X86_RUNTIME_AVX2
+  static const int mode = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+  return mode;
+#else
+  return 0;
+#endif
+#else
+  return 0;
+#endif
+}
+
+#if OF3_ZIV_EXP_OK && !defined(__CUDACC__) && (OF3_X86_RUNTIME_AVX512 || defined(__AVX512F__))
+struct alignas(64) ZivExpTable16 {
+  double hi[16];
+  double lo[16];
+  ZivExpTable16() {
+    auto twoSum = [](double a, double b, double& s, double& e) {
+      s = a + b;
+      const double v = s - a;
+      e = (a - (s - v)) + (b - v);
+    };
+    auto twoProd = [](double a, double b, double& p, double& e) {
+      p = a * b;
+      e = std::fma(a, b, -p);
+    };
+    auto ddAdd = [&](double a0, double a1, double b0, double b1, double& r0, double& r1) {
+      double s, e;
+      twoSum(a0, b0, s, e);
+      e += a1 + b1;
+      twoSum(s, e, r0, r1);
+    };
+    auto ddMul = [&](double a0, double a1, double b0, double b1, double& r0, double& r1) {
+      double p, e;
+      twoProd(a0, b0, p, e);
+      e += a0 * b1 + a1 * b0;
+      twoSum(p, e, r0, r1);
+    };
+    const double x0 = 0x1.62e42fefa39efp-1 / 16.0;
+    const double x1 = 0x1.abc9e3b39803fp-56 / 16.0;
+    double s0 = 1.0, s1 = 0.0, t0 = 1.0, t1 = 0.0;
+    for (int k = 1; k <= 18; ++k) {
+      ddMul(t0, t1, x0, x1, t0, t1);
+      const double q0 = t0 / (double)k;
+      double p0, p1, rem0, rem1;
+      twoProd(q0, (double)k, p0, p1);
+      ddAdd(t0, t1, -p0, -p1, rem0, rem1);
+      twoSum(q0, (rem0 + rem1) / (double)k, t0, t1);
+      ddAdd(s0, s1, t0, t1, s0, s1);
+    }
+    hi[0] = 1.0; lo[0] = 0.0;
+    for (int j = 1; j < 16; ++j) ddMul(hi[j - 1], lo[j - 1], s0, s1, hi[j], lo[j]);
+  }
+};
+
+inline const ZivExpTable16& zivExpTable16() {
+  static const ZivExpTable16 tbl;
+  return tbl;
+}
+
+#if OF3_X86_RUNTIME_AVX512
+#if defined(__FMA__)
+__attribute__((target("avx512f")))
+#elif defined(__clang__)
+__attribute__((target("avx512f")))
+#else
+__attribute__((target("avx512f"), optimize("fp-contract=off")))
+#endif
+#endif
+static inline void evalLddt4BatchAvx512(const double* __restrict__ dels, size_t count,
+                                        double* __restrict__ eOut, double* __restrict__ deOut) noexcept {
+#if OF3_X86_RUNTIME_AVX512 && defined(__clang__) && !defined(__FMA__)
+#pragma clang fp contract(off)
+#endif
+  const auto& tbl = zivExpTable16();
+  const __m512d vc = _mm512_setr_pd(0.5, 1.0, 2.0, 4.0, 0.5, 1.0, 2.0, 4.0);
+  const __m512d kLoRange = _mm512_set1_pd(-708.0), kHiRange = _mm512_set1_pd(709.0);
+  const __m512d kZero = _mm512_setzero_pd();
+  const __m512d kInv = _mm512_set1_pd(0x1.71547652b82fep+4);
+  const __m512d kHi = _mm512_set1_pd(0x1.62e42fef00000p-5), kLo = _mm512_set1_pd(0x1.473de6af278edp-38);
+  const __m512d c2 = _mm512_set1_pd(0.5);
+  const __m512d c3 = _mm512_set1_pd(0.16666666666666666);
+  const __m512d c4 = _mm512_set1_pd(0.041666666666666664);
+  const __m512d c5 = _mm512_set1_pd(0.0083333333333333332);
+  const __m512d c6 = _mm512_set1_pd(0.0013888888888888889);
+  const __m512d c7 = _mm512_set1_pd(0.00019841269841269841);
+  const __m512d c8 = _mm512_set1_pd(2.4801587301587302e-05);
+  const __m512d kOne = _mm512_set1_pd(1.0);
+#ifdef __GLIBC__
+  const __m512d kTgt = _mm512_set1_pd(0.97 * 0x1p-53), kTle = _mm512_set1_pd(0.97 * 0x1p-54);
+#else
+  const __m512d kTgt = _mm512_set1_pd(0.92 * 0x1p-53), kTle = _mm512_set1_pd(0.92 * 0x1p-54);
+#endif
+  const __m512i kMask15 = _mm512_set1_epi64(15);
+  const __m512i kAbsMask = _mm512_set1_epi64(0x7fffffffffffffffLL);
+  const __m512i vsign_mask = _mm512_set1_epi64(static_cast<long long>(0x8000000000000000ULL));
+  const __m512d th0 = _mm512_load_pd(tbl.hi), th1 = _mm512_load_pd(tbl.hi + 8);
+  const __m512d tl0 = _mm512_load_pd(tbl.lo), tl1 = _mm512_load_pd(tbl.lo + 8);
+
+  size_t i = 0;
+  for (; i + 1 < count; i += 2) {
+    const __m512d vd = _mm512_setr_pd(dels[i], dels[i], dels[i], dels[i],
+                                      dels[i + 1], dels[i + 1], dels[i + 1], dels[i + 1]);
+    const __m512d vx = _mm512_castsi512_pd(_mm512_xor_si512(_mm512_castpd_si512(_mm512_sub_pd(vc, vd)), vsign_mask));
+    // Tiny nonzero shifts round exp(x) to one, but r^2 or r^4 can underflow.
+    const __m512i mag = _mm512_and_si512(_mm512_castpd_si512(vx), kAbsMask);
+    const __mmask8 safe = _mm512_cmpeq_epi64_mask(mag, _mm512_setzero_si512()) |
+                          _mm512_cmp_epu64_mask(mag, _mm512_castpd_si512(_mm512_set1_pd(0x1p-128)), _MM_CMPINT_GE);
+    const __mmask8 okR = safe & _mm512_cmp_pd_mask(vx, kLoRange, _CMP_GE_OQ) &
+                         _mm512_cmp_pd_mask(vx, kHiRange, _CMP_LE_OQ);
+    const __m512d vxs = _mm512_mask_mov_pd(kZero, okR, vx);
+    const __m512d kd = _mm512_roundscale_pd(_mm512_mul_pd(vxs, kInv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m512i ki = _mm512_cvtepi32_epi64(_mm512_cvtpd_epi32(kd));
+    const __m512i j = _mm512_and_si512(ki, kMask15);
+    const __m512i m = _mm512_srai_epi64(ki, 4);
+    const __m512d rhi = _mm512_fnmadd_pd(kd, kHi, vxs);
+    const __m512d r = _mm512_fnmadd_pd(kd, kLo, rhi);
+    const __m512d rlo = _mm512_fnmadd_pd(kd, kLo, _mm512_sub_pd(rhi, r));
+    const __m512d r2 = _mm512_mul_pd(r, r);
+    const __m512d r4 = _mm512_mul_pd(r2, r2);
+    const __m512d p01 = _mm512_fmadd_pd(r, c3, c2);
+    const __m512d p23 = _mm512_fmadd_pd(r, c5, c4);
+    const __m512d p45 = _mm512_fmadd_pd(r, _mm512_fmadd_pd(r, c8, c7), c6);
+    const __m512d q = _mm512_fmadd_pd(r2, _mm512_fmadd_pd(r4, p45, _mm512_fmadd_pd(r2, p23, p01)), rlo);
+    const __m512d th = _mm512_permutex2var_pd(th0, j, th1);
+    const __m512d tl = _mm512_permutex2var_pd(tl0, j, tl1);
+    const __m512d hr = _mm512_mul_pd(th, r);
+    const __m512d hre = _mm512_fmsub_pd(th, r, hr);
+    const __m512d dlo = _mm512_fmadd_pd(th, q, _mm512_add_pd(_mm512_fmadd_pd(tl, r, tl), hre));
+    const __m512d s1 = _mm512_add_pd(th, hr);
+    const __m512d e1 = _mm512_add_pd(_mm512_sub_pd(th, s1), hr);
+    const __m512d tot = _mm512_add_pd(e1, dlo);
+    const __m512d res = _mm512_add_pd(s1, tot);
+    const __m512d err = _mm512_add_pd(_mm512_sub_pd(s1, res), tot);
+    const __m512d absErr = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(err), kAbsMask));
+    const __mmask8 gt1 = _mm512_cmp_pd_mask(res, kOne, _CMP_GT_OQ);
+    const __m512d thr = _mm512_mask_blend_pd(gt1, kTle, kTgt);
+    const __mmask8 okE = _mm512_cmp_pd_mask(absErr, thr, _CMP_LT_OQ);
+    uint8_t bm = (uint8_t)(~(okR & okE));
+    const __m512d sc = _mm512_castsi512_pd(_mm512_add_epi64(_mm512_castpd_si512(res), _mm512_slli_epi64(m, 52)));
+
+    alignas(64) double ex[8];
+    _mm512_store_pd(ex, sc);
+    if (__builtin_expect(bm != 0, 0)) {
+      alignas(64) double xv[8];
+      _mm512_store_pd(xv, vx);
+      while (bm) {
+        const int lane = ctz64(bm);
+        bm &= (uint8_t)(bm - 1);
+        ex[lane] = std::exp(xv[lane]);
+      }
+    }
+    double e0 = 0.0, de0 = 0.0, e1s = 0.0, de1s = 0.0;
+    for (int lane = 0; lane < 4; ++lane) {
+      const double s0 = 1.0 / (1.0 + ex[lane]);
+      e0 += s0 / 4.0;
+      de0 -= s0 * (1.0 - s0) / 4.0;
+      const double s1v = 1.0 / (1.0 + ex[lane + 4]);
+      e1s += s1v / 4.0;
+      de1s -= s1v * (1.0 - s1v) / 4.0;
+    }
+    eOut[i] = e0;
+    deOut[i] = de0;
+    eOut[i + 1] = e1s;
+    deOut[i + 1] = de1s;
+  }
+  if (i < count) evalLddt4(dels[i], eOut[i], deOut[i]);
+}
+
+template <class R>
+#if OF3_X86_RUNTIME_AVX512
+__attribute__((target("avx512f")))
+#endif
+static inline double fillExpAvx512(const R* __restrict__ lg, int K, double* __restrict__ ex) noexcept {
+  double mx = (double)lg[0];
+  {
+    int k = 0;
+    if constexpr (std::is_same_v<R, float>) {
+      if (K >= 16) {
+        __m512 vm = _mm512_set1_ps(lg[0]);
+        for (; k + 15 < K; k += 16) {
+          const __m512 v = _mm512_loadu_ps(lg + k);
+          vm = _mm512_mask_mov_ps(vm, _mm512_cmp_ps_mask(v, vm, _CMP_GT_OQ), v);
+        }
+        alignas(64) float tmp[16];
+        _mm512_store_ps(tmp, vm);
+        float mf = tmp[0];
+        for (int i = 1; i < 16; ++i) mf = std::max(mf, tmp[i]);
+        mx = (double)mf;
+      }
+    } else if constexpr (std::is_same_v<R, double>) {
+      if (K >= 8) {
+        __m512d vm = _mm512_set1_pd(lg[0]);
+        for (; k + 7 < K; k += 8) {
+          const __m512d v = _mm512_loadu_pd(lg + k);
+          vm = _mm512_mask_mov_pd(vm, _mm512_cmp_pd_mask(v, vm, _CMP_GT_OQ), v);
+        }
+        alignas(64) double tmp[8];
+        _mm512_store_pd(tmp, vm);
+        mx = tmp[0];
+        for (int i = 1; i < 8; ++i) mx = std::max(mx, tmp[i]);
+      }
+    }
+    for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+  }
+  const auto& tbl = zivExpTable16();
+  const __m512d vmx = _mm512_set1_pd(mx);
+  const __m512d kLoRange = _mm512_set1_pd(-708.0), kHiRange = _mm512_set1_pd(709.0);
+  const __m512d kZero = _mm512_setzero_pd();
+  const __m512d kInv = _mm512_set1_pd(0x1.71547652b82fep+4);
+  const __m512d kHi = _mm512_set1_pd(0x1.62e42fef00000p-5), kLo = _mm512_set1_pd(0x1.473de6af278edp-38);
+  const __m512d c2 = _mm512_set1_pd(0.5);
+  const __m512d c3 = _mm512_set1_pd(0.16666666666666666);
+  const __m512d c4 = _mm512_set1_pd(0.041666666666666664);
+  const __m512d c5 = _mm512_set1_pd(0.0083333333333333332);
+  const __m512d c6 = _mm512_set1_pd(0.0013888888888888889);
+  const __m512d c7 = _mm512_set1_pd(0.00019841269841269841);
+  const __m512d c8 = _mm512_set1_pd(2.4801587301587302e-05);
+  const __m512d kOne = _mm512_set1_pd(1.0);
+#ifdef __GLIBC__
+  const __m512d kTgt = _mm512_set1_pd(0.97 * 0x1p-53), kTle = _mm512_set1_pd(0.97 * 0x1p-54);
+#else
+  const __m512d kTgt = _mm512_set1_pd(0.92 * 0x1p-53), kTle = _mm512_set1_pd(0.92 * 0x1p-54);
+#endif
+  const __m512i kMask15 = _mm512_set1_epi64(15);
+  const __m512i kAbsMask = _mm512_set1_epi64(0x7fffffffffffffffLL);
+  const __m512d th0 = _mm512_load_pd(tbl.hi), th1 = _mm512_load_pd(tbl.hi + 8);
+  const __m512d tl0 = _mm512_load_pd(tbl.lo), tl1 = _mm512_load_pd(tbl.lo + 8);
+
+  uint64_t badLo = 0, badHi = 0;
+  int k = 0;
+  for (; k + 7 < K; k += 8) {
+    __m512d raw;
+    if constexpr (std::is_same_v<R, float>) raw = _mm512_cvtps_pd(_mm256_loadu_ps(lg + k));
+    else raw = _mm512_loadu_pd(lg + k);
+    const __m512d vx = _mm512_sub_pd(raw, vmx);
+    // Tiny nonzero shifts round exp(x) to one, but r^2 or r^4 can underflow.
+    const __m512i mag = _mm512_and_si512(_mm512_castpd_si512(vx), kAbsMask);
+    const __mmask8 safe = _mm512_cmpeq_epi64_mask(mag, _mm512_setzero_si512()) |
+                          _mm512_cmp_epu64_mask(mag, _mm512_castpd_si512(_mm512_set1_pd(0x1p-128)), _MM_CMPINT_GE);
+    const __mmask8 okR = safe & _mm512_cmp_pd_mask(vx, kLoRange, _CMP_GE_OQ) &
+                         _mm512_cmp_pd_mask(vx, kHiRange, _CMP_LE_OQ);
+    const __m512d vxs = _mm512_mask_mov_pd(kZero, okR, vx);
+    const __m512d kd = _mm512_roundscale_pd(_mm512_mul_pd(vxs, kInv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m512i ki = _mm512_cvtepi32_epi64(_mm512_cvtpd_epi32(kd));
+    const __m512i j = _mm512_and_si512(ki, kMask15);
+    const __m512i m = _mm512_srai_epi64(ki, 4);
+    const __m512d rhi = _mm512_fnmadd_pd(kd, kHi, vxs);
+    const __m512d r = _mm512_fnmadd_pd(kd, kLo, rhi);
+    const __m512d rlo = _mm512_fnmadd_pd(kd, kLo, _mm512_sub_pd(rhi, r));
+    const __m512d r2 = _mm512_mul_pd(r, r);
+    const __m512d r4 = _mm512_mul_pd(r2, r2);
+    const __m512d p01 = _mm512_fmadd_pd(r, c3, c2);
+    const __m512d p23 = _mm512_fmadd_pd(r, c5, c4);
+    const __m512d p45 = _mm512_fmadd_pd(r, _mm512_fmadd_pd(r, c8, c7), c6);
+    const __m512d q = _mm512_fmadd_pd(r2, _mm512_fmadd_pd(r4, p45, _mm512_fmadd_pd(r2, p23, p01)), rlo);
+    const __m512d th = _mm512_permutex2var_pd(th0, j, th1);
+    const __m512d tl = _mm512_permutex2var_pd(tl0, j, tl1);
+    const __m512d hr = _mm512_mul_pd(th, r);
+    const __m512d hre = _mm512_fmsub_pd(th, r, hr);
+    const __m512d dlo = _mm512_fmadd_pd(th, q, _mm512_add_pd(_mm512_fmadd_pd(tl, r, tl), hre));
+    const __m512d s1 = _mm512_add_pd(th, hr);
+    const __m512d e1 = _mm512_add_pd(_mm512_sub_pd(th, s1), hr);
+    const __m512d tot = _mm512_add_pd(e1, dlo);
+    const __m512d res = _mm512_add_pd(s1, tot);
+    const __m512d err = _mm512_add_pd(_mm512_sub_pd(s1, res), tot);
+    const __m512d absErr = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(err), kAbsMask));
+    const __mmask8 gt1 = _mm512_cmp_pd_mask(res, kOne, _CMP_GT_OQ);
+    const __m512d thr = _mm512_mask_blend_pd(gt1, kTle, kTgt);
+    const __mmask8 okE = _mm512_cmp_pd_mask(absErr, thr, _CMP_LT_OQ);
+    const uint8_t bm = (uint8_t)(~(okR & okE));
+    const __m512d sc = _mm512_castsi512_pd(_mm512_add_epi64(_mm512_castpd_si512(res), _mm512_slli_epi64(m, 52)));
+    _mm512_storeu_pd(ex + k, sc);
+
+    if (k < 64) badLo |= ((uint64_t)bm << k);
+    else badHi |= ((uint64_t)bm << (k - 64));
+  }
+  for (; k < K; ++k) ex[k] = std::exp((double)lg[k] - mx);
+  while (badLo) { const int idx = ctz64(badLo); badLo &= badLo - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
+  while (badHi) { const int idx = ctz64(badHi) + 64; badHi &= badHi - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
+  return mx;
+}
+#endif
+
+#if OF3_ZIV_EXP_OK && !defined(__CUDACC__) && (OF3_X86_RUNTIME_AVX2 || (defined(__AVX2__) && defined(__FMA__)))
+#if OF3_X86_RUNTIME_AVX2
+#if defined(__FMA__)
+__attribute__((target("avx2,fma")))
+#elif defined(__clang__)
+__attribute__((target("avx2,fma")))
+#else
+__attribute__((target("avx2,fma"), optimize("fp-contract=off")))
+#endif
+#endif
+static inline void evalLddt4BatchAvx2(const double* __restrict__ dels, size_t count,
+                                      double* __restrict__ eOut, double* __restrict__ deOut) noexcept {
+#if OF3_X86_RUNTIME_AVX2 && defined(__clang__) && !defined(__FMA__)
+#pragma clang fp contract(off)
+#endif
+  const __m256d vc = _mm256_setr_pd(0.5, 1.0, 2.0, 4.0);
+  const __m256d inv_ln2 = _mm256_set1_pd(EXP_INV_LN2_128);
+  const __m256d c1 = _mm256_set1_pd(EXP_LN2_128_HI);
+  const __m256d c2 = _mm256_set1_pd(EXP_LN2_128_LO);
+  const __m256d lo_lim = _mm256_set1_pd(-708.0);
+  const __m256d hi_lim = _mm256_set1_pd(709.0);
+  const __m256d k6 = _mm256_set1_pd(1.0 / 720.0);
+  const __m256d k5 = _mm256_set1_pd(1.0 / 120.0);
+  const __m256d k4 = _mm256_set1_pd(1.0 / 24.0);
+  const __m256d k3 = _mm256_set1_pd(1.0 / 6.0);
+  const __m256d k2 = _mm256_set1_pd(0.5);
+  const __m256d kOne = _mm256_set1_pd(1.0);
+  const __m256d kThrGe1 = _mm256_set1_pd(EXP_ZIV_THR_GE1);
+  const __m256d kThrLt1 = _mm256_set1_pd(EXP_ZIV_THR_LT1);
+  const __m256d vtiny = _mm256_set1_pd(0x1p-64);
+  const __m256d vsign = _mm256_set1_pd(-0.0);
+  const __m128i mask127 = _mm_set1_epi32(127);
+
+  for (size_t i = 0; i < count; ++i) {
+    const __m256d vd = _mm256_set1_pd(dels[i]);
+    const __m256d x = _mm256_xor_pd(_mm256_sub_pd(vc, vd), vsign);
+    const __m256d rng = _mm256_and_pd(_mm256_cmp_pd(x, lo_lim, _CMP_GT_OQ), _mm256_cmp_pd(x, hi_lim, _CMP_LE_OQ));
+    const __m256d bigX = _mm256_cmp_pd(_mm256_andnot_pd(vsign, x), vtiny, _CMP_GE_OQ);
+    const __m256d xs = _mm256_and_pd(x, _mm256_and_pd(rng, bigX));
+    const __m256d kf = _mm256_round_pd(_mm256_mul_pd(xs, inv_ln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m128i ki = _mm256_cvtpd_epi32(kf);
+    const __m128i ji = _mm_and_si128(ki, mask127);
+    const __m128i mi = _mm_srai_epi32(ki, 7);
+
+    __m256d r = _mm256_fnmadd_pd(kf, c2, _mm256_fnmadd_pd(kf, c1, xs));
+    r = _mm256_and_pd(r, _mm256_cmp_pd(_mm256_andnot_pd(vsign, r), vtiny, _CMP_GE_OQ));
+    const __m256d r2 = _mm256_mul_pd(r, r);
+    const __m256d q0 = _mm256_fmadd_pd(r, k3, k2);
+    const __m256d q1 = _mm256_fmadd_pd(r2, k6, _mm256_fmadd_pd(r, k5, k4));
+    const __m256d poly = _mm256_fmadd_pd(r2, _mm256_fmadd_pd(r2, q1, q0), r);
+
+    const __m256d thi = _mm256_i32gather_pd(EXP_T_HI, ji, 8);
+    const __m256d tlo = _mm256_i32gather_pd(EXP_T_LO, ji, 8);
+    const __m256d tail = _mm256_fmadd_pd(thi, poly, tlo);
+    const __m256d s = _mm256_add_pd(thi, tail);
+    const __m256d err = _mm256_andnot_pd(vsign, _mm256_add_pd(_mm256_sub_pd(thi, s), tail));
+    const __m256d thr = _mm256_blendv_pd(kThrLt1, kThrGe1, _mm256_cmp_pd(s, kOne, _CMP_GE_OQ));
+
+    const __m256d ok = _mm256_and_pd(rng, _mm256_cmp_pd(err, thr, _CMP_LT_OQ));
+    const __m256i exp_add = _mm256_slli_epi64(_mm256_cvtepi32_epi64(mi), 52);
+    const __m256d res = _mm256_castsi256_pd(_mm256_add_epi64(_mm256_castpd_si256(s), exp_add));
+
+    alignas(32) double ex[4];
+    _mm256_store_pd(ex, res);
+    uint8_t bm = (uint8_t)((~_mm256_movemask_pd(ok)) & 15);
+    if (__builtin_expect(bm != 0, 0)) {
+      alignas(32) double xv[4];
+      _mm256_store_pd(xv, x);
+      while (bm) {
+        const int lane = ctz64(bm);
+        bm &= (uint8_t)(bm - 1);
+        ex[lane] = std::exp(xv[lane]);
+      }
+    }
+    double e = 0.0, de = 0.0;
+    for (int lane = 0; lane < 4; ++lane) {
+      const double s = 1.0 / (1.0 + ex[lane]);
+      e += s / 4.0;
+      de -= s * (1.0 - s) / 4.0;
+    }
+    eOut[i] = e;
+    deOut[i] = de;
+  }
+}
+
+template <class R>
+#if OF3_X86_RUNTIME_AVX2
+__attribute__((target("avx2,fma")))
+#endif
+static inline double fillExpAvx2Fma(const R* __restrict__ lg, int K, double* __restrict__ ex) noexcept {
+  double mx = (double)lg[0];
+  {
+    int k = 0;
+    if constexpr (std::is_same_v<R, float>) {
+      if (K >= 8) {
+        __m256 vm = _mm256_set1_ps(lg[0]);
+        for (; k + 7 < K; k += 8) {
+          const __m256 v = _mm256_loadu_ps(lg + k);
+          vm = _mm256_blendv_ps(vm, v, _mm256_cmp_ps(v, vm, _CMP_GT_OQ));
+        }
+        alignas(32) float tmp[8];
+        _mm256_store_ps(tmp, vm);
+        float mf = tmp[0];
+        for (int i = 1; i < 8; ++i) mf = std::max(mf, tmp[i]);
+        mx = (double)mf;
+      }
+    } else if constexpr (std::is_same_v<R, double>) {
+      if (K >= 4) {
+        __m256d vm = _mm256_set1_pd(lg[0]);
+        for (; k + 3 < K; k += 4) {
+          const __m256d v = _mm256_loadu_pd(lg + k);
+          vm = _mm256_blendv_pd(vm, v, _mm256_cmp_pd(v, vm, _CMP_GT_OQ));
+        }
+        alignas(32) double tmp[4];
+        _mm256_store_pd(tmp, vm);
+        mx = std::max(std::max(tmp[0], tmp[1]), std::max(tmp[2], tmp[3]));
+      }
+    }
+    for (; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+  }
+  const __m256d vmx = _mm256_set1_pd(mx);
+  const __m256d inv_ln2 = _mm256_set1_pd(EXP_INV_LN2_128);
+  const __m256d c1 = _mm256_set1_pd(EXP_LN2_128_HI);
+  const __m256d c2 = _mm256_set1_pd(EXP_LN2_128_LO);
+  const __m256d lo_lim = _mm256_set1_pd(-708.0);
+  const __m256d hi_lim = _mm256_set1_pd(709.0);
+  const __m256d k6 = _mm256_set1_pd(1.0 / 720.0);
+  const __m256d k5 = _mm256_set1_pd(1.0 / 120.0);
+  const __m256d k4 = _mm256_set1_pd(1.0 / 24.0);
+  const __m256d k3 = _mm256_set1_pd(1.0 / 6.0);
+  const __m256d k2 = _mm256_set1_pd(0.5);
+  const __m256d kOne = _mm256_set1_pd(1.0);
+  const __m256d kThrGe1 = _mm256_set1_pd(EXP_ZIV_THR_GE1);
+  const __m256d kThrLt1 = _mm256_set1_pd(EXP_ZIV_THR_LT1);
+  const __m256d vtiny = _mm256_set1_pd(0x1p-64);
+  const __m256d vsign = _mm256_set1_pd(-0.0);
+  const __m128i mask127 = _mm_set1_epi32(127);
+
+  uint64_t badLo = 0, badHi = 0;
+  int k = 0;
+  for (; k + 3 < K; k += 4) {
+    __m256d xv;
+    if constexpr (std::is_same_v<R, float>) {
+      xv = _mm256_cvtps_pd(_mm_loadu_ps(lg + k));
+    } else {
+      xv = _mm256_loadu_pd(lg + k);
+    }
+    const __m256d x = _mm256_sub_pd(xv, vmx);
+    const __m256d rng = _mm256_and_pd(_mm256_cmp_pd(x, lo_lim, _CMP_GT_OQ), _mm256_cmp_pd(x, hi_lim, _CMP_LE_OQ));
+    const __m256d bigX = _mm256_cmp_pd(_mm256_andnot_pd(vsign, x), vtiny, _CMP_GE_OQ);
+    const __m256d xs = _mm256_and_pd(x, _mm256_and_pd(rng, bigX));
+    const __m256d kf = _mm256_round_pd(_mm256_mul_pd(xs, inv_ln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    const __m128i ki = _mm256_cvtpd_epi32(kf);
+    const __m128i ji = _mm_and_si128(ki, mask127);
+    const __m128i mi = _mm_srai_epi32(ki, 7);
+
+    __m256d r = _mm256_fnmadd_pd(kf, c2, _mm256_fnmadd_pd(kf, c1, xs));
+    r = _mm256_and_pd(r, _mm256_cmp_pd(_mm256_andnot_pd(vsign, r), vtiny, _CMP_GE_OQ));
+    const __m256d r2 = _mm256_mul_pd(r, r);
+    const __m256d q0 = _mm256_fmadd_pd(r, k3, k2);
+    const __m256d q1 = _mm256_fmadd_pd(r2, k6, _mm256_fmadd_pd(r, k5, k4));
+    const __m256d poly = _mm256_fmadd_pd(r2, _mm256_fmadd_pd(r2, q1, q0), r);
+
+    const __m256d thi = _mm256_i32gather_pd(EXP_T_HI, ji, 8);
+    const __m256d tlo = _mm256_i32gather_pd(EXP_T_LO, ji, 8);
+    const __m256d tail = _mm256_fmadd_pd(thi, poly, tlo);
+    const __m256d s = _mm256_add_pd(thi, tail);
+    const __m256d err = _mm256_andnot_pd(vsign, _mm256_add_pd(_mm256_sub_pd(thi, s), tail));
+    const __m256d thr = _mm256_blendv_pd(kThrLt1, kThrGe1, _mm256_cmp_pd(s, kOne, _CMP_GE_OQ));
+
+    const __m256d ok = _mm256_and_pd(rng, _mm256_cmp_pd(err, thr, _CMP_LT_OQ));
+    const __m256i exp_add = _mm256_slli_epi64(_mm256_cvtepi32_epi64(mi), 52);
+    const __m256d res = _mm256_castsi256_pd(_mm256_add_epi64(_mm256_castpd_si256(s), exp_add));
+    _mm256_storeu_pd(ex + k, res);
+
+    const uint64_t bm = (uint64_t)((~_mm256_movemask_pd(ok)) & 15);
+    if (k < 64) badLo |= (bm << k);
+    else badHi |= (bm << (k - 64));
+  }
+  for (; k < K; ++k) ex[k] = std::exp((double)lg[k] - mx);
+  while (badLo) { const int idx = ctz64(badLo); badLo &= badLo - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
+  while (badHi) { const int idx = ctz64(badHi) + 64; badHi &= badHi - 1; ex[idx] = std::exp((double)lg[idx] - mx); }
+  return mx;
+}
+#endif
+
+static inline void evalLddt4Batch(const double* __restrict__ dels, size_t count,
+                                  double* __restrict__ eOut, double* __restrict__ deOut,
+                                  int simdMode) noexcept {
+#if OF3_ZIV_EXP_OK && !defined(__CUDACC__)
+  if (simdMode > 0 && isRoundNearest()) {
+#if OF3_X86_RUNTIME_AVX512 || defined(__AVX512F__)
+    if (simdMode == 2 && count >= 2) {
+      evalLddt4BatchAvx512(dels, count, eOut, deOut);
+      return;
+    }
+#endif
+#if OF3_X86_RUNTIME_AVX2 || (defined(__AVX2__) && defined(__FMA__))
+    if (simdMode >= 1) {
+      evalLddt4BatchAvx2(dels, count, eOut, deOut);
+      return;
+    }
+#endif
+  }
+#else
+  (void)simdMode;
+#endif
+  for (size_t i = 0; i < count; ++i) evalLddt4(dels[i], eOut[i], deOut[i]);
 }
 
 static inline uint64_t hashVoxel(int64_t x, int64_t y, int64_t z) noexcept {
@@ -735,6 +1371,7 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
       std::vector<std::vector<LddtGrad>> chunkGrads((size_t)LOSS_THREADS);
       int usedT = 0;
       const bool wantGrad = (dx != nullptr);
+      const int simdMode = detail::hwSimdExpMode();
       detail::parallelChunks(M, usedT, [&](int tid, size_t a0, size_t a1) {
         auto& es = chunkEs[(size_t)tid];
         auto& out = chunkGrads[(size_t)tid];
@@ -742,6 +1379,11 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
         if (wantGrad) out.reserve((a1 - a0) * 48);
         std::vector<std::pair<uint32_t, double>> hits;
         hits.reserve(256);
+        std::vector<double> hitDel, hitDp, hitDiff, hitDe;
+        hitDel.reserve(256);
+        hitDp.reserve(256);
+        hitDiff.reserve(256);
+        hitDe.reserve(256);
         for (size_t a = a0; a < a1; ++a) {
           const size_t l = live[a];
           const int tl = tok[a];
@@ -784,14 +1426,32 @@ inline Diffusion diffusionLoss(const Layout& L, const std::vector<double>& x, co
           }
           if (hits.empty()) continue;
           std::sort(hits.begin(), hits.end(), [](const auto& p, const auto& q) { return p.first < q.first; });
+          const size_t nH = hits.size();
           const size_t base = es.size();
-          es.resize(base + hits.size());
-          if (wantGrad) out.resize(base + hits.size());
-          for (size_t h = 0; h < hits.size(); ++h) {
-            LddtTerm lt{};
-            evalPair(l, live[hits[h].first], hits[h].second, lt);
-            es[base + h] = lt.e;
-            if (wantGrad) out[base + h] = {(uint32_t)a, hits[h].first, lt.g};
+          es.resize(base + nH);
+          hitDel.resize(nH);
+          hitDe.resize(nH);
+          if (wantGrad) {
+            hitDp.resize(nH);
+            hitDiff.resize(nH);
+            out.resize(base + nH);
+          }
+          const double px0 = x[l * 3], px1 = x[l * 3 + 1], px2 = x[l * 3 + 2];
+          for (size_t h = 0; h < nH; ++h) {
+            const size_t mm = live[hits[h].first];
+            const double dp = std::sqrt(EPS + distSq3(px0 - x[mm * 3], px1 - x[mm * 3 + 1], px2 - x[mm * 3 + 2]));
+            const double diff = dp - hits[h].second + sh;
+            hitDel[h] = std::fabs(diff);
+            if (wantGrad) {
+              hitDp[h] = dp;
+              hitDiff[h] = diff;
+            }
+          }
+          detail::evalLddt4Batch(hitDel.data(), nH, es.data() + base, hitDe.data(), simdMode);
+          if (wantGrad) {
+            for (size_t h = 0; h < nH; ++h) {
+              out[base + h] = {(uint32_t)a, hits[h].first, hitDe[h] * (hitDiff[h] > 0 ? 1 : -1) / hitDp[h]};
+            }
           }
         }
       });
@@ -977,22 +1637,49 @@ inline double lddt(const Layout& L, const std::vector<double>& x, const std::vec
 // cross entropy against a one-hot bin; its gradient (softmax - onehot) * scale added into g
 template <class R> inline double crossEntropy(const R* lg, int K, int bin, double scale, double* g) {
   if (K <= 0 || bin < 0 || bin >= K) return 0;
-  double mx = (double)lg[0];
-  for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
   // Keep the other bins separate: when the target dominates, z can round to 1 and p_target - 1 to 0.
   if (K <= 128) {
     alignas(64) double ex[128];
-    const double target = (double)lg[bin] - mx;
+    double mx = 0.0;
     double other = 0;
-    for (int k = 0; k < bin; ++k) {
-      ex[k] = std::exp((double)lg[k] - mx);
-      other += ex[k];
+    bool simdDone = false;
+#if OF3_ZIV_EXP_OK && !defined(__CUDACC__)
+    if constexpr (std::is_same_v<R, float> || std::is_same_v<R, double>) {
+      const int mode = detail::hwSimdExpMode();
+      if (mode > 0 && K >= 4 && detail::isRoundNearest()) {
+#if OF3_X86_RUNTIME_AVX512 || defined(__AVX512F__)
+        if (mode == 2 && K >= 8) {
+          mx = detail::fillExpAvx512(lg, K, ex);
+          simdDone = true;
+        }
+#endif
+#if OF3_X86_RUNTIME_AVX2 || (defined(__AVX2__) && defined(__FMA__))
+        if (!simdDone) {
+          mx = detail::fillExpAvx2Fma(lg, K, ex);
+          simdDone = true;
+        }
+#endif
+      }
     }
-    for (int k = bin + 1; k < K; ++k) {
-      ex[k] = std::exp((double)lg[k] - mx);
-      other += ex[k];
+#endif
+    if (simdDone) {
+      for (int k = 0; k < bin; ++k) other += ex[k];
+      for (int k = bin + 1; k < K; ++k) other += ex[k];
+    } else {
+      mx = (double)lg[0];
+      for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
+      for (int k = 0; k < bin; ++k) {
+        ex[k] = std::exp((double)lg[k] - mx);
+        other += ex[k];
+      }
+      for (int k = bin + 1; k < K; ++k) {
+        ex[k] = std::exp((double)lg[k] - mx);
+        other += ex[k];
+      }
+      const double t0 = (double)lg[bin] - mx;
+      if (t0 != 0) ex[bin] = std::exp(t0);
     }
-    if (target != 0) ex[bin] = std::exp(target);
+    const double target = (double)lg[bin] - mx;
     const double z = (target == 0 ? 1.0 : ex[bin]) + other;
     if (g) {
       // Store -other in ex[bin] before the branchless loop: preserves cancellation precision
@@ -1002,6 +1689,8 @@ template <class R> inline double crossEntropy(const R* lg, int K, int bin, doubl
     }
     return target == 0 ? std::log1p(other) : std::log(z) - target;
   }
+  double mx = (double)lg[0];
+  for (int k = 1; k < K; ++k) mx = std::max(mx, (double)lg[k]);
   double other = 0;
   for (int k = 0; k < K; ++k) if (k != bin) other += std::exp((double)lg[k] - mx);
   const double target = (double)lg[bin] - mx, z = std::exp(target) + other;
