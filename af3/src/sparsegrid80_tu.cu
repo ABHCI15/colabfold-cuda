@@ -20,6 +20,11 @@
 #endif
 #endif
 
+// Opt-in warp vote for the fixed launch's flattened head and row-pair index.
+#ifndef LF_SPARSE_GRID80_WIDE_HEAD_VOTE
+#define LF_SPARSE_GRID80_WIDE_HEAD_VOTE 0
+#endif
+
 #ifndef LF_SPARSE_GRID80_FAST_SELECTOR
 #define LF_SPARSE_GRID80_FAST_SELECTOR 1
 #endif
@@ -3325,8 +3330,17 @@ sparseFlash80K(
   const int tig = lane & 3;        // 0..3
 
   const unsigned perHead = (unsigned)((rowsTotal + RR - 1) / RR);
+#if LF_SPARSE_GRID80_WIDE_HEAD_VOTE && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 800
+  // grid.y = heads * perHead, with at most 16 heads. Lane zero always
+  // votes, and the highest voting lane is the head of this two-row tile.
+  const unsigned y = blockIdx.y;
+  const unsigned mask = __ballot_sync(0xffffffffu, unsigned(lane) * perHead <= y);
+  const int h = 31 - __clz(mask);
+  const uint32_t bRow = (y - unsigned(h) * perHead) * RR;
+#else
   const int h = (int)(blockIdx.y / perHead);
   const uint32_t bRow = (uint32_t)(blockIdx.y % perHead) * (uint32_t)RR;
+#endif
   const int qb = (int)blockIdx.x;
   const int q0 = qb * BQ;
   if (q0 >= n) return;
