@@ -1956,6 +1956,44 @@ The narrower includes also reduced CPU time by 37% for RFdiffusion, 15% for PLM 
 
 The C++ input tool built in 62.82 seconds, down from 74.56, averaging two builds of each version in opposite orders. Peak memory for the largest compilation fell from 2,589 to 1,770 MB. The resulting tool produced identical files to Batch 62 on 1,500 inputs across ten model families.
 
+### Batch 64
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| `602803c3f`, `a7971a8f2`, `1de3657ed` | NEON | AF3 and ColabFold builds | Skip 25 more AF3 files when none of the requested targets can use them. ColabFold shares one of the nine Hopper files. The build keeps shared files if any target needs them, including the Ampere override for `fg2r64_ada`. |
+| #2015 `LF_GINW16_RS_OPT` 1, on | sacdallago, CODEX | Hopper, OpenDDE in 16 bits | Process Q, K and V separately from the gate in the 384-channel grid input kernel. On H100 with `--no-fp8 --approx=2`, the trunk took 0.5–0.7% less time at 400, 600, 1,000 and 1,400 tokens. Whole folds took 0.0–0.7% less time over eight warm comparisons. All 17 short coordinate digests matched. |
+| `218ef09e7`, `6f9ba3dfa`, `LF_TRI_NATIVE32` and `LF_DIFF_NATIVE48` 2 in builds with `sm_70` | CUBEANS2, CODEX | V100, OpenBind-0 and Boltz-2 | Use the native 32-wide triangle attention and 48-wide diffusion attention kernels together on dense `--no-fp8 --approx=2` jobs. Each switch accepts 0 to disable its kernel and 1 for the earlier, broader experiment. Triangle multiplication has its own switch. |
+| #2016 and `ff0d4a17b` | Ink-33, KITE, CODEX | BioEmu-2 and ESMFold2 | On cards older than Turing, bypass the kernel that emulates matrix instructions. BioEmu-2 budgets thirteen planes for the unfused product and can process long inputs in blocks. Credit only scratch space that the new shape can reuse. |
+| #2013 | NETOCE, CODEX | GPUs that share memory with the host | Apply `--memory` after accounting for shared memory availability, so the reported free space cannot exceed the budget. |
+| #2010 | NETOCE, CODEX | AF3 checks | `dev/tools/af3/gate_room_parity.py` compares the same cases with the card free and with another process holding memory. |
+| #1987 and `d64da34ca`, `LF_OFOLD_TRI_NV4` 0, off | rdk, CODEX | OFold on RTX 50 and RTX PRO 6000, CUDA 12.9 or later | Try a rotated four-bit triangle product. The planning check covers the batch size that fits. |
+| #2008 `LF_DIFF_ADA_F16ACC` 0, off | g-rexceltech, CODEX | GeForce Ada | Try 16-bit accumulation over groups of 64 products in the 8-bit denoiser. |
+| #2009 `LF_TRILSE16_SKIP_CONF` −1, inherit | ChocoParrot, CODEX | V100, optional sparse attention | Set the number of initial dense confidence blocks separately. The default follows the trunk setting. |
+| #2014 `LF_DIFF_BLK16_TAIL_SM89` 0, off | rdk, CODEX | Ada | Limit 16-bit accumulation to the low-noise tail of a mixed diffusion schedule. The high-noise steps retain the existing 8-bit path. |
+| #2019 `LF_GT_2ST_SM86` 0, off | Chokyotager, CODEX | RTX 30 and A10 | Try a two-stage buffer for the 8-bit transition. The output matched on A10, with no gain in whole-fold time. |
+| #2017 and `b54e14774` | MAIZE, CODEX | RosettaFold3 symmetry benchmark | Check the results of all eight timed cases. The repeated rings accept any one common even rotation of the copy labels. |
+| colabfold-cpp #708, #709, #710 | MAIZE | C++ tests | Check the reason for each expected rejection. |
+
+#### Build time
+
+NEON built AF3 from scratch with CUDA 12.8.1 and up to 16 concurrent compiler jobs, with the C++ input tool already built. Each time in seconds is the mean of two builds, one in each order. The Hopper comparison also includes #2015.
+
+| Target | Device binaries, 63 → 64 | CPU seconds, 63 → 64 | Wall seconds, 63 → 64 |
+|---|---:|---:|---:|
+| `sm_80` | 72 → 49 | 1,350.61 → 1,277.59 | 95.37 → 97.12 |
+| `sm_89` | 72 → 57 | 1,355.62 → 1,310.78 | 98.43 → 99.97 |
+| `sm_90a` | 119 → 106 | 4,517.34 → 4,496.75 | 233.15 → 230.35 |
+
+The A100 and Ada builds used 5.4% and 3.3% less CPU time. Both took slightly longer on the clock in both orders. The Hopper build finished 8.60 seconds sooner in one order and 2.99 seconds later in the other.
+
+#### Output and timing checks
+
+Against Batch 63, 534 short output comparisons matched across T4, A10, A100, L40S, H100, B200 and RTX PRO 6000. One more case, Boltz-2 at 1,000 tokens with `--memory=8` on A100, ran out of memory on both builds. It produced no output to compare. These comparisons use short digests and are separate from the accuracy checks.
+
+On a [150 W V100](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8260296461), CUBEANS2 compared the two native attention kernels together against the same build with both disabled. Both used `--no-fp8 --approx=2`, seed 710 and the same triangle multiplication kernel. In warm runs with both orders, OpenBind-0 and Boltz-2 took 3.6% and 3.3% less wall time on 8ad9, and 11.7% and 13.1% less on 8rzk (1,490 tokens). Some reported scores changed by 0.01 between settings. With the native kernels on, the coordinate records on 8ad9 matched between a cold run and two served runs for each model.
+
+On a second H100, three warm comparisons of 16-bit RosettaFold3 at 1,000 tokens changed total time by −0.10%, +0.20% and −0.16%. On A100, OFold total times changed by less than 0.2% at 200, 400 and 1,000 tokens.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
