@@ -1,16 +1,39 @@
-"""Report per-target and macro results from complete 50-compound blocks."""
+"""Report per-target and macro results from complete 50-compound blocks.
+
+Exits 1 if Fast and FP32 disagree beyond RHO_FLOOR or TOP10_FLOOR over the cohort.
+"""
 
 import argparse
 import csv
 import json
 import math
 import statistics
+import sys
 from itertools import groupby
 from pathlib import Path
 
 from prepare import records
 
 ARMS = ("torch", "float32", "fast")
+
+# What --fast-affinity must not do is reorder the screen. README.md reports the two
+# runs of this binary agreeing over the eight targets at rho 0.9964 (binding
+# probability) and 0.9944 (affinity score), and sharing 70 of the 80 top-ten
+# selections, so those three carry a floor. Neither floor is published: each is set
+# far under the reported run so a different card, CUDA version or build cannot fail a
+# clean one. A rank correlation over 1,000 paired compounds and a top-ten overlap
+# catch different faults - swapping only ranks 1-10 with 11-20 empties the overlap
+# while moving rho by about 1e-5 - so neither floor substitutes for the other.
+RHO_FLOOR = 0.95
+GATED_RHO = ("prob_rho", "value_rho")
+# 70 of 80 shared on the reported run; this allows four times that disagreement.
+TOP10_FLOOR = 40
+
+# The remaining agreement numbers stay reported only, on purpose:
+#   *_mae, max_value_diff - in probability and log10(IC50/uM) units. A constant shift
+#     in the affinity score is exactly what a precision or kernel change may legitimately
+#     produce, and there is no published tolerance to tell an acceptable one from a fault.
+#   *_auroc, *_ef1 - screening quality of the model and its weights, not of this switch.
 
 
 def metrics(scores, labels):
@@ -142,12 +165,24 @@ def main():
     print("target", *cols, sep=",")
     for target, row in table.items():
         print(target, *row.values(), sep=",")
+    overall = {k: aggregate(k)(r[k] for r in table.values()) for k in cols}
+    print("overall", *overall.values(), sep=",")
+    bounds = [(k, RHO_FLOOR) for k in GATED_RHO] + [("shared_top10", TOP10_FLOOR)]
+    # A renamed metric must break the gate loudly rather than quietly stop gating.
+    if missing := [k for k, _ in bounds if k not in overall]:
+        raise ValueError(f"gated metrics absent from the table: {missing}")
+    # Written to stderr: stdout is the CSV the README documents.
+    # "not >=" also fails an unordered value, whatever reaches this point.
+    fails = [(k, floor) for k, floor in bounds if not overall[k] >= floor]
+    for k, floor in fails:
+        print(f"FAIL {k} {overall[k]:.4f} (Fast vs FP32, floor {floor:g})", file=sys.stderr)
     print(
-        "overall",
-        *[aggregate(k)(r[k] for r in table.values()) for k in cols],
-        sep=",",
+        "FAIL" if fails else "PASS",
+        "(Fast vs FP32 " + ", ".join(f"{k} >= {f:g}" for k, f in bounds) + ")",
+        file=sys.stderr,
     )
+    return 1 if fails else 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
