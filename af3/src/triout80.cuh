@@ -32,6 +32,11 @@
 #endif
 #ifndef LF_TRIOUT80_STANDALONE
 #include <map>
+#include "liveplanes.cuh"
+#else
+#ifndef LF_TRI_LIVE_PROD_SM80
+#define LF_TRI_LIVE_PROD_SM80 0
+#endif
 #endif
 
 #ifndef LF_TRIOUT80_I8
@@ -323,8 +328,14 @@ triOutI8K80(const __nv_bfloat16* __restrict__ prod,
   // slabs, keeping C as the global weight stride and the norm denominator.
   constexpr int WIDTH = FIXED ? FIXED : C;
   using Cfg = I8Cfg<WIDTH>;
+#if LF_TRI_LIVE_PROD_SM80
+  const int products = FIXED ? K : (LIVE ? (((K >> 16) > 0 && ((K >> 16) - 1) < (K & 0xFFFF)) ? ((K >> 16) - 1) : (K & 0xFFFF)) : C);
+  if constexpr (FIXED) { K = FIXED; }
+  else if constexpr (LIVE) { K = K & 0xFFFF; }
+#else
   const int products = FIXED ? K : C;
   if constexpr (FIXED) K = FIXED;
+#endif
   constexpr int MT = 2, R = 128, XR = 64, BN = 32, BK = 64, KS = C / 32, KB_TOT = C >> 6;
   const int kbLim = LIVE ? (K >> 6) : KB_TOT;
 
@@ -366,7 +377,12 @@ triOutI8K80(const __nv_bfloat16* __restrict__ prod,
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
           const int c = kb * 64 + s * 16 + cLoad0;
+#if LF_TRI_LIVE_PROD_SM80
+          const bool validP = validL && (c < products);
+          to80_cp16(Ps + to80_sw64_bf16(c, pLoad), validP ? (prod + (size_t)c * stride + srcOff) : prod, validP);
+#else
           to80_cp16(Ps + to80_sw64_bf16(c, pLoad), prod + (size_t)c * stride + srcOff, validL && (!FIXED || c < products));
+#endif
         }
       }
     } else {
@@ -636,8 +652,14 @@ triOutF16K80(const __nv_bfloat16* __restrict__ prod,
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int WIDTH = FIXED ? FIXED : C;
   using Cfg = F16Cfg<WIDTH, WARPS, STAGES>;
+#if LF_TRI_LIVE_PROD_SM80
+  const int products = FIXED ? K : (LIVE ? (((K >> 16) > 0 && ((K >> 16) - 1) < (K & 0xFFFF)) ? ((K >> 16) - 1) : (K & 0xFFFF)) : C);
+  if constexpr (FIXED) { K = FIXED; }
+  else if constexpr (LIVE) { K = K & 0xFFFF; }
+#else
   const int products = FIXED ? K : C;
   if constexpr (FIXED) K = FIXED;
+#endif
   static_assert(WARPS == 4 || WARPS == 8);
   static_assert(STAGES == 2 || STAGES == 3);
   constexpr int R = 16 * WARPS, XR = 64, NTH = 32 * WARPS, BN = 32, KS = C / 16, KB32 = C >> 5, KB64 = C >> 6;
@@ -694,7 +716,12 @@ triOutF16K80(const __nv_bfloat16* __restrict__ prod,
 #pragma unroll
         for (int s = 0; s < 64 / C_STEP; ++s) {
           const int c = kb64 * 64 + s * C_STEP + cLoad0;
+#if LF_TRI_LIVE_PROD_SM80
+          const bool validP = validL && (c < products);
+          to80_cp16(Ps + to80_sw64_bf16(c, pLoad), validP ? (prod + (size_t)c * stride + srcOff) : prod, validP);
+#else
           to80_cp16(Ps + to80_sw64_bf16(c, pLoad), prod + (size_t)c * stride + srcOff, validL && (!FIXED || c < products));
+#endif
         }
       }
     } else {
@@ -1157,7 +1184,7 @@ inline bool launchI8Pair16(const __nv_bfloat16* prod, const float* sc, const flo
 
 template <int C>
 inline bool runI8(const __nv_bfloat16* prod, const float* sc, const float* of, const half* Wout,
-                  const half* t2, float* pair, int L, int Lp, RectMap rm, int K) {
+                  const half* t2, float* pair, int L, int Lp, RectMap rm, int K, int prodLim = -1) {
 #if LF_TRIOUT80_I8
   if (!PAIR16 || !eligibleI8Card()) return false;
   constexpr size_t bytes = I8Cfg<C>::SMEM;
@@ -1172,11 +1199,19 @@ inline bool runI8(const __nv_bfloat16* prod, const float* sc, const float* of, c
     return v;
   }();
   if ((plane + 127) / 128 * 2 < (size_t)sms * (C <= 256 ? 3 : 1)) return false;
-  if (K < C && K > 0 && (K % 64 == 0))
+  if (K < C && K > 0 && (K % 64 == 0)) {
+#if LF_TRI_LIVE_PROD_SM80
+    const int kArg = (ccOf() == 80 && prodLim >= 0 && prodLim < K) ? (K | ((prodLim + 1) << 16)) : K;
+    return launchI8Pair16<C, true>(prod, sc, of, Wout, t2, pair, L, Lp, rm, kArg, plane);
+#else
+    (void)prodLim;
     return launchI8Pair16<C, true>(prod, sc, of, Wout, t2, pair, L, Lp, rm, K, plane);
+#endif
+  }
+  (void)prodLim;
   return launchI8Pair16<C, false>(prod, sc, of, Wout, t2, pair, L, Lp, rm, C, plane);
 #else
-  (void)prod; (void)sc; (void)of; (void)Wout; (void)t2; (void)pair; (void)L; (void)Lp; (void)rm; (void)K;
+  (void)prod; (void)sc; (void)of; (void)Wout; (void)t2; (void)pair; (void)L; (void)Lp; (void)rm; (void)K; (void)prodLim;
   return false;
 #endif
 }
@@ -1318,7 +1353,7 @@ inline bool launchF16Typed(const __nv_bfloat16* prod, const float* sc, const flo
 
 template <int C>
 inline bool runF16(const __nv_bfloat16* prod, const float* sc, const float* of, const half* Wout,
-                   const half* t2, float* pair, int L, int Lp, RectMap rm, int K) {
+                   const half* t2, float* pair, int L, int Lp, RectMap rm, int K, int prodLim = -1) {
 #if LF_TRIOUT80_F16
 #if LF_TRIOUT80_F16_EXT
   // Cheap-gate non-ext architectures (Ampere, Hopper, B200) on ccOf() first so
@@ -1381,18 +1416,24 @@ inline bool runF16(const __nv_bfloat16* prod, const float* sc, const float* of, 
     if ((plane + 127) / 128 < (size_t)sms) return false;
   }
   const bool live = (K < C && K > 0 && (K % 64 == 0));
+#if LF_TRI_LIVE_PROD_SM80
+  const int kArg = (live && ccOf() == 80 && prodLim >= 0 && prodLim < K) ? (K | ((prodLim + 1) << 16)) : K;
+#else
+  (void)prodLim;
+  const int kArg = K;
+#endif
   if constexpr (C == 512) {
     static const bool useSt3 = fitsSmem(F16Cfg<512, 8, 3>::SMEM);
     if (useSt3) {
-      return live ? launchF16Typed<512, 8, 3, true>(prod, sc, of, Wout, t2, pair, L, Lp, rm, K, plane)
+      return live ? launchF16Typed<512, 8, 3, true>(prod, sc, of, Wout, t2, pair, L, Lp, rm, kArg, plane)
                   : launchF16Typed<512, 8, 3, false>(prod, sc, of, Wout, t2, pair, L, Lp, rm, C, plane);
     }
   }
   if (!fitsSmem(F16Cfg<C, WARPS, 2>::SMEM)) return false;
-  return live ? launchF16Typed<C, WARPS, 2, true>(prod, sc, of, Wout, t2, pair, L, Lp, rm, K, plane)
+  return live ? launchF16Typed<C, WARPS, 2, true>(prod, sc, of, Wout, t2, pair, L, Lp, rm, kArg, plane)
               : launchF16Typed<C, WARPS, 2, false>(prod, sc, of, Wout, t2, pair, L, Lp, rm, C, plane);
 #else
-  (void)prod; (void)sc; (void)of; (void)Wout; (void)t2; (void)pair; (void)L; (void)Lp; (void)rm; (void)K;
+  (void)prod; (void)sc; (void)of; (void)Wout; (void)t2; (void)pair; (void)L; (void)Lp; (void)rm; (void)K; (void)prodLim;
   return false;
 #endif
 }

@@ -10,6 +10,7 @@
 #pragma once
 #include "kshard.h"
 #include "../../ef2/src/i8mma.cuh"
+#include "liveplanes.cuh"
 
 namespace to8 {
 constexpr int MT = 2, NC = 16, WARPS = 4, R = 16 * WARPS * MT, XR = 16 * WARPS, NTH = 32 * WARPS, LDP = XR + 8, LDO = 36;
@@ -35,8 +36,13 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
   static_assert(sizeof(PT) == 2, "a 16-bit pair");
   static_assert(C % 32 == 0 && (C * (XR / 8)) % NTH == 0 && TILE % 16 == 0 && TSM % 16 == 0, "whole pieces a thread");
   using B16 = __nv_bfloat16;
+#if LF_TRI_LIVE_PROD_SM80
+  const int kLim = LIVE ? (K & 0xFFFF) : C;
+  const int ksLim = LIVE ? (kLim >> 5) : (C / 32);
+#else
   const int kLim = LIVE ? K : C;
   const int ksLim = LIVE ? (K >> 5) : (C / 32);
+#endif
   extern __shared__ __align__(16) unsigned char smem[];
   B16* Ps = (B16*)smem;                                       // [C][LDP]: a round's 64 rows, channel-major
   float* stat = (float*)(smem + Sz<C>::MAIN);                 // [XR] mean, [XR] 1/sd, [XR] |max| of the normed row
@@ -80,11 +86,22 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
   for (int mt = 0; mt < MT; ++mt) {
     // the round's rows: tile row p 8 + i is the block's row ((p / 2) MT + mt) 16 + (p % 2) 8 + i - 16 bytes of a channel
     if constexpr (LIVE) {
+#if LF_TRI_LIVE_PROD_SM80
+      const int pEnc = (K >> 16);
+      const int pLim = (pEnc > 0 && (pEnc - 1) < kLim) ? (pEnc - 1) : kLim;
+      for (int t0_ = 0; t0_ < kLim * (XR / 8); t0_ += NTH) {
+        int t = t0_ + (int)threadIdx.x, c = t / (XR / 8), p = t % (XR / 8);
+        size_t row = row0 + ((p >> 1) * MT + mt) * 16 + (p & 1) * 8;
+        const bool valid = row < plane && c < pLim;
+        cpAsync16(Ps + c * LDP + p * 8, valid ? (prod + (size_t)c * plane + row) : prod, valid);
+      }
+#else
       for (int t0_ = 0; t0_ < kLim * (XR / 8); t0_ += NTH) {
         int t = t0_ + (int)threadIdx.x, c = t / (XR / 8), p = t % (XR / 8);
         size_t row = row0 + ((p >> 1) * MT + mt) * 16 + (p & 1) * 8;
         cpAsync16(Ps + c * LDP + p * 8, prod + (size_t)c * plane + (row < plane ? row : 0), row < plane);
       }
+#endif
     } else {
 #pragma unroll
       for (int t0_ = 0; t0_ < C * (XR / 8); t0_ += NTH) {
@@ -326,7 +343,7 @@ template <int C> inline const unsigned char* packed(const half* Wout) {
 }
 // true where it ran: an Ampere card (int8Asked) whose SM holds three blocks, a bf16 pair
 template <class T2, int C = 256>
-inline bool run(const __nv_bfloat16* prod, const float* sc, const float* of, const half* Wout, const T2* t2, float* pair, int L, int Lp, RectMap rm = {}, int K = C) {
+inline bool run(const __nv_bfloat16* prod, const float* sc, const float* of, const half* Wout, const T2* t2, float* pair, int L, int Lp, RectMap rm = {}, int K = C, int prodLim = -1) {
   static const int perSm = [] { int dev = 0, v = 0; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev)); return v; }();
   constexpr int bytes = (int)Sz<C>::smem;
   const size_t plane = rm.J ? rm.size : (size_t)Lp * Lp;
@@ -337,9 +354,16 @@ inline bool run(const __nv_bfloat16* prod, const float* sc, const float* of, con
   if (K < C && K > 0 && K % 64 == 0) {
     static LF_TLS bool attrL = false;
     if (!attrL) { smemAttr((triOutI8K<P16, T2, C, true>), bytes); attrL = true; }
+#if LF_TRI_LIVE_PROD_SM80
+    const int kArg = (ccOf() == 80 && prodLim >= 0 && prodLim < K) ? (K | ((prodLim + 1) << 16)) : K;
+    triOutI8K<P16, T2, C, true><<<(unsigned)((plane + R - 1) / R), NTH, bytes, STREAM>>>(prod, sc, of, packed<C>(Wout), t2, (P16*)pair, L, Lp, rm, kArg);
+#else
+    (void)prodLim;
     triOutI8K<P16, T2, C, true><<<(unsigned)((plane + R - 1) / R), NTH, bytes, STREAM>>>(prod, sc, of, packed<C>(Wout), t2, (P16*)pair, L, Lp, rm, K);
+#endif
     return true;
   }
+  (void)prodLim;
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((triOutI8K<P16, T2, C, false>), bytes); attr = true; }
   triOutI8K<P16, T2, C, false><<<(unsigned)((plane + R - 1) / R), NTH, bytes, STREAM>>>(prod, sc, of, packed<C>(Wout), t2, (P16*)pair, L, Lp, rm, C);
