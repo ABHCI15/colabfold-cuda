@@ -2063,7 +2063,7 @@ On [GB10](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-
 | #2039, #2054 | MAIZE, AZML-NEON, CODEX | OpenMM reference | Apply the four numerical checks, require finite nonnegative tolerances and validate electrostatics inputs. |
 | #2065, #2066 | MAIZE | Benchmark exit status | Fail when a multi-GPU result differs from one GPU by more than 0.08 Å. The affinity report requires both rank correlations between fast and float32 to reach 0.95 and at least 40 of the 80 top-ten selections to agree. |
 | #2040, #2067 | MAIZE, CODEX | Training checks | Include host tests named `test_*.cpp` once each and run the existing GEMM80 training smoke check. |
-| #2037, #2044, #2055 to #2058, #2062 | MAIZE, AZML-NEON | RFdiffusion and training code | Check all three coordinates, PLM benchmark data and adapter values, loss and template sizes, and batch arithmetic. Limit the work spent matching symmetric bonds. Exhausting the search budget rejects that candidate. |
+| #2037, #2044, #2055 to #2058, #2062 | kierandidi (#2037), AZML-NEON | RFdiffusion and training code | Check all three coordinates, PLM benchmark data and adapter values, loss and template sizes, and batch arithmetic. Limit the work spent matching symmetric bonds. Exhausting the search budget rejects that candidate. |
 | #2059, #2068, #2070, #2071 | AZML-NEON | Sparse attention and the Hopper benchmark | Widen tile and layout arithmetic, validate head and mask indices and preserve the original benchmark row order. |
 
 #### Mol-1 on Ada
