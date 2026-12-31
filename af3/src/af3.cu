@@ -738,6 +738,25 @@ static int foldMain(int argc, char** argv) {
     fl90::PV_HACC_USED = false;
     fl90::PV_HACC_HOLD = false;
     fl90::SPARSE_PASS = false;
+#if LF_FL_SP_CONF != 0
+    static LF_TLS bool spConfHooked = false;
+    if (!spConfHooked) {
+      FORGET_HOOKS.push_back([] {
+        sp_conf::drainPending([](void* p) {
+          CK(lfDeviceSynchronize());
+          CK(lfFree(p));
+          ++MEM_GEN;
+        });
+      });
+      spConfHooked = true;
+    }
+    sp_conf::drainPending([](void* p) {
+      (void)cudaStreamSynchronize(STREAM);
+      const cudaError_t fe = lfFree(p);
+      ++MEM_GEN;
+      if (fe != cudaSuccess) lfFailJob(std::string("sp_conf: failed to free deferred Seer16 metadata: ") + cudaGetErrorString(fe));
+    });
+#endif
 #if LF_FL16_SEER_ADAPT != 0
     fl90::SP_PASS = 0;
     fl90::SP_NBLKS = 48;
@@ -3288,6 +3307,150 @@ static int foldMain(int argc, char** argv) {
     struct JoinMax { std::shared_future<std::vector<double>>& f; ~JoinMax() { if (f.valid()) f.wait(); } } joinMax{maxContact};
     CONF_REUSE = true; CONF_HELD = false;      // (the samples' heads share their target_feat projections: confidence.cuh)
     struct ConfStateReset { ~ConfStateReset() { CONF_DEFER = nullptr; CONF_REUSE = false; CONF_HELD = false; } } confStateReset;
+#if LF_FL_SP_CONF != 0
+    // Opt-in fresh-mask block-sparse TriAttn for confidence.blocks.* (Hopper Seer 8b/16b & Ampere sparsegrid80).
+    // Strictly gated on --approx=2 --spatt, dynamic C=128/H=4/D=32 dims, and deterministic pre-allocation.
+    sp_conf::Guard spConfGuard;
+    if (sp_conf::enabled()) {
+      const int confC = M.has("confidence.pairChannels") ? (int)M.meta("confidence.pairChannels") : 0;
+      int confBlks = 0;
+      while (M.has("confidence.blocks." + std::to_string(confBlks) + ".singleChannels")) ++confBlks;
+      bool confBlockDimsOk = (confC == 128 && confBlks > 0);
+      int confHeads = 0, confDim = 0;
+      for (int b = 0; b < confBlks && confBlockDimsOk; ++b) {
+        const std::string bp = "confidence.blocks." + std::to_string(b);
+        const std::string a1 = bp + ".pairAttention1", a2 = bp + ".pairAttention2";
+        if (!M.has(a1 + ".heads") || !M.has(a1 + ".dimension") ||
+            !M.has(a2 + ".heads") || !M.has(a2 + ".dimension")) {
+          confBlockDimsOk = false;
+          break;
+        }
+        const int h1 = (int)M.meta(a1 + ".heads"), d1 = (int)M.meta(a1 + ".dimension");
+        const int h2 = (int)M.meta(a2 + ".heads"), d2 = (int)M.meta(a2 + ".dimension");
+        if (h1 != 4 || d1 != 32 || h2 != 4 || d2 != 32) {
+          confBlockDimsOk = false;
+          break;
+        }
+        confHeads = h1; confDim = d1;
+      }
+      sp_conf::CommonGate cg{};
+      cg.enabled = true;
+      cg.sparseAllowed = sparseAllowed();
+      cg.approx2 = approxAllowed(2);
+      cg.allowApprox = lfmath::allowApprox();
+      cg.fast = fast;
+      cg.confHalf = CONF_HALF;
+      cg.trunkPair16 = TRUNK_PAIR16;
+      cg.structural = structural;
+      cg.sharded = sharded(t);
+      cg.world = mg::WORLD;
+      cg.hasShardedConf = !shardedConf.empty();
+      cg.hf3 = M.flag("confidence.hf3");
+      cg.parallelPairformer = M.flag("trunk.dialect.parallelPairformer");
+      cg.bf16TriAttBias = M.flag("trunk.dialect.bf16TriAttBias");
+      cg.maskAllOnes = MASK_ALL_ONES;
+      cg.pairMaskNull = (t.pairMask == nullptr);
+      cg.pvHaccOff = fl90::PV_HACC_OFF;
+      cg.pvHaccHold = fl90::PV_HACC_HOLD;
+      cg.confC = confC;
+      cg.confHeads = confHeads;
+      cg.confDim = confDim;
+      cg.confBlocks = confBlks;
+      cg.allBlockDimsMatch = confBlockDimsOk;
+      cg.n = t.n;
+#if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+      {
+        sp_conf::HopperGate hg{};
+        hg.common = cg;
+        hg.hopperKernels = hopperKernels();
+        hg.seerCompiled = true;
+        hg.fp8Asked = fp8Asked90();
+        hg.fp8PhaseMatches = (fp8TriHopper() == fp8Asked90());
+        hg.shortPair128 = shortPair((size_t)t.n * t.n, 128);
+        hg.hasAsymId = M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n;
+#if LF_FL8_SP_SEER_4K != 0
+        hg.seer8Compiled = true;
+        hg.minN8 = LF_FL8_SEER_4K_MIN_N;
+#if LF_FL8_SEER_SHORT
+        hg.short8Allowed = seer8ShortModel && fl90::SEER_JOINT_MODEL && seer::short8Band(t.n);
+#endif
+#endif
+#if LF_FL16_SP_SEER != 0
+        hg.seer16Compiled = true;
+        hg.minN16 = LF_FL16_SEER_MIN_N;
+#endif
+        hg.pv8tRefused = fl90::PV8T_REFUSED;
+        hg.pv8tWillConsume = fl90::pv8tWillConsume(t.n, 4, 32);
+        hg.kv16PackWillConsume = fl90::kv16PackWillConsume(t.n, 4, 32);
+        hg.maxN = seer::MAX_N16;
+        if (sp_conf::hopperEligible(hg)) {
+          if (capturingNow()) {
+            lfFailJob("sp_conf: cannot pre-allocate Seer16 metadata during CUDA graph capture");
+          }
+          sp_conf::drainPending([](void* p) {
+            (void)cudaStreamSynchronize(STREAM);
+            const cudaError_t fe = lfFree(p);
+            ++MEM_GEN;
+            if (fe != cudaSuccess) lfFailJob(std::string("sp_conf: failed to free deferred Seer16 metadata: ") + cudaGetErrorString(fe));
+          });
+          auto& sm = seer::metaDev16();
+          if (sm.qMean != nullptr) {
+            lfFailJob("sp_conf: unexpected live Seer16 metadata before confidence");
+          }
+          const uint64_t confChainFloor = sp_conf::computeChainFloorMask(M.i("batch.asymId"), t.n);
+          const size_t elems = sp_conf::seer16Elems(t.n);
+          constexpr size_t scores = (size_t)seer::SELECTOR_HEADS * seer::MAX_TILES16 * seer::MAX_TILES16;
+          const size_t bytes = sp_conf::seer16Bytes(t.n, seer::SELECTOR_HEADS, seer::MAX_TILES16, seer::SP_BUF64_BYTES);
+          half* q = nullptr;
+          ++MEM_GEN;
+          const cudaError_t err = lfMalloc(&q, bytes);
+          if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            lfFailJob("sp_conf: deterministic Seer16 pre-allocation failed (" + std::to_string(bytes) +
+                      " bytes): " + std::string(cudaGetErrorString(err)));
+          }
+          auto* b = reinterpret_cast<float*>(q + 2 * elems);
+          sm = { q, q + elems, b, reinterpret_cast<uint32_t*>(b + scores) };
+          sp_conf::HostBindings hb{};
+          hb.sparsePass = &fl90::SPARSE_PASS;
+          hb.seerReady = &fl90::SEER_READY;
+          hb.chainFloorMask = &seer::FL16_CHAIN_FLOOR_MASK;
+          hb.bytes16Model = &bytes16::MODEL;
+          hb.clearSeerMeta = []() noexcept { seer::metaDev16() = {}; };
+          spConfGuard.armHopper(q, confChainFloor, !fp8Asked90(), hb);
+        }
+      }
+#endif
+#if LF_SPARSE_GRID80
+      if (!spConfGuard.hopper) {
+        sp_conf::AmpereGate ag{};
+        ag.common = cg;
+        ag.sparseGrid80Compiled = true;
+        ag.hopperKernels = hopperKernels();
+        const int cc = ccOf();
+#if LF_SPARSE_GRID80_WIDE_SM80
+        ag.wideOn = sparsegrid80::WIDE_ON;
+        ag.wideDeviceOk = sparsegrid80::wideFixedDevice(cc);
+#if LF_SPARSE_GRID80_ADAPT_SKIP_CONF
+        ag.wideAdaptSkipConf = sparsegrid80::wideAdaptActive();
+#endif
+        ag.wideMinN = (cc == 89) ? LF_SPARSE_GRID80_WIDE_MIN_SM89 : LF_SPARSE_GRID80_WIDE_MIN_N;
+        ag.wideKKeep = sparsegrid80::wideAdaptActive() ? sparsegrid80::WIDE_ADAPT_K_MIN : sparsegrid80::wideKKeep(t.n);
+#endif
+        ag.beanOn = sparsegrid80::ON;
+        ag.beanArchOk = LF_SPARSE_GRID80_ALL_SM80 ? (cc >= 80)
+            : (cc == 86 || (LF_SPARSE_GRID80_SM80 && cc == 80) || (LF_SPARSE_GRID80_OTHER && cc >= 80 && cc < 90));
+        ag.beanMinN = sparsegrid80::minTokens(cc);
+        ag.beanKKeep = sparsegrid80::K_KEEP;
+        ag.bk = sparsegrid80::BK;
+        ag.maxNkBlk = sparsegrid80::MAX_NK_BLK;
+        if (sp_conf::ampereEligible(ag)) {
+          spConfGuard.armAmpere();
+        }
+      }
+#endif
+    }
+#endif
     ConfDeferred* lastDeferSlot = nullptr;
     auto confStart = clock();
     for (int k = 0; k < (int)cn; ++k) {
@@ -3377,6 +3540,9 @@ static int foldMain(int argc, char** argv) {
         if (deferHere && (size_t)k >= nSlots) hostWork[k - nSlots].wait();
         const bool consumePair = last && shortHere && !affinityPass;
         auto scoreSample = [&] {
+#if LF_FL_SP_CONF != 0 && LF_FL_SP_SEER != 0
+          if (spConfGuard.hopper) fl90::SEER_READY = false;
+#endif
           CONF_DEFER = deferHere ? &confSlots[k % nSlots] : nullptr;
           ck = confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, consumePair,
                               (last || !shortHere) ? std::function<void()>{} : std::function<void()>([&] {
@@ -3482,6 +3648,15 @@ static int foldMain(int argc, char** argv) {
       CK(cudaEventSynchronize(lastDeferSlot->ev));
       confMs += ms(confStart, clock());
     }
+#if LF_FL_SP_CONF != 0
+    spConfGuard.finish([](void* ptr) {
+      const cudaError_t se = cudaStreamSynchronize(STREAM);
+      const cudaError_t fe = lfFree(ptr);
+      ++MEM_GEN;
+      if (se != cudaSuccess) lfFailJob(std::string("sp_conf: stream sync failed: ") + cudaGetErrorString(se));
+      if (fe != cudaSuccess) lfFailJob(std::string("sp_conf: failed to free Seer16 metadata: ") + cudaGetErrorString(fe));
+    });
+#endif
     CONF_REUSE = false; CONF_HELD = false;
     // (a writer that cannot write its file says which, and ends the job: colabfold-cuda#6)
     std::string hostErr;
@@ -3827,6 +4002,15 @@ static int foldMain(int argc, char** argv) {
       if (code) {
         (void)fl90::pvOverflowed();     // (an overflow the failed job left raised would send the next one round again)
         fl90::resetJobPvHacc();
+#if LF_FL_SP_CONF != 0
+#if LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
+        seer::FL16_CHAIN_FLOOR_MASK = 0ull;
+#endif
+        sp_conf::drainPending([](void* p) {
+          CK(lfFree(p));
+          ++MEM_GEN;
+        });
+#endif
         fl90::PV_HACC_HOLD = false;
         FRAME_HOOK = nullptr;
         // A throw inside a pair update skips the normal resets. A later template
