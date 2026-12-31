@@ -254,7 +254,7 @@ __global__ void __launch_bounds__(256, 4) prepBiasLse16K(
         // A finite FP32 score can overflow half. The selector treats a NaN
         // in bLse as a request to keep all keys for this query block.
         outCent = __float2half_rn(bc);
-        if (!isfinite(__half2float(outCent))) {
+        if ((__half_as_ushort(outCent) & 0x7c00u) == 0x7c00u) {
           outVal = NAN;
           outCent = __float2half(-INFINITY);
         }
@@ -362,7 +362,8 @@ __global__ void __launch_bounds__(256, 4) prepQKBox16K(
     const float vm = vSum[i] * invN;
     oKC[i] = __float2half_rn(kc);
     oVM[i] = __float2half_rn(vm);
-    if (!isfinite(__half2float(oKC[i])) || !isfinite(__half2float(oVM[i]))) bad = true;
+    if ((__half_as_ushort(oKC[i]) & 0x7c00u) == 0x7c00u ||
+        (__half_as_ushort(oVM[i]) & 0x7c00u) == 0x7c00u) bad = true;
 #endif
   }
   // Different heads and key tiles can flag the same row concurrently.
