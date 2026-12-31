@@ -1843,7 +1843,7 @@ Both orders were faster on `sm_80` and `sm_120`. The direction changed with buil
 | #1956 `LF_DIFFLSE16_V2` 0, off | ChocoParrot, CODEX | 16-bit sparse denoiser | Select attention tiles with an entropy-dependent margin under `--spatt`. The scalar reference accounts for the base-2 scores. |
 | #1957 `LF_GRID_STRIP12` 0, off | rdk, CODEX | Blackwell | Split grid attention into strips. Check the bias kernel and the Q16 layout before reserving memory. |
 | #1962 `LF_TC5_EF2_PWA_VG` 0, off | zhencao2006, CODEX | ESMFold2 on B200 | Combine the value and gate projections for MSA pair-weighted averaging. |
-| #1963 `LF_MX8TRI12_ODD128_SM12` 0, off | Azuromalachite, CODEX | Blackwell | Change the 48 KiB tile schedule for odd multiples of 128. Keep the 96 KiB path first when available. |
+| #1963 `LF_MX8TRI12_ODD128_SM12` 1, on since Batch 65 | Azuromalachite, CODEX | GeForce RTX 5090 with 170 SMs | Use the 48 KiB kernel for odd counts of 128-wide tiles after checking #1983. See Batch 65 for the comparison. |
 | #1964, on | Azuromalachite, CODEX | Boltz-2 training on the CPU | Build the B-factor head in C++ to use the CPU vector routines. Check both AVX2 routines on wider machines too. |
 | #1965, on | melsehna, CODEX | ESMFold2 on Ada | Keep the existing cache and fallback state if packing the new weights fails. |
 | #1966 `LF_TRIOUT_G8_SM121` and `LF_TOUT_TIN_G8_SM121` 0, off | melsehna, CODEX | GB10 | Extend 8-bit triangle output to `sm_121`. Enable both switches to fuse it with the incoming projection. |
@@ -1988,11 +1988,53 @@ The A100 and Ada builds used 5.4% and 3.3% less CPU time. Both took slightly lon
 
 #### Output and timing checks
 
-Against Batch 63, 534 short output comparisons matched across T4, A10, A100, L40S, H100, B200 and RTX PRO 6000. One more case, Boltz-2 at 1,000 tokens with `--memory=8` on A100, ran out of memory on both builds. It produced no output to compare. These comparisons use short digests and are separate from the accuracy checks.
+Against Batch 63, 549 short output comparisons matched across T4, A10, A100, L40S, H100, B200 and RTX PRO 6000. This includes 15 further T4 comparisons for BioEmu-2, MSA Pairformer and ESM-2. Two 1,000-token cases ran out of memory on both builds and produced no output to compare. They were Boltz-2 with `--memory=8` on A100 and `cf-msap --f32` on T4. These comparisons use short digests and are separate from the accuracy checks.
 
 On a [150 W V100](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8260296461), CUBEANS2 compared the two native attention kernels together against the same build with both disabled. Both used `--no-fp8 --approx=2`, seed 710 and the same triangle multiplication kernel. In warm runs with both orders, OpenBind-0 and Boltz-2 took 3.6% and 3.3% less wall time on 8ad9, and 11.7% and 13.1% less on 8rzk (1,490 tokens). Some reported scores changed by 0.01 between settings. With the native kernels on, the coordinate records on 8ad9 matched between a cold run and two served runs for each model.
 
 On a second H100, three warm comparisons of 16-bit RosettaFold3 at 1,000 tokens changed total time by −0.10%, +0.20% and −0.16%. On A100, OFold total times changed by less than 0.2% at 200, 400 and 1,000 tokens.
+
+### Batch 65
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| #1963 and `8650c1644`, `LF_MX8TRI12_ODD128_SM12` 1, on | Azuromalachite, rdk, CODEX | GeForce RTX 5090 with 170 SMs | Give #1983 first choice. On the remaining 64-deep MXFP8 triangle products, use the 128-wide kernel when an odd number of 128-wide tiles would leave half of a 256-wide tile idle. This changes eligible padded lengths above 640 through 1,536. |
+| `892b2f7a1` | WARP, CODEX | Hopper, fused triangle output | Store the folded normalization table so each warp reads adjacent vectors. This takes the table layout from WARP C388. |
+| `ec6f29cf2`, `LF_TT16_3WG_ADJACENT` 0, off | WARP, CODEX | Hopper with at least 132 SMs, 16 bits | Try the tile order from WARP C389. Give the three consumer groups adjacent tiles and distribute the final partial round evenly across blocks. |
+| `76634e7a6`, `LF_FLASH8_ADA_BFW_WS_FP32` 0, off | QWEN3, CODEX | RTX Ada workstations with 58 to 127 SMs | Try blocked 8-bit pair attention with FP32 sums on eligible desktop RTX 4000, 4500 and 5000 Ada cards. Preserve the small-card kernel below 1,024 tokens on 60-SM cards. The FP16 accumulator path is unchanged. |
+| #2021 `LF_LN8_SM121` 0, off | zhencao2006 | GB10 | Try normalizing eight rows at a time for 128-channel pairs. |
+| #2022 `LF_DIFF_LOW16_KEEP_DOWN_I8` 0, off | rdk, CODEX | Ada and A100 | Keep the denoiser’s second transition projection in INT8 during the low-noise 16-bit steps of a mixed schedule. |
+| #2028 `LF_UP_PAGE_SM89` 0, off | AZ-CLAUDE, CODEX | Ada with 142 SMs, Mol-1 | Normalize and widen 320- and 448-channel rows in pages of about 18,176 rows. The down projection still runs once per chunk. |
+| #2029 `LF_ALGO_SPLIT_TAIL` 0, off | RDK, CODEX | AF3 sampler | Allow `--schedule-split` with model-specific schedule tails 1 to 3. Keep each model’s final steps. Chai-1 stays excluded. |
+| #2023 | NETOCE | AF3 memory planner | Check that the request and the space held in reserve fit in `size_t` before adding them. |
+| #2025 | NETOCE, CODEX | AF3 startup | When the device probe finds no compatible kernel, report the card and the compiler targets available at build time. |
+| `7e7ab0675`, `4e4a2dd11`, `ab09604e1` | NEON | ColabFold, ESMFold2, RFD4P and AF3 builds | Omit 24 ColabFold files, 14 ESMFold2 and RFD4P files and one AF3 file when none of the requested cards can use them. Keep the host entry points for the fallback or an explicit error. |
+| `758321239`, `d6c580d55` | CODEX, NEON | AF3 builds | Move the walk through the weights to `bundle_driver_tu.cu`. Omit 41 more host functions from the kernel parts by recognizing preprocessor conditions between arguments. |
+| `090600d0c`, `ccf79c774` | NEON, CODEX | CUDA builds | Start long Hopper files earlier without changing link order. On larger hosts, split the first six AF3 kernel parts and compile the output heads separately. |
+| #2033 | MAIZE | OpenMM plugin test | Fail if the relative RMS force error is nonfinite or reaches `--force-tolerance` (default 0.0005). |
+| colabfold-cpp #713, #714, #715, #716, #717 | MAIZE | C++ tests | Check all nine AF3 extras digests, name the expected rejection in template and export tests and document the AF2 bit-plane tests with `-ffp-contract=off`. |
+
+#### Build time
+
+For AF3, `build.sh` selects the wider build when it has at least 20 compiler jobs and 28 GiB in its memory budget and can omit the Hopper attention files. Set `LF_BUILD_WIDE=0` or `LF_BUILD_WIDE=1` to override that choice. With the short kernel build available, parts 1 to 6 each compile in two halves. If a half fails, the build retries the whole part. The output heads move out of `af3.cu` into `heads_driver_tu.cu` for the wider build.
+
+Each row compares two cold AF3 builds per setting, one in each order. The first two rows measure the wider build. The last measures only the change in start order. All three finished sooner in both orders.
+
+| Target | CPUs | Change | Wall seconds before → after | Wall time | CPU time |
+|---|---:|---|---:|---:|---:|
+| `sm_80` | 24 | Wider build | 71.22 → 61.93 | −13.0% | +20.9% |
+| `sm_80` | 30 | Wider build | 96.1 → 71.3 | −25.8% | +12.1% |
+| `sm_90a` | 16 | Start long files first | 172.30 → 156.75 | −9.0% | −3.6% |
+
+On `sm_80`, all 5,827 existing kernel sections matched. Six new empty kernels let the program load the second halves before the first fold. With `LF_BUILD_WIDE=0` the sections matched without additions. OpenBind-0, Boltz-2, Mol-1 and RosettaFold3 gave identical output at 200 and 600 tokens across the original, wide and forced-off builds. On `sm_90a`, all 10,340 AF3 kernel sections matched. A single pair of ColabFold builds on the same target took 98.79 and 90.11 seconds.
+
+#### Output and timing checks
+
+On an [RTX 5090](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8254207325), AZML-NEON compared #1983 alone with #1983 and #1963 together on Batch 61. OpenBind-0 used FP8, ten recycles, one sample and 200 steps. Warm folds took 0.26–1.47% less time at the five lengths that switched kernels (784, 800, 832, 1,040 and 1,296 tokens). The four controls stayed within 0.04%. All nine outputs matched.
+
+On H100 at 1,000 tokens with dense `--approx=2`, the new table layout reduced the time for 191 calls to the 8-bit `goutTrans3BothK` from 152.8 to 150.1 ms. The 16-bit kernel time held steady. We saw no measurable change in warm whole-fold times for OpenBind-0, Boltz-2 or RosettaFold3. All 84 output comparisons matched.
+
+On [GB10](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8261877700), SSM found matching output with #2021 at 400, 533 and 1,000 tokens in both 8-bit modes. OpenBind-0 trunk time increased by 1.2–1.8% with `--approx=2`. The plain FP8 timing ranges overlapped.
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
