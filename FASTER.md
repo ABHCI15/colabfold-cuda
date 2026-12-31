@@ -1752,7 +1752,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | colabfold-cpp #677, on | Azuromalachite, CODEX | Interface score on the CPU | Select AVX2 or AVX-512 at run time where supported and keep the scalar calculation for other machines. |
 | colabfold-cpp #527, on | an0308x, CODEX | BioEmu-2 inputs | Read the potentials YAML in C++ with a parser for that format. |
 | #676 `LF_ADALN_5S_SM89` 0, off | briney, CODEX | Ada, 8-bit diffusion | Share the conditioning values across the five samples in a token's adaptive layer normalisation. |
-| #1399 `LF_FL8_SEER_OB_CAP6` 0, off | gelnesr, CODEX | OpenBind-0 on Hopper, 8-bit | Limit the joint selector to six extra picks at 1,000 to 1,400 tokens. |
+| #1399 `LF_FL8_SEER_OB_CAP6` 0, off | gelnesr, CODEX | OpenBind-0 on Hopper, 8-bit | At 1,000 to 1,400 tokens, stop adding tiles when six are selected. Count pinned tiles toward six and keep every pin. |
 | #1884 `LF_DIFF_I8_OPENDDE_V2_HYB` 0, off | CubeJerry | OpenDDE-v2 diffusion | Setting 1 selects FP16 queries and keys with INT8 values and gates for plain `--fp8` on `sm_80`. Setting 2 admits the wider Ampere range and approximate modes. |
 | #1126 `LF_FL_SP_SEER_V3` 0, off | bio-rat, CODEX | OpenBind-0 on Hopper, 8-bit box selector | Try SeerAttention v3 at 1,153 to 2,048 tokens. `LF_FL_SP_SEER_V3_DEFER=0` runs the box reductions separately. Leave the joint selector and the 16-bit path alone. |
 | #1827 `LF_AF2_SP` 0, off | ANaka, CODEX | ColabFold on Hopper | Sparse triangle and main MSA row attention. Compiles when switched on since 1a85a7606, not run. |
@@ -1818,6 +1818,54 @@ Cold AF3 builds on 16 CPUs with the object cache off. Each target ran twice per 
 | `sm_120` | 135 / 140 | 136 / 132 | 137.5 | 134 | −3.5 s |
 
 Both orders were faster on `sm_80` and `sm_120`. The direction changed with build order on `sm_89` and `sm_90a`. The Hopper mean was within 1% of batch 59.
+
+### Batch 61
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| #1926 `LF_GOUT_TRANS8H_HEADS_ADA` 1, on | rdk, CODEX | AF3 on Ada | Fold normalization for 16 heads into the fused grid output and transition. The atom record hashes matched in all 89 L40S comparisons. |
+| #1948 `LF_GRID_LINES_CHUNK_SM12` 1, on | rdk, CODEX | AF3 on `sm_120` with at least 170 SMs | Use the line layout above 2,048 tokens for eligible single-device chunks with 128 channels and four heads. See the RTX PRO 6000 timings below. |
+| #1912 `LF_ATOM80_SAMPLE_LOADS_EXT` 0, off | zhencao2006 | Atom attention | Read conditioning once across samples in the fused W10 feed-forward epilogue. Values 1, 2, 4, 8 and 16 select `sm_86`, `sm_87`, `sm_89`, `sm_120a` and `sm_121a`. |
+| #1918 `LF_DN_NV4_16W_SM12` 0, off | rdk, CODEX | Blackwell | Target 16 resident warps per SM for the NVFP4 down projection and residual. |
+| #1924 `LF_OFOLD_TRI_GATE_L2_PAGE` 0, off | rdk, CODEX | OFold | Process the MX8 triangle gate in pages of up to 43,520 rows. |
+| #1925 `LF_OFOLD_TRI_LR4_L2` 0, off | rdk, CODEX | OFold | Process 32 rows at a time in the MX8 projections. Reuse the packed scales on aligned pages. |
+| #1929 `LF_DEAD_QK_HEADS` 0, off | sanjyotshenoy, CODEX | AF3 | Skip query and key work for heads with zero projections. |
+| #1930 `LF_OFOLD_NV4_FUSE_SHARED` 0, off | rdk, CODEX | OFold on Blackwell | Compute the shared and routed experts in one NVFP4 kernel. |
+| #1931 `LF_BE2_S2Q_SM80` 0, off | CubeJerry, CODEX | BioEmu-2 on Ampere | Pack weights for the atom SwiGLU kernel before graph capture. |
+| #1932 `LF_TRI_LIVE_PROD_SM89` 0, off | rdk, CODEX | Ada | Narrow the wide INT8 triangle input to the product planes needed by the output. |
+| #1934 `LF_MOL1_F8L128_VT8_PAD16_SM12` 0, off | rdk, CODEX | Mol-1 on Blackwell | Pad the stride of the transposed values in wide grid attention to a multiple of 16. |
+| #1941 `LF_OFOLD_FLASH80_BK32_FAST_MASK` 0, off | rdk, CODEX | OFold | Scan the mask before attention over 32-key tiles. |
+| #1943 `LF_OI16_OPT` 0, off | sacdallago, CODEX | ESMFold2 on Hopper | Use 64-row tiles in the first phase of the fused triangle output and input with float accumulation. |
+| #1947 `LF_ST_FORK_LONG_SM89` 0, off | rdk, CODEX | Ada | Overlap the single track with the pair track at longer lengths through 4,096 tokens. Limit logits storage to one sixteenth of card memory. |
+| #1952 `LF_AF2_TOUT_TIN8_E8` 0, off | azam-huss, CODEX | ColabFold on Hopper | Calibrate the 8-bit triangle product in the first pass. |
+| #1953 `LF_OFOLD_OPM_NV4` 0, off | rdk, CODEX | OFold on Blackwell | Compute the outer product mean in NVFP4. |
+| #1954 `LF_AF2_OUTLN90_FAST` 0, off | sacdallago, CODEX | ColabFold on Hopper | Advance indices through the output normalization loop. |
+| #1956 `LF_DIFFLSE16_V2` 0, off | ChocoParrot, CODEX | 16-bit sparse denoiser | Select attention tiles with an entropy-dependent margin under `--spatt`. The scalar reference accounts for the base-2 scores. |
+| #1957 `LF_GRID_STRIP12` 0, off | rdk, CODEX | Blackwell | Split grid attention into strips. Check the bias kernel and the Q16 layout before reserving memory. |
+| #1962 `LF_TC5_EF2_PWA_VG` 0, off | zhencao2006, CODEX | ESMFold2 on B200 | Combine the value and gate projections for MSA pair-weighted averaging. |
+| #1963 `LF_MX8TRI12_ODD128_SM12` 0, off | Azuromalachite, CODEX | Blackwell | Change the 48 KiB tile schedule for odd multiples of 128. Keep the 96 KiB path first when available. |
+| #1964, on | Azuromalachite, CODEX | Boltz-2 training on the CPU | Build the B-factor head in C++ to use the CPU vector routines. Check both AVX2 routines on wider machines too. |
+| #1965, on | melsehna, CODEX | ESMFold2 on Ada | Keep the existing cache and fallback state if packing the new weights fails. |
+| #1966 `LF_TRIOUT_G8_SM121` and `LF_TOUT_TIN_G8_SM121` 0, off | melsehna, CODEX | GB10 | Extend 8-bit triangle output to `sm_121`. Enable both switches to fuse it with the incoming projection. |
+| #1967 `LF_GOUT_GIN8H_SM121` and `LF_TOUT_GIN8H_SM121` 0, off | melsehna, CODEX | GB10 | Fuse grid input with grid or triangle output when the whole grid fits. Each needs its `SM12` switch. The triangle route also needs `LF_TRIOUT_G8_SM121`. |
+| #1968 `LF_F8_HEADC_SM121` 0, off | melsehna, CODEX | GB10 | With `LF_F8_HEADC`, put the head first in block order for both query formats when speculation and swizzling are off. |
+| #1927 and 9f8c65d3f, on | andorfc, CODEX | Protenix training | Keep each token once when a contiguous crop spans interleaved chains. Compare the crop and random draws with the reference. |
+| #1920, #1922 and 95199d4ca, on | yoakiyama, andorfc, CODEX | Training and tests | Report the benchmark bundle, width and memory peak. Check the final projection result. Distinguish fused rounding from other differences in the AF2 loss test. |
+| colabfold-cpp #693–698, on | Azuromalachite, CODEX | C++ featurisers and scoring | Update the shared featurisers and RFD4-Proteina schedule. Score 16 DSSP entries at a time on AVX-512 CPUs. |
+| 7acc501ec, on | CODEX | AF3 builds | Leave out files whose only switch is off. An explicit definition, a changed default or extra compiler flags bring them back. |
+| 5a1b7e60b and c003691b9, on | NEON, MASON | Incremental builds and `dev/fastcc` | When a header changes, compare the host and device preprocessed text before recompiling. Keep the compiler, flags and target in the comparison. |
+| #1946, #1969 and #1970 | daylight-00, yoakiyama, CODEX | Build checks and notes | Find nested CCCL headers in the host driver check. Document CIF comparison and clarify the atom attention launch conditions. |
+
+For #1948 on an RTX PRO 6000, the table gives mean trunk time in milliseconds with `--fp8 --approx=2`, two recycles, one sample, ten steps and seed 1. Each row ran off, on, on, off. The atom record hashes matched in all 21 comparisons, including OpenBind-0 at 2,049, 2,065 and 2,112 tokens.
+
+| Model | Tokens | Off | On | Change |
+|---|---:|---:|---:|---:|
+| OpenBind-0 | 3,000 | 24,689 | 22,915 | −7.2% |
+| OpenBind-0 | 4,000 | 52,184 | 47,392 | −9.2% |
+| Boltz-2 | 3,000 | 34,961 | 32,652 | −6.6% |
+| Boltz-2 | 4,000 | 71,068 | 64,808 | −8.8% |
+| RoseTTAFold-3 | 3,000 | 25,464 | 23,704 | −6.9% |
+| RoseTTAFold-3 | 4,000 | 53,587 | 48,822 | −8.9% |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
