@@ -36,6 +36,10 @@
 #define LF_AF2_SEER8_ON (LF_AF2_SEER != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL8_SP_SEER_4K != 0)
 #define LF_AF2_SEER16_ON (LF_AF2_SEER16 != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SP_SEER != 0)
 #define LF_AF2_SEER_ON (LF_AF2_SEER8_ON || LF_AF2_SEER16_ON)
+#ifndef LF_AF2_MSA16_SP
+#define LF_AF2_MSA16_SP 0
+#endif
+#define LF_AF2_MSA16_SP_ON (LF_AF2_MSA16_SP != 0 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SEER_WIDE != 0)
 #ifndef LF_FL8_SEER_4K_MIN_N
 #define LF_FL8_SEER_4K_MIN_N 900
 #endif
@@ -781,9 +785,16 @@ void launchJointMeanSelectorTU(const half* bias, bool biasT, int n, int stride, 
                                float* bMax, uint32_t* spBuf, cudaStream_t stream);
 #endif
 #if LF_FL16_SEER_WIDE != 0
+#if LF_AF2_MSA16_SP_ON
+void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
+                                int stride, int heads, int topK, uint64_t chainFloor,
+                                bool qBytes, float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream,
+                                bool rectRows = false);
+#else
 void launchWide16MeanSelectorTU(const half* qkvg, const half* bias, int n, int rows, int chunkRow0,
                                 int stride, int heads, int topK, uint64_t chainFloor,
                                 bool qBytes, float qScale, float* bMax, uint32_t* spBuf, cudaStream_t stream);
+#endif
 #endif
 #if LF_FL64_SEER != 0
 #if LF_FL64_SEER_H8
@@ -1034,6 +1045,11 @@ struct MetaBuf16Wide {
   bool      (*prepare)(int) = nullptr;
   bool      biasReady = false; // chunk zero of this grid produced bMax
   bool      used = false;      // at least one selector was issued in this group
+#if LF_AF2_MSA16_SP_ON
+  bool      rectRows = false;      // rectangular MSA rows (rows != n; row axis is sequence index)
+  int       minNOverride = 0;      // per-call minN override when rectRows is armed
+  bool      lastLaunchUsed = false; // set by runGated16 when sparse mask actually engaged
+#endif
 };
 inline MetaBuf16Wide& metaDev16Wide() {
   static LF_TLS MetaBuf16Wide m{};
@@ -1043,6 +1059,23 @@ inline bool launchWide16MeanSelector(const half* qkvg, const half* bias, int n, 
                                      int stride, int heads, bool qBytes, float qScale, cudaStream_t stream,
                                      int minN = LF_FL16_SEER_WIDE_MIN_N, int topK = LF_FL16_SEER_WIDE_K) {
   auto& m = metaDev16Wide();
+#if LF_AF2_MSA16_SP_ON
+  const bool rect = m.rectRows;
+  const int effMinN = (rect && m.minNOverride > 0) ? m.minNOverride : minN;
+  if (!qkvg || !bias || heads <= 4 || heads > MAX_H ||
+      n < 1 || n < effMinN || n > MAX_N16 || stride < n ||
+      rows < 1 || rows > MAX_RG4_16 * 4) return false;
+  const bool badRows = rect ? (chunkRow0 != 0)
+                            : (rows > n || chunkRow0 < 0 || chunkRow0 > n - rows);
+  const int tiles = (n + 63) / 64;
+  const int rg4 = (rows + 3) / 4;
+  if (badRows || tiles < 4 || tiles > MAX_TILES16 || rg4 < 1 || rg4 > MAX_RG4_16) return false;
+  if (!chunkReady(m, n, chunkRow0) || !m.spBuf64 || !m.bMax ||
+      m.maxRg4 < 1 || m.maxRg4 > MAX_RG4_16 || rg4 > m.maxRg4 ||
+      m.maxH <= 4 || m.maxH > MAX_H || heads > m.maxH) return false;
+  launchWide16MeanSelectorTU(qkvg, bias, n, rows, chunkRow0, stride, heads, topK, FL16_CHAIN_FLOOR_MASK,
+                             qBytes, qScale, m.bMax, m.spBuf64, stream, rect);
+#else
   const int rg4 = (rows + 3) / 4;
   if (!qkvg || !bias || heads <= 4 || heads > MAX_H ||
       rows < 1 || chunkRow0 < 0 || chunkRow0 + rows > n ||
@@ -1050,6 +1083,7 @@ inline bool launchWide16MeanSelector(const half* qkvg, const half* bias, int n, 
   if (!chunkReady(m, n, chunkRow0) || !m.spBuf64 || !m.bMax || rg4 > m.maxRg4 || heads > m.maxH) return false;
   launchWide16MeanSelectorTU(qkvg, bias, n, rows, chunkRow0, stride, heads, topK, FL16_CHAIN_FLOOR_MASK,
                              qBytes, qScale, m.bMax, m.spBuf64, stream);
+#endif
   m.biasReady = m.used = true;
   return true;
 }

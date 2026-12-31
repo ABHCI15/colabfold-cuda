@@ -16,6 +16,9 @@
 #ifndef LF_AF2_SEER16
 #define LF_AF2_SEER16 0
 #endif
+#ifndef LF_AF2_MSA16_SP
+#define LF_AF2_MSA16_SP 0
+#endif
 
 // AF2 never enables E5M2 PV8, RF3 16-bit rounding, wide-head Seer, or D=64 Seer.
 #ifndef LF_FL8_PV8_E5
@@ -27,8 +30,10 @@
 #ifndef LF_FL8_SEER_WIDE
 #define LF_FL8_SEER_WIDE 0
 #endif
+#if LF_AF2_MSA16_SP == 0
 #ifndef LF_FL16_SEER_WIDE
 #define LF_FL16_SEER_WIDE 0
+#endif
 #endif
 #ifndef LF_FL64_SEER
 #define LF_FL64_SEER 0
@@ -39,8 +44,10 @@
 #ifndef LF_FL8_SP_SEER_SM12
 #define LF_FL8_SP_SEER_SM12 0
 #endif
+#if LF_AF2_MSA16_SP == 0
 #ifndef LF_FL_SEER_WIDE_JOINT
 #define LF_FL_SEER_WIDE_JOINT 0
+#endif
 #endif
 
 // Keep LF_FL_SP_SEER=1, LF_FL8_SP_SEER_4K=1, and LF_FL_SEER_JOINT=1 so ParamsGG/ParamsTG layouts
@@ -51,7 +58,7 @@
 #define LF_FL16_SP_SEER 0
 #endif
 #endif
-#if LF_AF2_SEER == 0 && LF_AF2_SEER16 == 0 && !LF_AF2_SP
+#if LF_AF2_SEER == 0 && LF_AF2_SEER16 == 0 && !LF_AF2_SP && LF_AF2_MSA16_SP == 0
 #ifndef LF_FL_SP_PASSES
 #define LF_FL_SP_PASSES 0
 #endif
