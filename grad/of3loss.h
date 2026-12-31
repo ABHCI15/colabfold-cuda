@@ -150,11 +150,13 @@ static constexpr double EXP_INV_LN2_128 = 184.66496523378731618097;
 static constexpr double EXP_LN2_128_HI = 0x1.62e42fefa39efp-8;
 static constexpr double EXP_LN2_128_LO = 0x1.abc9e3b39803fp-63;
 #if defined(__GLIBC__)
-static constexpr double EXP_ZIV_DELTA = 0x1p-46;
-#elif defined(__APPLE__)
-static constexpr double EXP_ZIV_DELTA = 0x1p-43;
+// Double-double Ziv residual thresholds matching glibc >= 2.27 (<= 0.502 ULP max error):
+// 0.94 * 2^-53 = 0.47 ULP on [1, 2) and 0.94 * 2^-54 on [0.5, 1), leaving >15x safety margin.
+static constexpr double EXP_ZIV_THR_GE1 = 0.94 * 0x1p-53;
+static constexpr double EXP_ZIV_THR_LT1 = 0.94 * 0x1p-54;
 #else
-static constexpr double EXP_ZIV_DELTA = 0x1p-43;
+static constexpr double EXP_ZIV_THR_GE1 = 0.90 * 0x1p-53;
+static constexpr double EXP_ZIV_THR_LT1 = 0.90 * 0x1p-54;
 #endif
 
 static inline int ctz64(uint64_t m) noexcept {
@@ -322,10 +324,19 @@ inline const ZivExpTable16& zivExpTable16() {
 }
 
 #if OF3_X86_RUNTIME_AVX512
+#if defined(__FMA__)
 __attribute__((target("avx512f")))
+#elif defined(__clang__)
+__attribute__((target("avx512f")))
+#else
+__attribute__((target("avx512f"), optimize("fp-contract=off")))
+#endif
 #endif
 static inline void evalLddt4BatchAvx512(const double* __restrict__ dels, size_t count,
                                         double* __restrict__ eOut, double* __restrict__ deOut) noexcept {
+#if OF3_X86_RUNTIME_AVX512 && defined(__clang__) && !defined(__FMA__)
+#pragma clang fp contract(off)
+#endif
   const auto& tbl = zivExpTable16();
   const __m512d vc = _mm512_setr_pd(0.5, 1.0, 2.0, 4.0, 0.5, 1.0, 2.0, 4.0);
   const __m512d kLoRange = _mm512_set1_pd(-708.0), kHiRange = _mm512_set1_pd(709.0);
@@ -528,10 +539,19 @@ static inline double fillExpAvx512(const R* __restrict__ lg, int K, double* __re
 
 #if OF3_ZIV_EXP_OK && !defined(__CUDACC__) && (OF3_X86_RUNTIME_AVX2 || (defined(__AVX2__) && defined(__FMA__)))
 #if OF3_X86_RUNTIME_AVX2
+#if defined(__FMA__)
 __attribute__((target("avx2,fma")))
+#elif defined(__clang__)
+__attribute__((target("avx2,fma")))
+#else
+__attribute__((target("avx2,fma"), optimize("fp-contract=off")))
+#endif
 #endif
 static inline void evalLddt4BatchAvx2(const double* __restrict__ dels, size_t count,
                                       double* __restrict__ eOut, double* __restrict__ deOut) noexcept {
+#if OF3_X86_RUNTIME_AVX2 && defined(__clang__) && !defined(__FMA__)
+#pragma clang fp contract(off)
+#endif
   const __m256d vc = _mm256_setr_pd(0.5, 1.0, 2.0, 4.0);
   const __m256d inv_ln2 = _mm256_set1_pd(EXP_INV_LN2_128);
   const __m256d c1 = _mm256_set1_pd(EXP_LN2_128_HI);
@@ -543,7 +563,9 @@ static inline void evalLddt4BatchAvx2(const double* __restrict__ dels, size_t co
   const __m256d k4 = _mm256_set1_pd(1.0 / 24.0);
   const __m256d k3 = _mm256_set1_pd(1.0 / 6.0);
   const __m256d k2 = _mm256_set1_pd(0.5);
-  const __m256d cdelta = _mm256_set1_pd(EXP_ZIV_DELTA);
+  const __m256d kOne = _mm256_set1_pd(1.0);
+  const __m256d kThrGe1 = _mm256_set1_pd(EXP_ZIV_THR_GE1);
+  const __m256d kThrLt1 = _mm256_set1_pd(EXP_ZIV_THR_LT1);
   const __m256d vtiny = _mm256_set1_pd(0x1p-64);
   const __m256d vsign = _mm256_set1_pd(-0.0);
   const __m128i mask127 = _mm_set1_epi32(127);
@@ -569,13 +591,13 @@ static inline void evalLddt4BatchAvx2(const double* __restrict__ dels, size_t co
     const __m256d thi = _mm256_i32gather_pd(EXP_T_HI, ji, 8);
     const __m256d tlo = _mm256_i32gather_pd(EXP_T_LO, ji, 8);
     const __m256d tail = _mm256_fmadd_pd(thi, poly, tlo);
-    const __m256d delta = _mm256_mul_pd(thi, cdelta);
-    const __m256d up = _mm256_add_pd(thi, _mm256_add_pd(tail, delta));
-    const __m256d dn = _mm256_add_pd(thi, _mm256_sub_pd(tail, delta));
+    const __m256d s = _mm256_add_pd(thi, tail);
+    const __m256d err = _mm256_andnot_pd(vsign, _mm256_add_pd(_mm256_sub_pd(thi, s), tail));
+    const __m256d thr = _mm256_blendv_pd(kThrLt1, kThrGe1, _mm256_cmp_pd(s, kOne, _CMP_GE_OQ));
 
-    const __m256d ok = _mm256_and_pd(rng, _mm256_cmp_pd(up, dn, _CMP_EQ_OQ));
+    const __m256d ok = _mm256_and_pd(rng, _mm256_cmp_pd(err, thr, _CMP_LT_OQ));
     const __m256i exp_add = _mm256_slli_epi64(_mm256_cvtepi32_epi64(mi), 52);
-    const __m256d res = _mm256_castsi256_pd(_mm256_add_epi64(_mm256_castpd_si256(up), exp_add));
+    const __m256d res = _mm256_castsi256_pd(_mm256_add_epi64(_mm256_castpd_si256(s), exp_add));
 
     alignas(32) double ex[4];
     _mm256_store_pd(ex, res);
@@ -646,7 +668,9 @@ static inline double fillExpAvx2Fma(const R* __restrict__ lg, int K, double* __r
   const __m256d k4 = _mm256_set1_pd(1.0 / 24.0);
   const __m256d k3 = _mm256_set1_pd(1.0 / 6.0);
   const __m256d k2 = _mm256_set1_pd(0.5);
-  const __m256d cdelta = _mm256_set1_pd(EXP_ZIV_DELTA);
+  const __m256d kOne = _mm256_set1_pd(1.0);
+  const __m256d kThrGe1 = _mm256_set1_pd(EXP_ZIV_THR_GE1);
+  const __m256d kThrLt1 = _mm256_set1_pd(EXP_ZIV_THR_LT1);
   const __m256d vtiny = _mm256_set1_pd(0x1p-64);
   const __m256d vsign = _mm256_set1_pd(-0.0);
   const __m128i mask127 = _mm_set1_epi32(127);
@@ -679,13 +703,13 @@ static inline double fillExpAvx2Fma(const R* __restrict__ lg, int K, double* __r
     const __m256d thi = _mm256_i32gather_pd(EXP_T_HI, ji, 8);
     const __m256d tlo = _mm256_i32gather_pd(EXP_T_LO, ji, 8);
     const __m256d tail = _mm256_fmadd_pd(thi, poly, tlo);
-    const __m256d delta = _mm256_mul_pd(thi, cdelta);
-    const __m256d up = _mm256_add_pd(thi, _mm256_add_pd(tail, delta));
-    const __m256d dn = _mm256_add_pd(thi, _mm256_sub_pd(tail, delta));
+    const __m256d s = _mm256_add_pd(thi, tail);
+    const __m256d err = _mm256_andnot_pd(vsign, _mm256_add_pd(_mm256_sub_pd(thi, s), tail));
+    const __m256d thr = _mm256_blendv_pd(kThrLt1, kThrGe1, _mm256_cmp_pd(s, kOne, _CMP_GE_OQ));
 
-    const __m256d ok = _mm256_and_pd(rng, _mm256_cmp_pd(up, dn, _CMP_EQ_OQ));
+    const __m256d ok = _mm256_and_pd(rng, _mm256_cmp_pd(err, thr, _CMP_LT_OQ));
     const __m256i exp_add = _mm256_slli_epi64(_mm256_cvtepi32_epi64(mi), 52);
-    const __m256d res = _mm256_castsi256_pd(_mm256_add_epi64(_mm256_castpd_si256(up), exp_add));
+    const __m256d res = _mm256_castsi256_pd(_mm256_add_epi64(_mm256_castpd_si256(s), exp_add));
     _mm256_storeu_pd(ex + k, res);
 
     const uint64_t bm = (uint64_t)((~_mm256_movemask_pd(ok)) & 15);

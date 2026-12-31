@@ -189,7 +189,51 @@ int main(int argc, char** argv) {
       totalDiffs += df + dd + dl;
     }
     std::fesetround(FE_TONEAREST);
-    std::printf("DIFFS=%llu (hwSimdExpMode=%d)\n", (unsigned long long)totalDiffs, of3::detail::hwSimdExpMode());
+    // Direct AVX2 and AVX-512 parity across ordinary + subnormal edge range [706, 716] (incl. 708.325)
+    // under FE_TONEAREST (catches both AVX2 Ziv regressions and portable -O3 FMA contraction diffs).
+    // (Non-default rounding modes are verified via the public evalLddt4Batch / crossEntropy dispatchers above.)
+    {
+      std::fesetround(FE_TONEAREST);
+      constexpr size_t NE = 10001;
+      std::vector<double> dels(NE), eAvx2(NE), deAvx2(NE), eAvx512(NE), deAvx512(NE);
+      for (size_t i = 0; i < NE; ++i) dels[i] = 706.0 + (double)i * 0.001;
+      dels[NE - 1] = 708.325;
+      {
+#if OF3_ZIV_EXP_OK && !defined(__CUDACC__) && (OF3_X86_RUNTIME_AVX2 || (defined(__AVX2__) && defined(__FMA__)))
+        if (of3::detail::hwSimdExpMode() >= 1) {
+          of3::detail::evalLddt4BatchAvx2(dels.data(), NE, eAvx2.data(), deAvx2.data());
+          for (size_t i = 0; i < NE; ++i) {
+            double er = 0.0, der = 0.0;
+            of3::detail::evalLddt4(dels[i], er, der);
+            if (!sameBits(eAvx2[i], er) || !sameBits(deAvx2[i], der)) ++totalDiffs;
+          }
+          std::mt19937_64 g2(42);
+          std::uniform_real_distribution<double> u2(-350.0, 350.0);
+          for (int K : {4, 5, 7, 16, 64, 128}) {
+            double x[128], ex[128];
+            for (int k = 0; k < K; ++k) x[k] = u2(g2);
+            const double mx = of3::detail::fillExpAvx2Fma(x, K, ex);
+            double mxRef = x[0];
+            for (int k = 1; k < K; ++k) mxRef = std::max(mxRef, x[k]);
+            if (!sameBits(mx, mxRef)) ++totalDiffs;
+            for (int k = 0; k < K; ++k) if (!sameBits(ex[k], std::exp(x[k] - mxRef))) ++totalDiffs;
+          }
+        }
+#endif
+#if OF3_ZIV_EXP_OK && !defined(__CUDACC__) && (OF3_X86_RUNTIME_AVX512 || defined(__AVX512F__))
+        if (of3::detail::hwSimdExpMode() >= 2) {
+          of3::detail::evalLddt4BatchAvx512(dels.data(), NE, eAvx512.data(), deAvx512.data());
+          for (size_t i = 0; i < NE; ++i) {
+            double er = 0.0, der = 0.0;
+            of3::detail::evalLddt4(dels[i], er, der);
+            if (!sameBits(eAvx512[i], er) || !sameBits(deAvx512[i], der)) ++totalDiffs;
+          }
+        }
+#endif
+      }
+    }
+
+  std::printf("DIFFS=%llu (hwSimdExpMode=%d)\n", (unsigned long long)totalDiffs, of3::detail::hwSimdExpMode());
     if (totalDiffs != 0) return 1;
     return 0;
   }
