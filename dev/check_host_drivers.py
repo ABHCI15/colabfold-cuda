@@ -109,6 +109,8 @@ def main(argv):
              "-DCUDA_API_PER_THREAD_DEFAULT_STREAM=1", "-include", "cuda_runtime.h"]
     if cuda != Path("/usr/include"):
         flags.append(f"-I{cuda}")
+    if (cuda / "cccl").is_dir():
+        flags.append(f"-I{cuda / 'cccl'}")
 
     def check(config):
         name, extra = config
