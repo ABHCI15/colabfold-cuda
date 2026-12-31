@@ -35,6 +35,13 @@ namespace mpwa90 {
 #define LF_MPWA_FLAT_OUT 1
 #endif
 
+#ifndef LF_MPWA_SIG_HOIST
+#define LF_MPWA_SIG_HOIST 0
+#endif
+#if LF_MPWA_SIG_HOIST != 0 && LF_MPWA_SIG_HOIST != 1
+#error "LF_MPWA_SIG_HOIST must be 0 or 1"
+#endif
+
 // Only the output projection sees dense [8][sc][n][32] heads and independent
 // residual rows. Tile sc*n together, with one 64-row tail per chunk. Each CTA
 // stages W before its two warpgroups check for work, so omit empty CTAs too.
@@ -2472,6 +2479,60 @@ pwa90Stream16WsK(const __grid_constant__ PwaParams16 p, int chunks, int totalTil
       prevS = s;
     }
 
+#if LF_MPWA_SIG_HOIST
+    {
+      const int r0_0 = i0 + wg * 64 + wiw * 16 + g, r1_0 = r0_0 + 8;
+      const int r0_1 = i0 + BM_HALF + wg * 64 + wiw * 16 + g, r1_1 = r0_1 + 8;
+      uint4 sgR0_0[SG], sgR1_0[SG], sgR0_1[SG], sgR1_1[SG];
+#pragma unroll
+      for (int ss = 0; ss < SG; ++ss) {
+        const int sAbs = s0 + ss;
+        if (sAbs < p.S) {
+          if (r0_0 < p.n) sgR0_0[ss] = __ldg(reinterpret_cast<const uint4*>(p.sig16 + (((size_t)h * p.S + sAbs) * p.n + r0_0) * D + tig * 8));
+          if (r1_0 < p.n) sgR1_0[ss] = __ldg(reinterpret_cast<const uint4*>(p.sig16 + (((size_t)h * p.S + sAbs) * p.n + r1_0) * D + tig * 8));
+          if (hasHi && r0_1 < p.n) sgR0_1[ss] = __ldg(reinterpret_cast<const uint4*>(p.sig16 + (((size_t)h * p.S + sAbs) * p.n + r0_1) * D + tig * 8));
+          if (hasHi && r1_1 < p.n) sgR1_1[ss] = __ldg(reinterpret_cast<const uint4*>(p.sig16 + (((size_t)h * p.S + sAbs) * p.n + r1_1) * D + tig * 8));
+        }
+      }
+      wgmma_wait0();
+      if (lead) mbar_arrive(empty + prevS);
+      auto emitAcc = [&](int r0, int r1, float (&acc)[64], const uint4 (&sgR0)[SG], const uint4 (&sgR1)[SG]) __attribute__((always_inline)) {
+        wgmma_fence64(acc);
+#pragma unroll
+        for (int ss = 0; ss < SG; ++ss) {
+          const int sAbs = s0 + ss;
+          if (sAbs >= p.S) continue;
+          const int b = ss * 16;
+          if (r0 < p.n) {
+            const size_t baseOff = (((size_t)h * p.S + sAbs) * p.n + r0) * D;
+            const float2 g0 = __half22float2(*reinterpret_cast<const __half2*>(&sgR0[ss].x));
+            const float2 g1 = __half22float2(*reinterpret_cast<const __half2*>(&sgR0[ss].y));
+            const float2 g2 = __half22float2(*reinterpret_cast<const __half2*>(&sgR0[ss].z));
+            const float2 g3 = __half22float2(*reinterpret_cast<const __half2*>(&sgR0[ss].w));
+            *reinterpret_cast<uint4*>(p.out16 + baseOff + tig * 8) = make_uint4(
+              pack_h2(acc[b + 0] * g0.x,  acc[b + 1] * g0.y),
+              pack_h2(acc[b + 4] * g1.x,  acc[b + 5] * g1.y),
+              pack_h2(acc[b + 8] * g2.x,  acc[b + 9] * g2.y),
+              pack_h2(acc[b + 12] * g3.x, acc[b + 13] * g3.y));
+          }
+          if (r1 < p.n) {
+            const size_t baseOff = (((size_t)h * p.S + sAbs) * p.n + r1) * D;
+            const float2 g0 = __half22float2(*reinterpret_cast<const __half2*>(&sgR1[ss].x));
+            const float2 g1 = __half22float2(*reinterpret_cast<const __half2*>(&sgR1[ss].y));
+            const float2 g2 = __half22float2(*reinterpret_cast<const __half2*>(&sgR1[ss].z));
+            const float2 g3 = __half22float2(*reinterpret_cast<const __half2*>(&sgR1[ss].w));
+            *reinterpret_cast<uint4*>(p.out16 + baseOff + tig * 8) = make_uint4(
+              pack_h2(acc[b + 2] * g0.x,  acc[b + 3] * g0.y),
+              pack_h2(acc[b + 6] * g1.x,  acc[b + 7] * g1.y),
+              pack_h2(acc[b + 10] * g2.x, acc[b + 11] * g2.y),
+              pack_h2(acc[b + 14] * g3.x, acc[b + 15] * g3.y));
+          }
+        }
+      };
+      emitAcc(r0_0, r1_0, acc0, sgR0_0, sgR1_0);
+      if (hasHi) emitAcc(r0_1, r1_1, acc1, sgR0_1, sgR1_1);
+    }
+#else
     auto storeHalf = [&](int rBase, float (&acc)[64], bool doWait) __attribute__((always_inline)) {
       const int r0 = rBase + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
       uint4 sgR0[SG], sgR1[SG];
@@ -2521,6 +2582,7 @@ pwa90Stream16WsK(const __grid_constant__ PwaParams16 p, int chunks, int totalTil
     };
     storeHalf(i0, acc0, true);
     if (hasHi) storeHalf(i0 + BM_HALF, acc1, false);
+#endif
   }
 #endif
 }
@@ -2638,6 +2700,60 @@ pwa90Stream16WsLongK(const __grid_constant__ PwaParams16 p, int chunks, int tota
       prevS = s;
     }
 
+#if LF_MPWA_SIG_HOIST
+    {
+      const int r0_0 = i0 + wg * 64 + wiw * 16 + g, r1_0 = r0_0 + 8;
+      const int r0_1 = i0 + BM_HALF + wg * 64 + wiw * 16 + g, r1_1 = r0_1 + 8;
+      uint4 sgR0_0[SG], sgR1_0[SG], sgR0_1[SG], sgR1_1[SG];
+#pragma unroll
+      for (int ss = 0; ss < SG; ++ss) {
+        const int sAbs = s0 + ss;
+        if (sAbs < p.S) {
+          if (r0_0 < p.n) sgR0_0[ss] = __ldg(reinterpret_cast<const uint4*>(p.sig16 + (((size_t)h * p.S + sAbs) * p.n + r0_0) * D + tig * 8));
+          if (r1_0 < p.n) sgR1_0[ss] = __ldg(reinterpret_cast<const uint4*>(p.sig16 + (((size_t)h * p.S + sAbs) * p.n + r1_0) * D + tig * 8));
+          if (hasHi && r0_1 < p.n) sgR0_1[ss] = __ldg(reinterpret_cast<const uint4*>(p.sig16 + (((size_t)h * p.S + sAbs) * p.n + r0_1) * D + tig * 8));
+          if (hasHi && r1_1 < p.n) sgR1_1[ss] = __ldg(reinterpret_cast<const uint4*>(p.sig16 + (((size_t)h * p.S + sAbs) * p.n + r1_1) * D + tig * 8));
+        }
+      }
+      wgmma_wait0();
+      if (lead) mbar_arrive(empty + prevS);
+      auto emitAcc = [&](int r0, int r1, float (&acc)[64], const uint4 (&sgR0)[SG], const uint4 (&sgR1)[SG]) __attribute__((always_inline)) {
+        wgmma_fence64(acc);
+#pragma unroll
+        for (int ss = 0; ss < SG; ++ss) {
+          const int sAbs = s0 + ss;
+          if (sAbs >= p.S) continue;
+          const int b = ss * 16;
+          if (r0 < p.n) {
+            const size_t baseOff = (((size_t)h * p.S + sAbs) * p.n + r0) * D;
+            const float2 g0 = __half22float2(*reinterpret_cast<const __half2*>(&sgR0[ss].x));
+            const float2 g1 = __half22float2(*reinterpret_cast<const __half2*>(&sgR0[ss].y));
+            const float2 g2 = __half22float2(*reinterpret_cast<const __half2*>(&sgR0[ss].z));
+            const float2 g3 = __half22float2(*reinterpret_cast<const __half2*>(&sgR0[ss].w));
+            *reinterpret_cast<uint4*>(p.out16 + baseOff + tig * 8) = make_uint4(
+              pack_h2(acc[b + 0] * g0.x,  acc[b + 1] * g0.y),
+              pack_h2(acc[b + 4] * g1.x,  acc[b + 5] * g1.y),
+              pack_h2(acc[b + 8] * g2.x,  acc[b + 9] * g2.y),
+              pack_h2(acc[b + 12] * g3.x, acc[b + 13] * g3.y));
+          }
+          if (r1 < p.n) {
+            const size_t baseOff = (((size_t)h * p.S + sAbs) * p.n + r1) * D;
+            const float2 g0 = __half22float2(*reinterpret_cast<const __half2*>(&sgR1[ss].x));
+            const float2 g1 = __half22float2(*reinterpret_cast<const __half2*>(&sgR1[ss].y));
+            const float2 g2 = __half22float2(*reinterpret_cast<const __half2*>(&sgR1[ss].z));
+            const float2 g3 = __half22float2(*reinterpret_cast<const __half2*>(&sgR1[ss].w));
+            *reinterpret_cast<uint4*>(p.out16 + baseOff + tig * 8) = make_uint4(
+              pack_h2(acc[b + 2] * g0.x,  acc[b + 3] * g0.y),
+              pack_h2(acc[b + 6] * g1.x,  acc[b + 7] * g1.y),
+              pack_h2(acc[b + 10] * g2.x, acc[b + 11] * g2.y),
+              pack_h2(acc[b + 14] * g3.x, acc[b + 15] * g3.y));
+          }
+        }
+      };
+      emitAcc(r0_0, r1_0, acc0, sgR0_0, sgR1_0);
+      if (hasHi) emitAcc(r0_1, r1_1, acc1, sgR0_1, sgR1_1);
+    }
+#else
     auto storeHalf = [&](int rBase, float (&acc)[64], bool doWait) __attribute__((always_inline)) {
       const int r0 = rBase + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
       uint4 sgR0[SG], sgR1[SG];
@@ -2687,6 +2803,7 @@ pwa90Stream16WsLongK(const __grid_constant__ PwaParams16 p, int chunks, int tota
     };
     storeHalf(i0, acc0, true);
     if (hasHi) storeHalf(i0 + BM_HALF, acc1, false);
+#endif
   }
 #endif
 }
