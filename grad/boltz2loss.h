@@ -70,6 +70,10 @@ static inline uint32_t packSlotName4(const int* names4, int& lenOut) noexcept {
   int len = 0;
   for (int q = 0; q < 4; ++q) {
     const int ch = names4[q];
+    if (ch < 0 || ch > 95) {
+      lenOut = 4;
+      return 0xFFFFFFFFu;
+    }
     if (ch > 0) {
       u |= (uint32_t)(uint8_t)(char)(ch + 32) << (len * 8);
       ++len;
