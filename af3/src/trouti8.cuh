@@ -185,9 +185,12 @@ triOutI8K(const __nv_bfloat16* __restrict__ prod, const float* __restrict__ cnSc
     const float ma = stat[ra], ia = stat[XR + ra], mb = stat[rb], ib = stat[XR + rb];
     const uint32_t uxa = reinterpret_cast<const uint32_t*>(stat + 2 * XR)[ra], uxb = reinterpret_cast<const uint32_t*>(stat + 2 * XR)[rb];
     const bool badA = uxa >= 0x7f800000u, badB = uxb >= 0x7f800000u;
-    const bool okA = !badA && uxa > 0x0d800000u, okB = !badB && uxb > 0x0d800000u;
-    const float xa_ = okA ? __uint_as_float(uxa) : 0.f, xb_ = okB ? __uint_as_float(uxb) : 0.f;
-    const float sa = okA ? 127.f / xa_ : 0.f, sb = okB ? 127.f / xb_ : 0.f;
+    // A row as small as 2^-100 still has normal scales in both directions.
+    // Check the actual reciprocal before using it to form integer codes.
+    const float xa_ = badA ? 0.f : __uint_as_float(uxa), xb_ = badB ? 0.f : __uint_as_float(uxb);
+    const float qa = xa_ > 0.f ? 127.f / xa_ : 0.f, qb = xb_ > 0.f ? 127.f / xb_ : 0.f;
+    const bool okA = __float_as_uint(qa) < 0x7f800000u, okB = __float_as_uint(qb) < 0x7f800000u;
+    const float sa = okA ? qa : 0.f, sb = okB ? qb : 0.f;
     invR[mt][0] = badA ? __uint_as_float(0x7fc00000u) : (okA ? xa_ * (1.f / 127.f) : 0.f);
     invR[mt][1] = badB ? __uint_as_float(0x7fc00000u) : (okB ? xb_ * (1.f / 127.f) : 0.f);
     auto q4 = [&](int r, float mean, float inv, float s, int k) {
@@ -300,7 +303,7 @@ __global__ void packK(const half* __restrict__ W, unsigned char* __restrict__ q)
     len = s;
   }
   const bool nonFinite = mx_[0] >= 0x7f800000u;
-  const bool valid = !nonFinite && mx_[0] > 0x0d800000u;
+  const bool valid = !nonFinite && mx_[0] != 0;  // Any positive half has a finite FP32 scale.
   const float mx = valid ? __uint_as_float(mx_[0]) : 0.f;
   const float sc = valid ? 127.f / mx : 0.f;
   unsigned char* t = q + (size_t)T * Sz<C>::TILE;

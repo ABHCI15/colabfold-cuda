@@ -183,7 +183,7 @@ __global__ void packK(const half* __restrict__ W, int N, const half* __restrict_
     len = s;
   }
   const bool nonFinite = mx_[0] >= 0x7f800000u;
-  const bool valid = !nonFinite && mx_[0] > 0x0d800000u;
+  const bool valid = !nonFinite && mx_[0] != 0;  // Any positive half has a finite FP32 scale.
   const float mx = valid ? __uint_as_float(mx_[0]) : 0.f;
   const float sc = valid ? 127.f / mx : 0.f;
   unsigned char* t = q + (size_t)T * Sz<C>::TILE;
