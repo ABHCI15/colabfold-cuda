@@ -8,6 +8,7 @@
 #if LF_GOUT16_GIN_WIDE
 #include "wide_hacc90.cuh"
 #endif
+#include "bilin_qk16.h"
 namespace ginw90 {
 template <int C> struct LayPP {
   static constexpr int SLOT = 128 * 64 * 2, STGN = 2, NSL = C <= 320 ? 7 : C <= 384 ? 6 : C <= 448 ? 5 : 4;
@@ -373,11 +374,22 @@ GW90_DEVI void rsFence32(uint32_t (&d)[32]) {
 }
 #endif
 
+#if LF_BILINEAR_QK_D16
+template <int C, bool HACC = true, bool CL2 = false, bool QK16 = false>
+#else
 template <int C, bool HACC = true, bool CL2 = false>
+#endif
 __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant__ Params p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   using L = LayRSH<C>;
+#if LF_BILINEAR_QK_D16
+  constexpr int NQ_COLS = QK16 ? 3 * C : 4 * C;
+  constexpr int V0_COL = QK16 ? C : 2 * C;
+  constexpr int G0_COL = QK16 ? 2 * C : 3 * C;
+  constexpr int KC = L::KC, K16 = L::K16, NB = (NQ_COLS + 127) / 128, NSLOT = L::NSLOT, SLOT = L::SLOT;
+#else
   constexpr int KC = L::KC, K16 = L::K16, NB = L::NB, NSLOT = L::NSLOT, SLOT = L::SLOT;
+#endif
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sStage = smem + L::STAGE_O;
   uint64_t* full = reinterpret_cast<uint64_t*>(smem + L::BAR_O);
@@ -551,6 +563,15 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
       const uint32_t sw = (uint32_t)(srow & 7);
       named_bar_sync(bar, 128);
       const int colB = 128 * b;
+#if LF_BILINEAR_QK_D16
+      const bool gateB = (p.qb != nullptr) && (colB >= G0_COL);
+      const uint32_t vsHB = (p.vs != 1.f && colB >= V0_COL && colB < G0_COL) ? pack_h2(p.vs, p.vs) : 0u;
+#if LF_Q16_BYTES
+      const bool asE4B = !QK16 && (p.q8s != 0.f) && (colB < C || colB >= G0_COL);
+#else
+      const bool asE4B = false;
+#endif
+#else
       const bool gateB = (p.qb != nullptr) && (colB >= 3 * C);
       const uint32_t vsHB = (p.vs != 1.f && colB >= 2 * C && colB < 3 * C) ? pack_h2(p.vs, p.vs) : 0u;
 #if LF_Q16_BYTES
@@ -558,12 +579,26 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
 #else
       const bool asE4B = false;
 #endif
+#endif
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         const int col0 = colB + 64 * h;
+#if LF_BILINEAR_QK_D16
+        if constexpr (QK16 && (NQ_COLS % 128 != 0)) { if (col0 >= NQ_COLS) continue; }
+#endif
         bool gate = gateB;
         uint32_t vsH = vsHB;
         bool asE4 = asE4B;
+#if LF_BILINEAR_QK_D16
+        if constexpr ((C & 127) != 0) {
+          gate = (p.qb != nullptr) && (col0 >= G0_COL);
+          vsH = (p.vs != 1.f && col0 >= V0_COL && col0 < G0_COL) ? pack_h2(p.vs, p.vs) : 0u;
+#if LF_Q16_BYTES
+          asE4 = !QK16 && (p.q8s != 0.f) && (col0 < C || col0 >= G0_COL);
+#endif
+        }
+        const int gateOff = col0 - G0_COL;
+#else
         if constexpr ((C & 127) != 0) {
           gate = (p.qb != nullptr) && (col0 >= 3 * C);
           vsH = (p.vs != 1.f && col0 >= 2 * C && col0 < 3 * C) ? pack_h2(p.vs, p.vs) : 0u;
@@ -572,6 +607,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
 #endif
         }
         const int gateOff = col0 - 3 * C;
+#endif
         uint8_t* sbuf = sStage + (cw * 2 + h) * STG_BUF;
         const uint32_t sb_u = smem_u32(sbuf);
         auto getAB = [&](int c, uint32_t& oA, uint32_t& oB) {
@@ -628,7 +664,11 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
         uint8_t* sb0 = sStage + (cw * 2 + 0) * STG_BUF;
         uint8_t* sb1 = sStage + (cw * 2 + 1) * STG_BUF;
 #if LF_Q16_BYTES
+#if LF_BILINEAR_QK_D16
+        if constexpr (!QK16 && (C & 127) != 0) {
+#else
         if constexpr ((C & 127) != 0) {
+#endif
           const int c0 = colB, c1 = colB + 64;
           const bool e0 = (p.q8s != 0.f) && (c0 < C || c0 >= 3 * C);
           const bool e1 = (p.q8s != 0.f) && (c1 < C || c1 >= 3 * C);
@@ -644,7 +684,15 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
 #endif
         {
           tma_store_3d(&p.tm_o, sb0, colB,      (int)wg0, 0);
+#if LF_BILINEAR_QK_D16
+          if constexpr (!QK16 || (NQ_COLS % 128 == 0)) {
+            tma_store_3d(&p.tm_o, sb1, colB + 64, (int)wg0, 0);
+          } else {
+            if (colB + 64 < NQ_COLS) { tma_store_3d(&p.tm_o, sb1, colB + 64, (int)wg0, 0); }
+          }
+#else
           tma_store_3d(&p.tm_o, sb1, colB + 64, (int)wg0, 0);
+#endif
         }
         tma_commit();
       }
@@ -656,18 +704,34 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
       const uint32_t sw = (uint32_t)(srow & 7);
       named_bar_sync(bar, 128);
       const int colB = 128 * b;
+#if LF_BILINEAR_QK_D16
+      const bool gateB = (p.qb != nullptr) && (colB >= G0_COL);
+      const float mB = (colB >= V0_COL && colB < G0_COL) ? p.vs : 1.f;
+#else
       const bool gateB = (p.qb != nullptr) && (colB >= 3 * C);
       const float mB = (colB >= 2 * C && colB < 3 * C) ? p.vs : 1.f;
+#endif
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
         const int col0 = colB + 64 * h;
+#if LF_BILINEAR_QK_D16
+        if constexpr (QK16 && (NQ_COLS % 128 != 0)) { if (col0 >= NQ_COLS) continue; }
+#endif
         bool gate = gateB;
         float m = mB;
+#if LF_BILINEAR_QK_D16
+        if constexpr ((C & 127) != 0) {
+          gate = (p.qb != nullptr) && (col0 >= G0_COL);
+          m = (col0 >= V0_COL && col0 < G0_COL) ? p.vs : 1.f;
+        }
+        const int gateOff = col0 - G0_COL;
+#else
         if constexpr ((C & 127) != 0) {
           gate = (p.qb != nullptr) && (col0 >= 3 * C);
           m = (col0 >= 2 * C && col0 < 3 * C) ? p.vs : 1.f;
         }
         const int gateOff = col0 - 3 * C;
+#endif
         uint8_t* sbuf = sStage + (cw * 2 + h) * STG_BUF;
         const uint32_t sb_u = smem_u32(sbuf);
         auto getAB = [&](int c, uint32_t& oA, uint32_t& oB) {
@@ -694,7 +758,15 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16RS128K(const __grid_constant
         uint8_t* sb0 = sStage + (cw * 2 + 0) * STG_BUF;
         uint8_t* sb1 = sStage + (cw * 2 + 1) * STG_BUF;
         tma_store_3d(&p.tm_o, sb0, colB,      (int)wg0, 0);
+#if LF_BILINEAR_QK_D16
+        if constexpr (!QK16 || (NQ_COLS % 128 == 0)) {
+          tma_store_3d(&p.tm_o, sb1, colB + 64, (int)wg0, 0);
+        } else {
+          if (colB + 64 < NQ_COLS) { tma_store_3d(&p.tm_o, sb1, colB + 64, (int)wg0, 0); }
+        }
+#else
         tma_store_3d(&p.tm_o, sb1, colB + 64, (int)wg0, 0);
+#endif
         tma_commit();
       }
     };
@@ -829,6 +901,41 @@ static cudaError_t launchRS128One(int dev, int sms, const Params& p, cudaStream_
   }
 }
 
+#if LF_BILINEAR_QK_D16
+template <int CC, bool HACC>
+static void launchF16RS128ImplQk16(int sms, const Params& p, cudaStream_t stream) {
+  constexpr size_t sm = (size_t)LayRSH<CC>::SMEM;
+  const bool useCl = (sms & 1) == 0 && p.tiles >= 2;
+  if (useCl) {
+    static LF_TLS bool readyCl = false;
+    lf_tu::setSmemOnce((ginw90F16RS128K<CC, HACC, true, true>), readyCl, sm, "ginw90::ginw90F16RS128K<C,CL2,QK16>");
+    const int nClus = std::min((p.tiles + 1) / 2, sms / 2);
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = (unsigned)(nClus * 2); cfg.blockDim = NTHR;
+    cfg.dynamicSmemBytes = sm; cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeClusterDimension;
+    attr[0].val.clusterDim.x = 2; attr[0].val.clusterDim.y = 1; attr[0].val.clusterDim.z = 1;
+    cfg.attrs = attr; cfg.numAttrs = 1;
+    cudaError_t e = cudaLaunchKernelEx(&cfg, (ginw90F16RS128K<CC, HACC, true, true>), p);
+    if (e != cudaSuccess) { fprintf(stderr, "ginw90F16RS128K<%d,CL2,QK16> launch failed: %s\n", CC, cudaGetErrorString(e)); exit(1); }
+  } else {
+    static LF_TLS bool ready = false;
+    lf_tu::setSmemOnce((ginw90F16RS128K<CC, HACC, false, true>), ready, sm, "ginw90::ginw90F16RS128K<C,QK16>");
+    const unsigned grid = (unsigned)std::min(p.tiles, sms);
+    ginw90F16RS128K<CC, HACC, false, true><<<grid, NTHR, sm, stream>>>(p);
+  }
+}
+void launchF16RS128TU_QK16(int C, bool hacc, int sms, const Params& p, cudaStream_t stream) {
+  if (C == 384) {
+    if (hacc) { launchF16RS128ImplQk16<384, true>(sms, p, stream); }
+    else      { launchF16RS128ImplQk16<384, false>(sms, p, stream); }
+  } else {
+    if (hacc) { launchF16RS128ImplQk16<320, true>(sms, p, stream); }
+    else      { launchF16RS128ImplQk16<320, false>(sms, p, stream); }
+  }
+}
+#endif
 cudaError_t launchF16RS128TU(int C, bool hacc, int sms, const Params& p, cudaStream_t stream) {
 #if LF_GINW16_RS320
   if (C == 320 && (!hacc || LF_GINW16_RS320_HACC)) {

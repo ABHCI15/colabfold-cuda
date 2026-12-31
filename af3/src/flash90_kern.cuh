@@ -9,6 +9,7 @@
 // row sum (m64n8k16 against ones). One more warp issues the loads through a ring of NST stages (the bias tile, R K tiles, R V tiles).
 #pragma once
 #include "kshard.h"
+#include "bilin_qk16.h"
 #include "seer16_adapt.h"
 #include <cuda.h>
 #include <cuda_fp16.h>
@@ -69,6 +70,9 @@ static_assert(Lay<2, 3, 64>::BYTES <= 232448, "flash90 shared memory, 64-wide he
 struct GateOut {
   bool want = false, in = false, att = false, out = false;
   bool sparseOk = false;   // (block-sparse 8-bit pair attention: Pairformer blocks >= LF_FL_SP_SKIP_B)
+#if LF_BILINEAR_QK_D16
+  bool qk16 = false;
+#endif
 #if LF_FL16_SEER_ADAPT != 0
   int spBlk = -1;          // (Pairformer block index 0..B-1, -1 for non-Pairformer blocks)
 #endif

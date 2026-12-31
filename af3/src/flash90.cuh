@@ -3279,7 +3279,11 @@ inline void runGated16(const half* qkvg, const half* bias, int stride, void* out
   p.pvOvf = pvOvfDev(); PV_HACC_USED = true;
   p.items = ((n + BQ - 1) / BQ + 3) / 4 * (int)((rows + 3) / 4) * heads;
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL16_SEER_WIDE != 0
+#if LF_BILINEAR_QK_D16
+  if (!GATE_OUT.qk16 && SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.outSc >= 16.f &&
+#else
   if (SPARSE_PASS && GATE_OUT.sparseOk && p.approx && p.outSc >= 16.f &&
+#endif
       !PV_HACC_OFF && !PV_HACC_HOLD && p.heads > 4 && p.heads <= seer::MAX_H &&
       seer::launchWide16MeanSelector(qkvg, bias, p.n, (int)rows, GATE_OUT.row0, stride, p.heads,
                                      p.qBytes, p.qBytes ? 1.f : (scale * LOG2E), STREAM)) {
@@ -3301,6 +3305,21 @@ inline void runGated16(const half* qkvg, const half* bias, int stride, void* out
   const auto l2 = l2pEnum(rowDefault && !(mode & 1) ? 3 : 1);
   const bool sparseCall = p.spBuf != nullptr;
   const auto qL2 = l2pEnum(rowDefault && !(mode & 2) && !(!sparseCall && (LF_FL_SEER_L2 & 8)) ? 3 : 0);
+#if LF_BILINEAR_QK_D16
+  if (GATE_OUT.qk16) {
+    const size_t Wq = (size_t)heads * 16, rowW = 3 * W;
+    p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, { (uint64_t)Wq, (uint64_t)n, rows },
+                    { (uint64_t)rowW * 2, (uint64_t)n * rowW * 2 }, { 16, 64, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, qL2);
+    p.mk8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + Wq, { (uint64_t)Wq, (uint64_t)n, rows },
+                    { (uint64_t)rowW * 2, (uint64_t)n * rowW * 2 }, { 16, BK, 4 }, CU_TENSOR_MAP_SWIZZLE_32B, l2);
+    p.mg = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg + W, { (uint64_t)W, (uint64_t)n, rows },
+                   { (uint64_t)rowW * 2, (uint64_t)n * rowW * 2 }, { 32, BK, 4 }, CU_TENSOR_MAP_SWIZZLE_64B, l2);
+    p.mb = map3L2p(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)stride, (uint64_t)n, (uint64_t)heads }, { (uint64_t)stride * 2, (uint64_t)n * stride * 2 },
+                   { 64, 64, 1 }, CU_TENSOR_MAP_SWIZZLE_128B, l2pEnum(n > 1024 ? 0 : 3));
+    launchStreamRows16_4x4Qk16TU(p, sms, (n - 1) % BK + 1, rowHeads, STREAM, (trunkPdlMask() & (1 << 3)) != 0);
+    return;
+  }
+#endif
   const cuuint64_t shape[] = {(uint64_t)W, (uint64_t)n, 4, rows}, pitch[] = {(uint64_t)4 * W * 2, (uint64_t)W * 2, (uint64_t)n * 4 * W * 2};
   const cuuint32_t box[] = {32, BK, 2, 4}, step[] = {1, 1, 1, 1};
   const CUresult rc = tc5a::encoder()(&p.mk8, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, 4, const_cast<half*>(qkvg), shape, pitch, box, step,
