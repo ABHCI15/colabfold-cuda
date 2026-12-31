@@ -2638,7 +2638,26 @@ inline int ccOf() {
     // A program holding only a V100's code runs on a newer card from its PTX, but the kernels chosen there by the card
     // are empty in it: a 100-residue AlphaFold2 fold on an A100 came out at pLDDT 85 for 49, silently. Refused. (A T4's
     // and an A100's code do run on newer cards, and a V100's on a T4.)
-    cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, m8ProbeK));
+    // A build for a newer card can fail at the probe itself. Keep the CUDA error
+    // since the runtime can also surface an error from an earlier launch here.
+    cudaFuncAttributes a;
+    if (const cudaError_t e = cudaFuncGetAttributes(&a, m8ProbeK); e != cudaSuccess) {
+      if (e == cudaErrorNoKernelImageForDevice || e == cudaErrorInvalidDeviceFunction) {
+        (void)cudaGetLastError();
+        std::string targets;
+#if defined(__CUDA_ARCH_LIST__)
+        // nvcc lists virtual architectures, not every SASS image or architecture suffix.
+        for (int arch : {__CUDA_ARCH_LIST__})
+          targets += (targets.empty() ? " (compiler targets compute_" : ", compute_") + std::to_string(arch / 10);
+        if (!targets.empty()) targets += ")";
+#endif
+        fprintf(stderr, "Error: cannot load the CUDA probe on sm_%d%d%s: %s. "
+                        "Check the build targets or rebuild here with --archs=\"%d%d\"\n",
+                ma, mi, targets.c_str(), cudaGetErrorString(e), ma, mi);
+        lfExit(1);
+      }
+      CK(e);
+    }
     if (ma >= 8 && a.ptxVersion < 75) {
       fprintf(stderr, "Error: this program was built for a V100 (sm_70) alone and this card is sm_%d%d: build it again here, or with --archs=\"70 %d%d\"\n", ma, mi, ma, mi);
       lfExit(1);
