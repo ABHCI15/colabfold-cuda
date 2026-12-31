@@ -54,21 +54,46 @@ def run(cmd, log, limit):
     return rc, time.monotonic() - start
 
 
+def _reject_constant(token):
+    raise ValueError(f"invalid JSON constant: {token}")
+
+
+def _validate_optional(value):
+    if isinstance(value, bool):
+        raise ValueError("invalid optional field")
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("invalid optional field")
+        return value
+    if isinstance(value, (int, str)) or value is None:
+        return value
+    if isinstance(value, list):
+        return [_validate_optional(item) for item in value]
+    if isinstance(value, dict):
+        if not all(isinstance(k, str) for k in value):
+            raise ValueError("invalid optional field")
+        return {k: _validate_optional(v) for k, v in value.items()}
+    raise ValueError("invalid optional field")
+
+
 def result(p, rc, log):
     out = {"rc": rc}
     try:
         if rc:
             raise RuntimeError(f"process exit {rc}")
-        data = json.loads(p.read_text())
+        data = json.loads(p.read_text(), parse_constant=_reject_constant)
+        if not isinstance(data, dict):
+            raise ValueError("invalid prediction")
         if any(isinstance(data[k], bool) for k in FIELDS):
             raise ValueError("invalid prediction")
         a, b = [float(data[k]) for k in FIELDS]
         if not (math.isfinite(a) and 0 <= b <= 1):
             raise ValueError("invalid prediction")
-        out.update(value=a, prob=b)
+        extra = {}
         for k in ("tokens", "sample", "iptm"):
             if k in data:
-                out[k] = data[k]
+                extra[k] = _validate_optional(data[k])
+        out.update(value=a, prob=b, **extra)
     except (RuntimeError, OSError, ValueError, TypeError, KeyError) as e:
         out.update(error=str(e), log=log)
     return out
