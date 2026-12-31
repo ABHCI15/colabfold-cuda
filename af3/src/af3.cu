@@ -437,25 +437,21 @@ static int foldMain(int argc, char** argv) {
   if (fast && ccMajor() != 8) { fprintf(stderr, "this build stores the pair in FP16 (LF_PAIR_FP16), which only an Ampere or Ada card's kernels read\n"); return 1; }
 #endif
   bool cmdSetR = false, cmdSetS = false, cmdSetSteps = false;
+  bool cmdSetUpdate = false, cmdSetSchedule = false, cmdSetMsaDraw = false;
   for (int i = 2; i < argc; ++i) {
     cmdSetR |= !strncmp(argv[i], "--recycles=", 11);
     cmdSetS |= !strncmp(argv[i], "--samples=", 10);
     cmdSetSteps |= !strncmp(argv[i], "--steps=", 8);
+    cmdSetUpdate |= !strncmp(argv[i], "--update=", 9);
+    cmdSetSchedule |= !strncmp(argv[i], "--schedule=", 11) || !strncmp(argv[i], "--schedule-split=", 17);
+    cmdSetMsaDraw |= !strncmp(argv[i], "--msa-draw=", 11);
   }
   if (af3Defaults && modelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
   if (af3Defaults || modelDefaults) {
     if (modelDefaults) { if (!applyRunDefaults(family, cmdSetR, cmdSetS, cmdSetSteps, recycles, samples, steps)) return 1; }
     else { if (!cmdSetR) recycles = 10; if (!cmdSetS) samples = 5; }
   }
-  if (nativeSampler) {
-    bool setUpdate = false, setSchedule = false, setMsaDraw = false;
-    for (int i = 2; i < argc; ++i) {
-      setUpdate |= !strncmp(argv[i], "--update=", 9);
-      setSchedule |= !strncmp(argv[i], "--schedule=", 11) || !strncmp(argv[i], "--schedule-split=", 17);
-      setMsaDraw |= !strncmp(argv[i], "--msa-draw=", 11);
-    }
-    applyNativeSampler(family, setUpdate, setSchedule, setMsaDraw, diffusion);
-  }
+  if (nativeSampler) applyNativeSampler(family, cmdSetUpdate, cmdSetSchedule, cmdSetMsaDraw, diffusion);
   if (embeddingsOnly && samples != 1) {
     fprintf(stderr, "--embeddings-only requires one sample (use --samples=1 with multi-sample defaults)\n"); return 1;
   }
@@ -4254,7 +4250,8 @@ static int foldMain(int argc, char** argv) {
       if (jobDefaults && jobModelDefaults) { fprintf(stderr, "--af3-defaults and --defaults are two settings: give one\n"); return 1; }
       if (jobDefaults) { if (!(setR || cmdSetR)) recycles = 10; if (!(setS || cmdSetS)) samples = 5; }     // (as --af3-defaults does a cold fold)
       if (jobModelDefaults && !applyRunDefaults(family, setR || cmdSetR, setS || cmdSetS, setSteps || cmdSetSteps, recycles, samples, steps)) return 1;
-      if (jobNativeSampler) applyNativeSampler(family, setUpdate, setSchedule, setMsaDraw, diffusion);
+      if (jobNativeSampler)
+        applyNativeSampler(family, setUpdate || cmdSetUpdate, setSchedule || cmdSetSchedule, setMsaDraw || cmdSetMsaDraw, diffusion);
       if (!framesDir.empty() && !framesDirReady(framesDir)) return 1;
       if (lf::unscored(confidenceMode) && !affinityChain.empty()) { fprintf(stderr, "--affinity requires confidence ranking\n"); return 1; }
       if (confidenceMode != lf::ConfidenceMode::Full && embeddingsOnly) { fprintf(stderr, "--confidence requires diffusion sampling\n"); return 1; }
