@@ -3,6 +3,9 @@
 #include "flash90_4x4_common.cuh"
 #include "trim16_mode.h"
 #include "flash90_sp_128.h"
+#if defined(LF_AF2_SP) && LF_AF2_SP && LF_FL_SP_SEER
+#include "af2_soft_mask.h"
+#endif
 
 // 16-bit sparse attention: 1 reads an item's key-tile mask before the wait for its query slot, 2 also sends its first key tile
 #ifndef LF_FL16_SEER_EARLY
