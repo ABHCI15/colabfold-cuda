@@ -160,6 +160,18 @@ omit_sm90plus=""
 if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_9* && "$archflags" != *compute_9* && "$archflags" != *sm_1* && "$archflags" != *compute_1* ]]; then
   omit_sm90plus=1
 fi
+omit_sm89=""
+if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_89* && "$archflags" != *compute_89* ]]; then
+  omit_sm89=1
+fi
+omit_fg2r64_ada="$omit_sm89"
+for d in ${defines[@]+"${defines[@]}"}; do
+  case "$d" in -DLF_FG2R64_ADA_SM8X|-DLF_FG2R64_ADA_SM8X=*) omit_fg2r64_ada="" ;; esac
+done
+omit_sm86=""
+if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_86* && "$archflags" != *compute_86* ]]; then
+  omit_sm86=1
+fi
 # Splitting a large driver produces small device images that fatbinary can leave uncompressed.
 # Keep the toolkit's native format. archflags also enters the executable and object stamps.
 if [ -n "$uncompressed" ]; then
@@ -863,6 +875,9 @@ for port in "${ports[@]}"; do
       [ -z "$omit_sm100" ] || target_defs+=(-DLF_BUILD_NO_SM100=1)
       [ -z "$omit_sm89_120" ] || target_defs+=(-DLF_BUILD_NO_SM89_120=1)
       [ -z "$omit_sm90plus" ] || target_defs+=(-DLF_BUILD_NO_SM90PLUS=1)
+      [ -z "$omit_sm89" ] || target_defs+=(-DLF_BUILD_NO_SM89=1)
+      [ -z "$omit_fg2r64_ada" ] || target_defs+=(-DLF_BUILD_NO_FG2R64_ADA=1)
+      [ -z "$omit_sm86" ] || target_defs+=(-DLF_BUILD_NO_SM86=1)
       case "$archflags ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-}" in
         *sm_70*|*compute_70*) target_defs+=(-DLF_BUILD_SM70=1) ;;
       esac
@@ -991,8 +1006,14 @@ for port in "${ports[@]}"; do
         af3:dtf16_12_tu.cu|af3:fg2r64_sm12_tu.cu|af3:goutgin12_tu.cu|af3:goutgin8h12_tu.cu|\
         af3:toutgin8h12_tu.cu|af3:triprod8w12_tu.cu)
           [ -z "$omit_sm120" ] || continue ;;
-        af3:gin8h12_tu.cu)
+        af3:gin8h12_tu.cu|af3:flash8_ada_tu.cu|af3:gout_trans8h_ada_tu.cu)
           [ -z "$omit_sm89_120" ] || continue ;;
+        af3:diff_ada_fp8_tu.cu|af3:gridin_wide_ada_tu.cu|af3:seer_sm89_tu.cu|af3:trans_wide_ada_tu.cu)
+          [ -z "$omit_sm89" ] || continue ;;
+        af3:fg2r64_ada_tu.cu)
+          [ -z "$omit_fg2r64_ada" ] || continue ;;
+        af3:fg2r86_tu.cu)
+          [ -z "$omit_sm86" ] || continue ;;
         af3:opmfused12_tu.cu)
           [ -z "$omit_sm90plus" ] || continue ;;
         af3:tc5atom_tu.cu|af3:tc5attn2_tu.cu|af3:tc5diff16_tu.cu|af3:tc5diffup_tu.cu|\

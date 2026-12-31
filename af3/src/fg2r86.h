@@ -28,6 +28,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include "h90_api.h"
 
 namespace fg2r86 {
 constexpr int WARPS = 2;
@@ -41,20 +42,20 @@ constexpr size_t SMEM = 2 * STAGE;                                   // 24,576 B
 // Load-time probe + dynamic SMEM attribute configuration for all 4 instantiations outside CUDA Graph
 // capture. Verifies cc == 86, per-SM SMEM >= 100 KB, and device code built for sm_86 (ptxVersion == 86)
 // so JIT-only or T4-only builds never launch a stub.
-void warm();
+LF_SM86_NOOP(void warm());
 
 // Fast cached readiness check safe inside CUDA Graph capture once warm() has run at model load time.
 // If unprimed and capturing==true, returns false cleanly without issuing CUDA driver attribute calls.
-bool ready(bool capturing);
+LF_SM86_FALSE(bool ready(bool capturing));
 
-void launchHalf(const half* qkvg, const half* bias, int biasStride, half* out,
+LF_SM86_ACTION(void launchHalf(const half* qkvg, const half* bias, int biasStride, half* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                int sw, unsigned* ovf, cudaStream_t stream);
+                int sw, unsigned* ovf, cudaStream_t stream));
 
-void launchBf16(const half* qkvg, const half* bias, int biasStride, __nv_bfloat16* out,
+LF_SM86_ACTION(void launchBf16(const half* qkvg, const half* bias, int biasStride, __nv_bfloat16* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                int sw, unsigned* ovf, cudaStream_t stream);
+                int sw, unsigned* ovf, cudaStream_t stream));
 }  // namespace fg2r86
 #endif

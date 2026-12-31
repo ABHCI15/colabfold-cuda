@@ -38,6 +38,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
+#include "h90_api.h"
 
 namespace gout_trans8h_ada {
 constexpr size_t SMEM = 49152; // 32 KB Zmid + 2 x 8 KB stages -> 2 blk/SM on sm_89 & sm_120/sm_121 (101,376 B)
@@ -45,8 +46,21 @@ constexpr size_t SMEM = 49152; // 32 KB Zmid + 2 x 8 KB stages -> 2 blk/SM on sm
 #if LF_GOUT_TRANS8H_ADA
 // Verifies native sm_89 SASS (ptxVersion == 89, CUDA >= 12.8 for mma8h) and raises dynamic SMEM.
 // Must be called outside CUDA graph capture.
-bool ready();
+LF_SM89_120_FALSE(bool ready());
 
+#if defined(LF_BUILD_NO_SM89_120)
+inline void launch(const half*, const half*, const float*,
+                   float*, const float*, const float*,
+                   const __nv_fp8_e4m3*, const half*,
+                   int, size_t, size_t, int, float, unsigned*,
+#if LF_GOUT_TRANS8H_HEADS_ADA
+                   const float*, const float*, const half*, float*,
+#endif
+                   cudaStream_t) {
+  std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__);
+  std::exit(1);
+}
+#else
 void launch(const half* gathered, const half* Wout, const float* ob,
             float* pair, const float* lnScale, const float* lnOffset,
             const __nv_fp8_e4m3* W1t, const half* W2h,
@@ -57,13 +71,14 @@ void launch(const half* gathered, const half* Wout, const float* ob,
 #endif
             cudaStream_t stream);
 #endif
+#endif
 
 #if LF_GOUT_TRANS8H_SM12
 // Verifies native sm_120 / sm_121 SASS (ptxVersion in {120, 121}, CUDA >= 12.8) and raises dynamic SMEM on all 4 forms.
 // Must be called outside CUDA graph capture.
-bool readySm12();
+LF_SM89_120_FALSE(bool readySm12());
 
-void launchSm12(bool makeGate,
+LF_SM89_120_ACTION(void launchSm12(bool makeGate,
                 const half* gathered, const half* Wout, const float* ob,
                 const half* Wq, const float* goGamma, const float* goBeta, const float* qb,
                 float* pair, const float* lnScale, const float* lnOffset,
@@ -71,7 +86,7 @@ void launchSm12(bool makeGate,
                 int n, size_t r0Chunk, size_t rowsChunk, int I, float s1,
                 unsigned* pvOvf,
                 const float* hScale, const float* hOffset, const half* Wh, float* hOut,
-                cudaStream_t stream);
+                cudaStream_t stream));
 #endif
 }  // namespace gout_trans8h_ada
 #endif

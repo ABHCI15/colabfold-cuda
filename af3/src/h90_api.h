@@ -83,3 +83,49 @@
 #define LF_SM90PLUS_ACTION(...) __VA_ARGS__
 #define LF_SM90PLUS_FALSE(...) __VA_ARGS__
 #endif
+
+// Non-sm_89 builds omit strictly sm_89 Ada translation units.
+#if defined(LF_BUILD_NO_SM89)
+#include <cstdio>
+#include <cstdlib>
+#define LF_SM89_ACTION(...) inline __VA_ARGS__ { \
+  std::fprintf(stderr, "%s requires an sm_89 image\n", __func__); \
+  std::exit(1); \
+}
+#define LF_SM89_FALSE(...) inline __VA_ARGS__ { return false; }
+#else
+#define LF_SM89_ACTION(...) __VA_ARGS__
+#define LF_SM89_FALSE(...) __VA_ARGS__
+#endif
+
+// Builds without sm_89 (and without explicit LF_FG2R64_ADA_SM8X) omit fg2r64_ada_tu.cu.
+#if defined(LF_BUILD_NO_FG2R64_ADA)
+#include <cstdio>
+#include <cstdlib>
+#define LF_FG2R64_ADA_ACTION(...) inline __VA_ARGS__ { \
+  std::fprintf(stderr, "%s requires an sm_89 image (or LF_FG2R64_ADA_SM8X)\n", __func__); \
+  std::exit(1); \
+}
+#define LF_FG2R64_ADA_ZERO(...) inline __VA_ARGS__ { return 0; }
+#define LF_FG2R64_ADA_NOOP(...) inline __VA_ARGS__ {}
+#else
+#define LF_FG2R64_ADA_ACTION(...) __VA_ARGS__
+#define LF_FG2R64_ADA_ZERO(...) __VA_ARGS__
+#define LF_FG2R64_ADA_NOOP(...) __VA_ARGS__
+#endif
+
+// Non-sm_86 builds omit strictly sm_86 translation units.
+#if defined(LF_BUILD_NO_SM86)
+#include <cstdio>
+#include <cstdlib>
+#define LF_SM86_ACTION(...) inline __VA_ARGS__ { \
+  std::fprintf(stderr, "%s requires an sm_86 image\n", __func__); \
+  std::exit(1); \
+}
+#define LF_SM86_FALSE(...) inline __VA_ARGS__ { return false; }
+#define LF_SM86_NOOP(...) inline __VA_ARGS__ {}
+#else
+#define LF_SM86_ACTION(...) __VA_ARGS__
+#define LF_SM86_FALSE(...) __VA_ARGS__
+#define LF_SM86_NOOP(...) __VA_ARGS__
+#endif

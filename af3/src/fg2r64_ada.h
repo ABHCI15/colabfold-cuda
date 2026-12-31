@@ -56,6 +56,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include "h90_api.h"
 
 namespace fg2r64_ada {
 constexpr int D = 64;
@@ -88,20 +89,20 @@ enum Mode : int { MODE_F32 = 0, MODE_A16 = 1, MODE_E8 = 2 };
 
 // Load-time probe + dynamic SMEM attribute configuration outside CUDA Graph capture.
 // Check the device, compiled targets and shared memory limits for each tier.
-void warm();
+LF_FG2R64_ADA_NOOP(void warm());
 
 // Fast cached readiness mask (bit 0 = F32, bit 1 = A16, bit 2 = E8). Safe inside CUDA Graph capture
 // once warm() has run at model load time; if unprimed and capturing==true, returns 0 cleanly.
-int readyMask(bool capturing);
+LF_FG2R64_ADA_ZERO(int readyMask(bool capturing));
 
-void launchHalf(Mode mode, const half* qkvg, const half* bias, int biasStride, half* out,
+LF_FG2R64_ADA_ACTION(void launchHalf(Mode mode, const half* qkvg, const half* bias, int biasStride, half* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                int sw, unsigned* pvOvf, cudaStream_t stream);
+                int sw, unsigned* pvOvf, cudaStream_t stream));
 
-void launchBf16(Mode mode, const half* qkvg, const half* bias, int biasStride, __nv_bfloat16* out,
+LF_FG2R64_ADA_ACTION(void launchBf16(Mode mode, const half* qkvg, const half* bias, int biasStride, __nv_bfloat16* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                int sw, unsigned* pvOvf, cudaStream_t stream);
+                int sw, unsigned* pvOvf, cudaStream_t stream));
 }  // namespace fg2r64_ada
 #endif

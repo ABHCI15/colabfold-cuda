@@ -66,6 +66,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
+#include "h90_api.h"
 #include <cuda_fp16.h>
 
 namespace flash8_ada {
@@ -76,9 +77,35 @@ static_assert(SMEM_H16 == 98304u && SMEM_H16 <= 99u * 1024u, "SMEM_H16 fits 99 K
 
 #if LF_FLASH8_ADA_BFW
 // Verify native sm_89 SASS (CUDA >= 12.8) and raise max dynamic SMEM. Call once outside CUDA graph capture.
-bool readyFp32();
-bool readyH16();
+LF_SM89_120_FALSE(bool readyFp32());
+LF_SM89_120_FALSE(bool readyH16());
 
+#if defined(LF_BUILD_NO_SM89_120)
+inline void launchFp32(bool, bool, const half*, const uint8_t*, const uint8_t*, const half*, int,
+                       half*, int, int, int, size_t, int, cudaStream_t
+#if LF_GRID_QG_PACK
+                       , bool = false
+#endif
+#if LF_VSMOOTH_SM89
+                       , const float* = nullptr
+#endif
+                       ) {
+  std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__);
+  std::exit(1);
+}
+inline void launchH16(bool, const half*, const uint8_t*, const uint8_t*, const half*, int,
+                      half*, int, int, int, size_t, int, unsigned*, cudaStream_t
+#if LF_GRID_QG_PACK
+                      , bool = false
+#endif
+#if LF_VSMOOTH_SM89
+                      , const float* = nullptr
+#endif
+                      ) {
+  std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__);
+  std::exit(1);
+}
+#else
 void launchFp32(bool spec, bool nogate,
                 const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int biasStride,
                 half* out, int n, int NK, int heads, size_t rows, int sw, cudaStream_t stream
@@ -101,11 +128,26 @@ void launchH16(bool nogate,
 #endif
                );
 #endif
+#endif
 
 #if LF_FLASH8H_BFW_SM12
 // Verify native sm_120 / sm_121 SASS and raise max dynamic SMEM to 96 KB. Call once outside CUDA graph capture.
-bool readyH16Sm12();
+LF_SM89_120_FALSE(bool readyH16Sm12());
 
+#if defined(LF_BUILD_NO_SM89_120)
+inline void launchH16Sm12(bool, bool, const half*, const uint8_t*, const uint8_t*, const half*, int,
+                          half*, int, int, int, size_t, float, int, unsigned*, cudaStream_t
+#if LF_GRID_QG_PACK
+                          , bool = false
+#endif
+#if LF_VSMOOTH_SM89
+                          , const float* = nullptr
+#endif
+                          ) {
+  std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__);
+  std::exit(1);
+}
+#else
 void launchH16Sm12(bool q8, bool nogate,
                    const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int biasStride,
                    half* out, int n, int NK, int heads, size_t rows, float scale, int sw, unsigned* pvOvf,
@@ -117,6 +159,7 @@ void launchH16Sm12(bool q8, bool nogate,
                    , const float* vCorr = nullptr
 #endif
                    );
+#endif
 #endif
 }  // namespace flash8_ada
 #endif

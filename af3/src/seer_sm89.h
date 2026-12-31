@@ -41,6 +41,7 @@ static_assert(LF_SEER_SM89_MAX_N <= 4096, "seer_sm89 itemMask uses uint64_t (<= 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "h90_api.h"
 
 namespace seer_sm89 {
 
@@ -165,30 +166,39 @@ inline bool canLaunch(int n, int heads, size_t rows) {
   return ARMED && canLaunchShape(n, heads, rows) && ROW_BASE >= 0 && ROW_BASE <= n - (int)rows;
 }
 
-bool ready();
+LF_SM89_FALSE(bool ready());
 
-void launchFlash8h(bool nogate, bool qgPack, const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
+LF_SM89_ACTION(void launchFlash8h(bool nogate, bool qgPack, const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
                    const half* bias, int biasStride, half* out, int n, int NK, int heads, size_t rows,
-                   int sw, unsigned* pvOvf, const float* vCorr, cudaStream_t stream);
+                   int sw, unsigned* pvOvf, const float* vCorr, cudaStream_t stream));
 
+#if defined(LF_BUILD_NO_SM89)
+inline const uint64_t* buildMaskF16(const half*, const half*, int, int, int, size_t,
+                                    float, const float*, size_t, size_t,
+                                    cudaStream_t, int& outT64) {
+  outT64 = 0;
+  return nullptr;
+}
+#else
 const uint64_t* buildMaskF16(const half* qkvg, const half* bias, int biasStride, int n, int heads, size_t rows,
                              float scale, const float* qBias, size_t rowStride, size_t posStride,
                              cudaStream_t stream, int& outT64);
+#endif
 
 #if LF_SEER_SM89_FUSE_GIN
-bool readyGridInP16();
-void launchGridInP16(bool h16, const __nv_bfloat16* pair, const float* lnScale, const float* lnOffset,
+LF_SM89_FALSE(bool readyGridInP16());
+LF_SM89_ACTION(void launchGridInP16(bool h16, const __nv_bfloat16* pair, const float* lnScale, const float* lnOffset,
                      const half* Wq, half* out, uint8_t* k8, uint8_t* vt8,
                      int n, int row0, int rows, int wRows, bool tr,
                      const half* Wb, half* bias, int heads, int stride, bool swap, float q8s,
                      unsigned* pvOvf, const float* qb, bool qgPack, const float* vCorr,
-                     cudaStream_t stream);
+                     cudaStream_t stream));
 
-bool readyGridIn16();
-void launchGridIn16(bool tr, const __nv_bfloat16* pair, const float* sc, const float* of,
+LF_SM89_FALSE(bool readyGridIn16());
+LF_SM89_ACTION(void launchGridIn16(bool tr, const __nv_bfloat16* pair, const float* sc, const float* of,
                     const half* packedW, const float* gateBias, half* qkvgOut, half* bias,
                     int n, int stride, int heads, int Wd, bool swapBias,
-                    int r0, int rows, float scale, cudaStream_t stream);
+                    int r0, int rows, float scale, cudaStream_t stream));
 #endif
 
 }  // namespace seer_sm89

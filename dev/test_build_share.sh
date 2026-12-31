@@ -62,6 +62,9 @@ if [ -n "$src" ]; then
   if [[ $all == *" -DLF_BUILD_NO_SM100=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/no100"; fi
   if [[ $all == *" -DLF_BUILD_NO_SM89_120=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/no89_120"; fi
   if [[ $all == *" -DLF_BUILD_NO_SM90PLUS=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/no90plus"; fi
+  if [[ $all == *" -DLF_BUILD_NO_SM89=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/no89"; fi
+  if [[ $all == *" -DLF_BUILD_NO_FG2R64_ADA=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/nofg64"; fi
+  if [[ $all == *" -DLF_BUILD_NO_SM86=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/no86"; fi
   if [[ $all == *" -DLF_AF2_ONLY=1 "* ]]; then echo "$(basename "$src" .cu)" >> "$dir/only"; fi
   if [ -f "$dir/fail" ] && [ "$port $(basename "$src" .cu)" = "$(cat "$dir/fail")" ]; then exit 1; fi
 fi
@@ -110,7 +113,7 @@ targets() {
   r="$(sandbox targets)"
   for f in flash90_4x4_8_tu flash90_4x4_8_hot_tu flash90_4x4_16_hot_tu flash90_long flash90_d32_tu tok90_tu kshard1_tu diffusion_driver_tu \
            gout90_{hot,bias,gin,gin_bias}_tu {ginw90,ginw90_many,tinw90,toutw90,atom90,upswiglu90}_tu ada384_{attn,pair,trans}_tu \
-           mpfa12_tu mx8grid12_tu mx8tri12_tu mx8wide12_tu tc5attn2_tu tc5f16_tu tc5grid128_tu tc5wide_tu dtf16_12_tu fg2r64_sm12_tu gin8h12_tu opmfused12_tu; do
+           mpfa12_tu mx8grid12_tu mx8tri12_tu mx8wide12_tu tc5attn2_tu tc5f16_tu tc5grid128_tu tc5wide_tu dtf16_12_tu fg2r64_sm12_tu gin8h12_tu opmfused12_tu diff_ada_fp8_tu fg2r64_ada_tu fg2r86_tu flash8_ada_tu gout_trans8h_ada_tu; do
     echo "// $f" > "$r/af3/src/$f.cu"
   done
   local extra=' (gout90(_hot|_bias|_gin|_gin_bias)?|tout90(_hot)?|ginw90(_many)?|tinw90|toutw90|atom90|upswiglu90)_tu$'
@@ -187,6 +190,30 @@ targets() {
   [ ! -s "$r/bin/no90plus" ]
   want "sm90 keeps opm12" "$(grep -Ec ' opmfused12_tu$' "$r/bin/calls")" 1
   want "sm90 omits gin8h12" "$(grep -Ec ' gin8h12_tu$' "$r/bin/calls")" 0
+  : > "$r/bin/no89"; : > "$r/bin/nofg64"; : > "$r/bin/no86"
+  test_archs="80"
+  run "$r" af3
+  if grep -Eq ' (diff_ada_fp8_tu|fg2r64_ada_tu|fg2r86_tu|flash8_ada_tu|gout_trans8h_ada_tu)$' "$r/bin/calls"; then return 1; fi
+  want "sm80 no89" "$(grep -c '^af3 af3$' "$r/bin/no89")" 1
+  want "sm80 no86" "$(grep -c '^af3 af3$' "$r/bin/no86")" 1
+  : > "$r/bin/nofg64"
+  test_archs="80"
+  run "$r" --define=LF_FG2R64_ADA_SM8X=2 af3
+  [ ! -s "$r/bin/nofg64" ]
+  want "sm80 fg2r64_ada override" "$(grep -Ec ' fg2r64_ada_tu$' "$r/bin/calls")" 1
+  : > "$r/bin/no86"
+  test_archs="86"
+  run "$r" af3
+  [ ! -s "$r/bin/no86" ]
+  want "sm86 keeps fg2r86" "$(grep -Ec ' fg2r86_tu$' "$r/bin/calls")" 1
+  : > "$r/bin/no89"
+  test_archs="89"
+  run "$r" af3
+  [ ! -s "$r/bin/no89" ]
+  want "sm89 keeps ada" "$(grep -Ec ' (diff_ada_fp8_tu|fg2r64_ada_tu|flash8_ada_tu|gout_trans8h_ada_tu)$' "$r/bin/calls")" 4
+  test_archs="120a"
+  run "$r" af3
+  want "sm120a keeps flash8+gout_trans8h" "$(grep -Ec ' (flash8_ada_tu|gout_trans8h_ada_tu)$' "$r/bin/calls")" 2
 }
 shard_retry() {
   local r scenario expected links status

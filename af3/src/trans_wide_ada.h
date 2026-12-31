@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
+#include "h90_api.h"
 #include <cuda_fp16.h>
 
 namespace trans_wide_ada {
@@ -51,19 +52,19 @@ inline constexpr size_t w2Bytes(int C, int I)    { return (size_t)I * (size_t)C;
 inline constexpr size_t w2InvCount(int C, int I) { return (size_t)(I / 32) * (size_t)C; }
 
 // Runtime capability probe (never called during CUDA graph capture).
-bool ready();
+LF_SM89_FALSE(bool ready());
 
 // One-time weight packers with pre-fmaxf !isfinite traps into *ovf.
-void packWeights(const half* W1, const half* W2,
+LF_SM89_ACTION(void packWeights(const half* W1, const half* W2,
                  uint8_t* w1_8, float* w1Inv, uint8_t* w2_8, float* w2Inv,
-                 int C, int I, unsigned* ovf, cudaStream_t stream);
+                 int C, int I, unsigned* ovf, cudaStream_t stream));
 
 // Single-kernel fused wide PairTransition: dst += SwiGLU(LN(x) @ W1) @ W2 (supports dst == x and dst != x).
-bool launch(const float* x, float* dst,
+LF_SM89_FALSE(bool launch(const float* x, float* dst,
             const float* lnScale, const float* lnOffset,
             const uint8_t* w1_8, const float* w1Inv,
             const uint8_t* w2_8, const float* w2Inv,
-            size_t rows, int C, int I, unsigned* ovf, cudaStream_t stream);
+            size_t rows, int C, int I, unsigned* ovf, cudaStream_t stream));
 
 }  // namespace trans_wide_ada
 #endif

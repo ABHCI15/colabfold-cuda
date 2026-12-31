@@ -39,6 +39,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "h90_api.h"
 #include <cstddef>
 #include <cstdint>
 
@@ -67,34 +68,34 @@ constexpr size_t fullGemmSmem() {
 
 // Runtime probe: returns true iff this binary carries native sm_89 SASS (CUDA >= 12.4,
 // verified via 32-thread probe) and configures dynamic SMEM for all kernels.
-bool ready();
+LF_SM89_FALSE(bool ready());
 
 // One-time load-time direct 4-weight packer (skips intermediate [C, 4*C] FP16 concat!):
 //   Wq [C, C] (tr=1), Wk [C, C] (tr=1), Wv [C, C] (tr=0), Wg [C, C] (tr=1)
 //   -> W8 [4*C/64][C/64][64 N][64 K] (E4M3) + colInv [4*C] (FP32).
 // Elementwise !isfinite checked strictly before fmaxf; poisons colInv=NaN & W8=0x7F and sets *ovf if non-null.
-void packQkvgDirect(int C, const half* Wq, const half* Wk, const half* Wv, const half* Wg,
-                    uint8_t* W8, float* colInv, unsigned* ovf, cudaStream_t stream);
+LF_SM89_ACTION(void packQkvgDirect(int C, const half* Wq, const half* Wk, const half* Wv, const half* Wg,
+                    uint8_t* W8, float* colInv, unsigned* ovf, cudaStream_t stream));
 
 // Mode A: Single-kernel fused compact gridIn (C in {256, 384}, OpenDDE / Protenix-2 FP8 attention).
 // Writes bias (with inline [n..stride) zero-pad), qgOut[pairs, 2*C], k8[pairs, C], vt8[n, C, nk].
-bool launchCompact(int C,
+LF_SM89_FALSE(bool launchCompact(int C,
                    const __nv_bfloat16* pair, const float* lnScale, const float* lnOffset,
                    const uint8_t* W8, const float* colInv, const half* Wb, const float* qb,
                    half* qgOut, uint8_t* k8, uint8_t* vt8, half* bias,
                    int n, int heads, int stride, bool tr, bool swap,
-                   unsigned* pvOvf, cudaStream_t stream);
+                   unsigned* pvOvf, cudaStream_t stream));
 
 // Mode B: L2-hot 2-kernel full-FP16 QKVG gridIn (C in {256, 320, 384, 448, 512}, Mol-1 / Chai-1).
 // When bias != nullptr (r0 == 0): emits bias for all n grid-rows (with inline [n..stride) zero-pad)
 // and emits qkvgOut for grid-rows [0, rows). When bias == nullptr (r0 > 0): emits qkvgOut for [r0, r0 + rows).
-bool launchFull(int C,
+LF_SM89_FALSE(bool launchFull(int C,
                 const __nv_bfloat16* pair, const float* lnScale, const float* lnOffset,
                 const uint8_t* W8, const float* colInv, const half* Wb, const float* qb,
                 uint8_t* x8Scratch, float* rowInvScratch, size_t maxChunkRows,
                 half* qkvgOut, half* bias,
                 int n, int heads, int stride, int r0, int rows, bool tr, bool swap,
-                unsigned* pvOvf, cudaStream_t stream);
+                unsigned* pvOvf, cudaStream_t stream));
 
 }  // namespace gridwa
 #endif
