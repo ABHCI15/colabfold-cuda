@@ -1254,7 +1254,7 @@ template <int CC = 256, class F> void wideWarps(int C, F f) {
 // triIn256K's template for a warp count (the rounded form at TRIIN_ROUNDED)
 #if LF_TRIM16_SM89
 template <int CC, int WI, class TA, class PT = float, bool TRIM16 = false> constexpr auto triIn256For() {
-#if LF_TRICONTRACT_H16_SM12
+#if LF_TRICONTRACT_H16_SM12 || LF_TRICONTRACT_H16_SM86
   if constexpr (WI == TRIIN_ROUNDED) return triIn256K<CC, WI, TA, TRIIN_XROUNDS, false, PT, 1, triInDefaultMinB(CC, WI, TRIIN_XROUNDS, 1), half, false, TRIM16>;
   else if constexpr (WI == TRIIN_TWO_TILES) return triIn256K<CC, 4, TA, 1, false, PT, 2, triInDefaultMinB(CC, 4, 1, 2), half, false, TRIM16>;
   else return triIn256K<CC, WI, TA, 1, false, PT, 1, triInDefaultMinB(CC, WI, 1, 1), half, false, TRIM16>;
