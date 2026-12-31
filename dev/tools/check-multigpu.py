@@ -128,6 +128,16 @@ class Peak:
 # (colabfold-cuda reads no environment variable: AlphaFold 3's terms are a flag)
 
 
+# How far the N-GPU fold's CA coordinates may sit from the one-GPU fold's (A) before the correctness half fails.
+# The sharded trunk reorders sums, so a right kernel still moves the last digits: this file's docstring measured
+# 0.003-0.009 A for alphafold3, and dev/af3.md:1907-1911 spans 0.002-0.062 A over the AF3-lineage models (the 0.062
+# protenix2's 6MRR, reachable here only with --model=protenix2). This clears that whole band with headroom; a rank
+# reading the wrong rows, a dropped all-gather or a removed fence moves whole row blocks and lands angstroms out.
+# NOT af3/gate.py:47's TOL_RMSD=0.05, which is a different quantity: how far a crystal RMSD may drift from a
+# RECORDED BASELINE (af3/gate.py:510-512), and this tool records no baseline.
+TOL_MANY_VS_ONE = 0.08
+
+
 def _parse_finite_nonneg(tok):
     try:
         v = float(tok)
@@ -283,10 +293,23 @@ def main():
     (out / "multigpu-report.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
     comparisons = ("one_vs_crystal", "many_vs_crystal", "many_vs_one")
-    failed = (any(not c["one"]["ok"] or not c["many"]["ok"] or any(c.get(k) is None for k in comparisons)
-                  for c in report["correctness"])
-              or any(not r["ok"] for r in report["scaling"]))
-    if failed:
+    problems = []
+    for c in report["correctness"]:
+        if not c["one"]["ok"] or not c["many"]["ok"]:
+            problems.append(f"{c['case']}: a fold did not finish")
+        missing = [k for k in comparisons if c.get(k) is None]
+        if missing:
+            problems.append(f"{c['case']}: no score for {', '.join(missing)}")
+        got = c.get("many_vs_one")
+        # The agreement is checked, not merely scored. Written as `<= tol` and not `> tol` so that a NaN which
+        # reached this far fails: every comparison against NaN is False. (rmsd() already returns None for one.)
+        if got is not None and not got <= TOL_MANY_VS_ONE:
+            problems.append(f"{c['case']}: N GPUs {got} A from the one-GPU fold, past {TOL_MANY_VS_ONE} A")
+    problems += [f"{r['tokens']} tokens on {r['gpus']} GPU(s): fold did not finish"
+                 for r in report["scaling"] if not r["ok"]]
+    for p in problems:
+        print("FAIL " + p)
+    if problems:
         sys.exit(1)
 
 
