@@ -9,6 +9,9 @@
 #include "tc5ef2opm.cuh"
 #include "tc5ef2pwa.cuh"
 #endif
+#ifndef LF_TC5_EF2_PWA_HERE   // (cf-msap reads this file without the kernel)
+#define LF_TC5_EF2_PWA_HERE 0
+#endif
 #ifndef LF_EF2_OPM_DIRECT80
 #define LF_EF2_OPM_DIRECT80 0
 #endif
