@@ -61,6 +61,15 @@
 #elif LF_OFOLD_TOKBIAS_ALL24 == 1 && !(LF_OFOLD_PAIRFUSE80_V3 && LF_OFOLD_FLASH80_V2)
 #warning "LF_OFOLD_TOKBIAS_ALL24 requires LF_OFOLD_PAIRFUSE80_V3=1 and LF_OFOLD_FLASH80_V2=1"
 #endif
+
+#ifndef LF_OFOLD_PWA_LN_BIAS_TC
+#define LF_OFOLD_PWA_LN_BIAS_TC 0
+#endif
+#if LF_OFOLD_PWA_LN_BIAS_TC < 0 || LF_OFOLD_PWA_LN_BIAS_TC > 1
+#error "LF_OFOLD_PWA_LN_BIAS_TC must be 0 or 1"
+#elif LF_OFOLD_PWA_LN_BIAS_TC == 1 && !LF_OFOLD_PAIRFUSE80_V3
+#warning "LF_OFOLD_PWA_LN_BIAS_TC requires LF_OFOLD_PAIRFUSE80_V3=1"
+#endif
 // Wave-8 Move-37: RHad64 outlier rotation for Pairformer/Diffusion INT8 (0 off, 1 on) + independent V3 bridge unlock for N >= 128 (0 off, 1 all sm_80+, 2 Ampere only).
 #ifndef LF_OFOLD_RHAD64_I8
 #define LF_OFOLD_RHAD64_I8 0
@@ -3359,6 +3368,9 @@ combineDirectZp512K(__nv_bfloat16* __restrict__ z, const float* __restrict__ sha
   }
 }
 
+#endif  // OFOLD_MOE120_COMBINE_DUALLN_OK (combineDirectZp512K)
+
+#if ((defined(OFOLD_MOE120_COMBINE_DUALLN_OK) && OFOLD_MOE120_COMBINE_DUALLN_OK) || LF_OFOLD_PWA_LN_BIAS_TC) && LF_OFOLD_PAIRFUSE80_V3
 template <bool HAS_OUT2, bool OUT2_MX8>
 __global__ void __launch_bounds__(128, 4)
 dualLnTc512NoOK(const __nv_bfloat16* __restrict__ z, size_t rows, size_t padRows, size_t outRowOff,
@@ -3476,7 +3488,9 @@ dualLnTc512NoOK(const __nv_bfloat16* __restrict__ z, size_t rows, size_t padRows
   (void)w2; (void)b2; (void)eps; (void)paBiasW; (void)paBiasOut; (void)paH; __trap();
 #endif
 }
+#endif  // dualLnTc512NoOK
 
+#if defined(OFOLD_MOE120_COMBINE_DUALLN_OK) && OFOLD_MOE120_COMBINE_DUALLN_OK && LF_OFOLD_PAIRFUSE80_V3
 struct CombineDualLnCtx {
   __nv_bfloat16* z;
   size_t padN;
@@ -3736,6 +3750,20 @@ inline bool tryTokBiasAllBlk512(const __nv_bfloat16* z, half* biasTH,
   tokBiasAllBlkTc512K<32><<<dim3((T + 31) / 32, T), 256, 0, STREAM>>>(z, wEff, biasTH, nBlk, T, Tpad, eps);
   fr(wEff);
   return true;
+}
+#endif
+
+#if LF_OFOLD_PWA_LN_BIAS_TC && LF_OFOLD_PAIRFUSE80_V3
+// Return a caller-owned temporary, or nullptr to keep the original allocation order.
+inline float* tryLnBf16ToBias512(const __nv_bfloat16* z, size_t rows, int C,
+                                 const float* lnW, const float* lnB,
+                                 const half* projH, int H, float eps = 1e-5f) {
+  if (EXACT || !ready80() || C != 512 || H <= 0 || H > 16 || !rows ||
+      !z || !projH || (((uintptr_t)z | (uintptr_t)projH) & 15u) != 0) return nullptr;
+  float* out = tmpf(rows * (size_t)H);
+  dualLnTc512NoOK<false, false><<<blocks(rows, 16), 128, 0, STREAM>>>(
+      z, rows, rows, 0, lnW, lnB, nullptr, nullptr, nullptr, nullptr, eps, projH, out, H);
+  return out;
 }
 #endif
 

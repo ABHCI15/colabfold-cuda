@@ -808,11 +808,21 @@ inline void pairWeightedAverage(const L& p, float* m, const PT* z, const float* 
   const Wp wV = p("value_projection/weight"), wG = p("gate_projection/weight"), wO = p("output_projection/weight");
   if (!EXACT && wV.h && wG.h && wO.h) {
     // Finish the pair projection before allocating the MSA buffers.
-    XT* zn = tmp<XT>(P * (size_t)Cz);
-    float* lg = tmpf(P * (size_t)H);
-    ln(z, zn, P, Cz, p("pair_norm/weight"), p("pair_norm/bias"));
-    lin(zn, p("pair_projection/weight"), lg, P, Cz, H);
-    fr(zn);
+    float* lg = nullptr;
+#if LF_OFOLD_PWA_LN_BIAS_TC && LF_OFOLD_PAIRFUSE80_V3
+    if constexpr (std::is_same_v<PT, __nv_bfloat16>) {
+      const Wp ppw = p("pair_projection/weight");
+      lg = pairfuse80::tryLnBf16ToBias512(
+          z, P, Cz, p("pair_norm/weight"), p("pair_norm/bias"), ppw.h, H);
+    }
+#endif
+    if (!lg) {
+      XT* zn = tmp<XT>(P * (size_t)Cz);
+      lg = tmpf(P * (size_t)H);
+      ln(z, zn, P, Cz, p("pair_norm/weight"), p("pair_norm/bias"));
+      lin(zn, p("pair_projection/weight"), lg, P, Cz, H);
+      fr(zn);
+    }
     float* w = tmpf(P * (size_t)H);
     perm(w, lg, H, T, T, 1, (long long)T * H, H);
     fr(lg);
