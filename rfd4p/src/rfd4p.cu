@@ -23,6 +23,8 @@
 // bundle "is not wired yet" while `gate.py`'s `int8 job` arm folded from it alone. A file's own
 // first paragraph is the one thing nobody re-reads; both claims are gone rather than softened.
 #include "trunk.cuh"
+// The explicit lists for parts 1-5 need no further headers. Part 6 owns the remaining kernels.
+#if !LF_KSHARD_EXPLICIT || LF_KSHARD == 0 || LF_KSHARD == LF_ZERO_PART
 #include "graph80.cuh"
 #include "decoder.cuh"
 #include "sampler.cuh"
@@ -46,6 +48,8 @@
 #else
 #include "../../cpp/rfd4p/src/generate.cuh"
 #endif
+#endif
+#if !LF_KSHARD_EXPLICIT || LF_KSHARD == 0
 #include "../../cpp/rfd4p/src/metrics.h"
 #include "../../cpp/rfd4p/src/oracle.h"
 #include "../../cpp/featurise/fetch.h"
@@ -1812,4 +1816,5 @@ int main(int argc, char** argv) {
   return foldMain(argc, argv);
 }
 #endif
+#endif  // parts without explicit lists and the owners above
 #endif  // (the device pass of the driver)

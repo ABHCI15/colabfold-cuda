@@ -11,6 +11,8 @@
 #include "../esm3_input.cuh"
 #include "../sae.cuh"
 #include "../masked.cuh"
+// Explicit parts still need the CUB headers in sae.cuh. The remaining code is for the caller.
+#if !LF_KSHARD_EXPLICIT || LF_KSHARD == 0
 #include "../../cpp/featurise/fetch.h"
 #include <fstream>
 
@@ -750,3 +752,4 @@ static int partMain(int argc, char** argv)      // (never called: it names the k
   try { return run(argc, argv); }
   catch (const std::exception& ex) { fprintf(stderr, "cf-plm: %s\n", ex.what()); return 1; }
 }
+#endif  // driver and parts compiled without explicit lists

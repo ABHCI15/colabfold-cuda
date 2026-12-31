@@ -23,6 +23,8 @@
 #include "../../af3/src/kshard.h"
 #include <cmath>
 #include "fasttrunk.cuh"
+// The explicit lists for parts 1-5 need no further headers. Part 6 owns the remaining kernels.
+#if !LF_KSHARD_EXPLICIT || LF_KSHARD == 0 || LF_KSHARD == LF_ZERO_PART
 #include "sampler.cuh"
 #include "../../cpp/bioemu2/src/potentials_yaml.h"
 #include "vjp.cuh"
@@ -988,4 +990,5 @@ int main(int argc, char** argv) {
   return foldMain(argc, argv);
 }
 #endif
+#endif  // parts without explicit lists and the owners above
 #endif  // (the device pass of the driver)

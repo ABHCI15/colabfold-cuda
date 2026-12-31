@@ -83,6 +83,8 @@ inline FILE* processErr() { return stderr; }
 #include <thread>
 #include <cerrno>
 #include "templates.cuh"
+// The explicit lists for parts 1-5 need no further headers. Part 6 owns the remaining kernels.
+#if !LF_KSHARD_EXPLICIT || LF_KSHARD == 0 || LF_KSHARD == LF_ZERO_PART
 // (AlphaFold 2 monomers with templates: the template pair stack runs in the first pass only; 0: in every pass)
 #ifndef LF_AF2_TMPL_ONCE
 #define LF_AF2_TMPL_ONCE 1
@@ -2039,4 +2041,5 @@ int main(int argc, char** argv) {
   return foldMain(argc, argv);
 }
 #endif
+#endif  // parts without explicit lists and the owners above
 #endif  // (the device pass of the driver)
