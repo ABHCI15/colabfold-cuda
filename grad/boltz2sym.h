@@ -1435,8 +1435,43 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
                                const std::vector<std::string>& standard, std::mt19937_64& gen,
                                std::vector<double>& xtOut, std::vector<double>& gmOut) {
   SymReport rep;
+  if (P.dense < 0) throw std::invalid_argument("b2::symmetryTruth: negative dense slot count");
+  if (keep.size() > (size_t)std::numeric_limits<int>::max())
+    throw std::invalid_argument("b2::symmetryTruth: keep size overflows int");
   const int D = P.dense, m = (int)keep.size();
   const int nTok = P.n > 0 ? P.n : 0;
+  size_t nSlots = 0;
+  if (nTok > 0 && D > 0) {
+    if ((size_t)nTok > std::numeric_limits<size_t>::max() / (size_t)D)
+      throw std::invalid_argument("b2::symmetryTruth: P.n * P.dense overflows size_t");
+    nSlots = (size_t)nTok * (size_t)D;
+    if (nSlots > std::numeric_limits<size_t>::max() / 3u)
+      throw std::invalid_argument("b2::symmetryTruth: P.n * P.dense * 3 overflows size_t");
+  }
+  size_t mSlots = 0;
+  if (m > 0 && D > 0) {
+    if ((size_t)m > std::numeric_limits<size_t>::max() / (size_t)D)
+      throw std::invalid_argument("b2::symmetryTruth: keep.size() * P.dense overflows size_t");
+    mSlots = (size_t)m * (size_t)D;
+    if (mSlots > std::numeric_limits<size_t>::max() / 3u)
+      throw std::invalid_argument("b2::symmetryTruth: keep.size() * P.dense * 3 overflows size_t");
+  }
+  if (P.asym.size() < (size_t)nTok || P.ent.size() < (size_t)nTok)
+    throw std::invalid_argument("b2::symmetryTruth: asym/ent shorter than P.n");
+  if (P.name.size() < nSlots || P.gm.size() < nSlots)
+    throw std::invalid_argument("b2::symmetryTruth: name/gm shorter than P.n * P.dense");
+  if (P.xt.size() < nSlots * 3u)
+    throw std::invalid_argument("b2::symmetryTruth: xt shorter than P.n * P.dense * 3");
+  if (xp.size() < mSlots * 3u)
+    throw std::invalid_argument("b2::symmetryTruth: xp shorter than keep.size() * P.dense * 3");
+  if (standard.size() < (size_t)m)
+    throw std::invalid_argument("b2::symmetryTruth: standard shorter than keep.size()");
+  if (!P.perms.empty() && m > 0 && P.ri.size() < (size_t)nTok)
+    throw std::invalid_argument("b2::symmetryTruth: ri shorter than P.n");
+  for (int t : keep) {
+    if (t < 0 || t >= nTok)
+      throw std::out_of_range("b2::symmetryTruth: keep token index out of range");
+  }
 
   // Flat CSR of chains in P's order and each chain's existing atom slots (matching Boltz-2's atom_idx + offset).
   std::vector<int> chainOf((size_t)nTok);
