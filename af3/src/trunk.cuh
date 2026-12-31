@@ -472,6 +472,10 @@ __global__ void msaEmbedK(const int* rows, const float* deletion, const float* W
 ;
 #endif
 
+#ifndef LF_MOL1_MSA_NARROW
+#define LF_MOL1_MSA_NARROW 0
+#endif
+
 // CHAI_MSA_DEPTH is defined in deep_msa_plan.h.
 struct Trunk {
   int n, S;                 // tokens, MSA rows used
@@ -481,6 +485,9 @@ struct Trunk {
   bool inPlaceRecycle = false;         // the recycled pair is t.pair (makeTrunk)
   bool prevRow = false;                // t.prevPair is one zero row (prevPairOneRow)
   bool p16 = false;                    // t.pair and t.prevPair hold bf16 (usePair16): AF3's own activation precision
+#if LF_MOL1_MSA_NARROW
+  bool allowMsaNarrow = false;
+#endif
   int* msaRows; float* deletion;
   // the per-pass MSA draw (drawMsa, shared/af3/msa-draw.js): each pass's S rows from the featuriser's P-row pool
   // are widened into msaRows/deletion/msaMask, which the trunk owns
@@ -6238,7 +6245,19 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
                            "trunk.pairMixerBlocks." + std::to_string(k), t.swap, t.divide);
     memReport("  trunk: PairMixer");
     const int Cn = (int)M.meta("trunk.trunkPairChannels");
-    float* narrow = scratch<float>("trunk.narrowPair", (pairs * Cn * (t.p16 ? 2 : 4) + 3) / 4);
+    const size_t narrowWords = (pairs * Cn * (t.p16 ? 2 : 4) + 3) / 4;
+    float* narrow = nullptr;
+#if LF_MOL1_MSA_NARROW
+    // The MSA stack has finished. trunkPairOut consumes narrow on STREAM before
+    // the next draw or embed overwrites t.msa. Keep ownership with trunkMsa.
+    // Capacity follows the complete allocation, independent of this pass's draw.
+    if (t.allowMsaNarrow && tight && Cn == 320 && t.msa && t.Smax > 0 && t.Cm == 192 &&
+        narrowWords <= (size_t)t.Smax * t.n * t.Cm && !capturingNow()) {
+      narrow = t.msa;
+      if (proc().mem) fprintf(stderr, "  Mol-1 narrow pair in MSA: %zu bytes\n", narrowWords * sizeof(float));
+    }
+#endif
+    if (!narrow) narrow = scratch<float>("trunk.narrowPair", narrowWords);
     pairWidthLinear<T>(t.pair, narrow, t.p16, pairs, t.C, Cn, "trunk.trunkPairIn");
     onSeam("trunk_in_pair", narrow, pairs * Cn);
     onSeam("trunk_in_single", t.single, (size_t)t.n * t.Cs);

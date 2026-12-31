@@ -1991,6 +1991,13 @@ static int foldMain(int argc, char** argv) {
     } else {
     if (!sharded(t)) trunkMsa(t);     // (given back after the last trunk's passes)
     trunkRoom();
+#if LF_MOL1_MSA_NARROW && !defined(LF_SCRATCH_PROOF)
+    // Tight native draws run eagerly. Leave all captured storage unchanged.
+    t.allowMsaNarrow = SCRATCH_DIRECT && fast && t.native && t.drawn && t.p16 && t.C == 448 &&
+        !t.mcOn && !trunkOracle && !STAGES && !sparseAllowed() && mg::WORLD == 1 &&
+        hopperKernels() && fp8Asked90() && approxAllowed(2) && !family.empty() &&
+        af3bundle::dialectName(family) == std::string("mol1");
+#endif
 #if LF_MOL1_NARROW_GRAPH && !defined(LF_SCRATCH_PROOF)
     // A native draw rules out capture of the full pass. Leave that decision
     // and its fixed-draw graph alone. Sparse plans can vary by pass.
