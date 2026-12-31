@@ -11,28 +11,53 @@ import tempfile
 import time
 
 
+def decode_batches(raw, steps):
+    import numpy as np
+
+    if steps < 0:
+        raise ValueError(f"steps must be nonnegative, got {steps}")
+    if len(raw) % 4 != 0:
+        raise ValueError(f"batch data length {len(raw)} is not a multiple of 4 bytes")
+    words = np.frombuffer(raw, np.int32)
+    decoded = []
+    i = 0
+    for step in range(steps):
+        if i + 2 > len(words):
+            raise ValueError(f"truncated batch header at step {step + 1}")
+        b, length = int(words[i]), int(words[i + 1])
+        if b <= 0 or length <= 0:
+            raise ValueError(f"invalid batch dimensions ({b}, {length}) at step {step + 1}")
+        end = i + 2 + 2 * b * length
+        if end > len(words):
+            raise ValueError(f"truncated batch payload at step {step + 1}")
+        pair = words[i + 2:end].reshape(2, b, length)
+        decoded.append((b, length, pair))
+        i = end
+    if i != len(words):
+        raise ValueError("unexpected trailing batch data")
+    return decoded
+
+
+def compute_throughput(total, elapsed):
+    if not math.isfinite(elapsed) or elapsed <= 0.0:
+        raise ValueError(f"elapsed time must be finite and positive, got {elapsed!r}")
+    return total / elapsed
+
+
 def reference(args):
     os.environ.update(HF_HUB_OFFLINE="1", DISABLE_KERNEL_MAPPING="1", HF_HUB_DISABLE_PROGRESS_BARS="1")
-    import numpy as np
     import torch
     from transformers import AutoModelForMaskedLM
 
     # Prepare pinned batches before timing. Use the same C++ standard library as
     # train-plm so std::shuffle gives the same record order.
     raw = subprocess.check_output([args.batches, args.fasta, str(args.batch), str(args.max_length), str(args.steps)])
-    words = np.frombuffer(raw, np.int32)
     batches = []
-    i = 0
-    for _ in range(args.steps):
-        b, length = map(int, words[i:i + 2])
-        end = i + 2 + 2 * b * length
-        ids, labels = torch.tensor(words[i + 2:end].reshape(2, b, length), dtype=torch.long)
+    for b, _, pair in decode_batches(raw, args.steps):
+        ids, labels = torch.tensor(pair, dtype=torch.long)
         mask = ids.ne(1).long()
         batches.append((int(mask.sum()) - 2 * b, int(labels.ne(-100).sum()),
                         ids.pin_memory(), mask.pin_memory(), labels.pin_memory()))
-        i = end
-    if i != len(words):
-        raise ValueError("unexpected batch data")
 
     net = AutoModelForMaskedLM.from_pretrained(args.weights, local_files_only=True, dtype=torch.float32,
                                                attn_implementation="sdpa")
@@ -68,18 +93,40 @@ def reference(args):
         print(f"step {step}  residues {residues}  targets {targets}  loss {loss.item():.9g}  grad {norm.item():.7g}")
         total += residues
     elapsed = time.perf_counter() - start
-    print(f"trained {total} residues in {elapsed:.3f} s, {total / elapsed:.0f} residues/s")
+    rate = compute_throughput(total, elapsed)
+    print(f"trained {total} residues in {elapsed:.3f} s, {rate:.0f} residues/s")
 
 
 def measure(command):
     start = time.perf_counter()
     out = subprocess.check_output(command, text=True)
     wall = time.perf_counter() - start
-    params = int(re.search(r"(\d+) trainable parameters", out)[1])
-    rate = int(re.search(r"(\d+) residues/s", out)[1])
+    m_params = re.search(r"(\d+) trainable parameters", out)
+    if m_params is None:
+        raise ValueError("missing trainable parameters count in output")
+    params = int(m_params.group(1))
+    m_rate = re.search(r"(?:^|[\s,])([^\s,]+)\s+residues/s", out)
+    if m_rate is None:
+        raise ValueError("missing residues/s throughput in output")
+    rate_tok = m_rate.group(1)
+    try:
+        rate_f = float(rate_tok)
+    except ValueError as exc:
+        raise ValueError(f"invalid residues/s value: {rate_tok!r}") from exc
+    if not math.isfinite(rate_f) or rate_f <= 0.0:
+        raise ValueError(f"non-positive or non-finite residues/s: {rate_tok!r}")
+    rate = int(rate_tok) if rate_tok.isdigit() else rate_f
     steps = re.findall(r"^step \d+ +residues (\d+) +targets (\d+) +loss (\S+) +grad (\S+)", out, re.M)
-    if not all(math.isfinite(float(x)) for row in steps for x in row[2:]):
-        raise ValueError("nonfinite loss or gradient norm")
+    if not steps:
+        raise ValueError("no training steps found in output")
+    for row in steps:
+        for tok in row[2:]:
+            try:
+                val = float(tok)
+            except ValueError as exc:
+                raise ValueError(f"invalid step metric: {tok!r}") from exc
+            if not math.isfinite(val):
+                raise ValueError("nonfinite loss or gradient norm")
     return params, steps, rate, wall
 
 
@@ -120,7 +167,7 @@ def benchmark(args, tmp):
               f"{median(r[3] for r in results):.2f} s wall")
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--binary", type=Path, default=Path(__file__).with_name("train-plm"))
     p.add_argument("--model", required=True)
@@ -134,13 +181,20 @@ if __name__ == "__main__":
     p.add_argument("--steps", type=int, default=32)
     p.add_argument("--repeats", type=int, default=3)
     p.add_argument("--batches", help=argparse.SUPPRESS)
-    args = p.parse_args()
+    args = p.parse_args(argv)
     if args.lr is None:
         args.lr = 3e-4 if args.lora_targets else 1e-5
+    if not math.isfinite(args.lr) or args.lr <= 0.0:
+        p.error("--lr must be finite and positive")
     if min(args.batch, args.max_length, args.steps, args.repeats) < 1:
         p.error("batch, max-length, steps and repeats must be positive")
     if args.train_layers is not None and args.train_layers < 0:
         p.error("--train-layers must be nonnegative")
+    return args
+
+
+if __name__ == "__main__":
+    args = parse_args()
     if args.batches:
         reference(args)
     else:
