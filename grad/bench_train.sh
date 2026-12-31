@@ -171,7 +171,22 @@ cleanup() {
 trap cleanup EXIT
 trap 'cleanup; exit 130' INT
 trap 'cleanup; exit 143' TERM
-printf "| tokens | step (s) | peak (GiB) | pairs |\n|---:|---:|---:|---|\n"
+# the bundle's precision is part of a result: the fetcher's default for OpenBind-0 is int8, and a float32 bundle is
+# a different measurement. "device peak" is nvidia-smi's memory.used sampled every 0.2 s - the context, the library
+# workspaces and every allocation outside the arena are in it, and MiB/1024 is not the decimal GB --mem prints.
+bundle_file=$bundle
+if [ -d "$bundle" ]; then
+  # A shared weights directory can also contain unrelated models.
+  candidates=("$bundle"/openbind0.*.bin.zst)
+  if [ "${#candidates[@]}" -eq 1 ] && [ -f "${candidates[0]}" ]; then
+    bundle_file=${candidates[0]}
+  fi
+fi
+bundle_name=$(basename -- "$bundle_file")
+bundle_prec=unknown
+if [[ $bundle_name =~ ^openbind0\.([a-z0-9]+)\.bin(\.zst)?$ ]]; then bundle_prec=${BASH_REMATCH[1]}; fi
+printf "bundle %s (%s), device peak sampled from nvidia-smi every 0.2 s\n" "$bundle_name" "$bundle_prec"
+printf "| tokens | step (s) | device peak (GiB) | pairs | chunk |\n|---:|---:|---:|---|---:|\n"
 for n in "${crops[@]}"; do
   ms=""
   for off in "" "--offload-pairs"; do
@@ -195,17 +210,22 @@ for n in "${crops[@]}"; do
       tail -20 "$log" >&2
       exit "$rc"
     fi
-    if ! ms=$(awk '/^step +2 / && $NF == "ms" && $(NF-1) ~ /^[0-9]+$/ { print $(NF-1); count++ }
+    # Each example logs its own width just before the timing. Do not pair
+    # the third example's time with the fourth one's width.
+    if ! result=$(awk 'match($0, /[0-9]+ samples a batch at most/) { chunk = substr($0, RSTART, RLENGTH) + 0 }
+                   /^step +2 / && $NF == "ms" && $(NF-1) ~ /^[0-9]+$/ { print $(NF-1), (chunk ? chunk : "-"); count++ }
+                   /^step +[0-9]+ / { chunk = 0 }
                    END { if (count != 1) exit 1 }' "$log"); then
       echo "train-of3 expected one step 2 timing for crop $n (see $log)" >&2
       exit 1
     fi
+    read -r ms chunk <<<"$result"
     break
   done
-  if [ -z "$ms" ]; then echo "| $n | out of memory | | |"; break; fi
+  if [ -z "$ms" ]; then echo "| $n | out of memory | | | |"; break; fi
   # Missing or unsupported memory readings are distinct from a measured zero.
-  awk -v n="$n" -v ms="$ms" -v o="${off:-on the card}" '
+  awk -v n="$n" -v ms="$ms" -v o="${off:-on the card}" -v c="${chunk:--}" '
     /^[[:space:]]*[0-9]+[[:space:]]*$/ { if (!seen || $1 + 0 > peak) peak = $1 + 0; seen = 1 }
-    END { printf "| %d | %.2f | %s | %s |\n", n, ms / 1000, seen ? sprintf("%.1f", peak / 1024) : "N/A", o }
+    END { printf "| %d | %.2f | %s | %s | %s |\n", n, ms / 1000, seen ? sprintf("%.1f", peak / 1024) : "N/A", o, c }
   ' "$work/mem.txt" || exit 1
 done
