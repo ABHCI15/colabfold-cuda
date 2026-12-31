@@ -246,6 +246,9 @@ inline bool atomAttE8_16a2LateEnv() {
   return on;
 }
 inline bool atomAttE8_16a2On() { return atomAttE8_16a2Env() && !lfmath::DIFF_LATE_1A; }
+// (#1530, idea @sacdallago) AF3_ATOM_KDA_ATT=1 (default on, 0 rollback): the 8-bit warpgroup atom attention with a V
+// transpose free of shared-memory bank conflicts (same bytes in sVT8, same output).
+inline bool atomKdaAttOn() { static const bool on = !(getenv("AF3_ATOM_KDA_ATT") && atoi(getenv("AF3_ATOM_KDA_ATT")) <= 0); return on; }
 inline std::map<const half*, const float*>& atomQBiasByWq() {
   static LF_TLS std::map<const half*, const float*> m;
   static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { m.clear(); }), true);
@@ -915,7 +918,7 @@ __device__ __forceinline__ void mmaPV64E8(float* d, const uint32_t* a, uint64_t 
 // Native SM90 FP8 atom attention (AF3_ATOM_E8, 8a2 --approx=2 multi-wave): reads 256 B/atom qg8 + 256 B/atom kv8,
 // runs 2x m64n128k32.f16.e4m3.e4m3 QK, transposes 8 KiB sV8 (SW64B) -> sVT8 (SW128B+PERM16),
 // runs 4x m64n64k32.f32.e4m3.e4m3 PV, decodes #815 u8 gate with 0 MUFU.TANH. 24,640 B SMEM.
-template <int LB = 6, bool ORD0 = true>
+template <int LB = 6, bool ORD0 = true, bool KDA = false>
 __global__ void __launch_bounds__(128, LB) atomAttentionWg90E8K(const __grid_constant__ ParamsE8 p) {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   extern __shared__ __align__(1024) uint8_t smem[];
@@ -1012,7 +1015,41 @@ __global__ void __launch_bounds__(128, LB) atomAttentionWg90E8K(const __grid_con
   }
   barWait(bV, 0);
   // Transpose sV8 [128 keys][64 d] (SWIZZLE_64B) -> sVT8 [64 d][128 keys] (SWIZZLE_128B + PERM16)
-  {
+  if constexpr (KDA) {
+    // (#1530: the same 16 words in and 16 words out a thread as the form below, in an order that gives every thread of a
+    //  warp its own bank in each load and each store. A warp = 2 key groups (pb = kg & 1) x 16 d words (dg = c * 4 + b).
+    //  Load bank = 16 * (row & 1) + 4 * (c ^ word) + b: the odd key group reads the odd row first, and the word a thread
+    //  works on is aa = a ^ (pb | 2 * (b >> 1)), which keeps c ^ aa distinct over c. Store bank = 4 * (kg ^ (4 * (b & 1) + j))
+    //  + aa: the d row a thread stores first is j ^ c. Below: 2-way loads and 8-way stores.)
+    const uint32_t kg = (uint32_t)(tid >> 4), dg = (uint32_t)(tid & 15);
+    const uint32_t kBase = kg * 16u, dBase = dg * 4u;
+    const uint32_t c = dg >> 2, dIn16 = (dg & 3u) << 2;
+    const uint32_t pb = kg & 1u, gx = pb | (dg & 2u);
+    auto ldV = [&](uint32_t k) __attribute__((always_inline)) -> uint32_t {
+      const uint32_t row = kBase + k;
+      return *reinterpret_cast<const uint32_t*>(sV8 + row * 64u + ((c ^ ((row >> 1) & 3u)) << 4) + dIn16);
+    };
+    auto dstOf = [&](uint32_t j) __attribute__((always_inline)) -> uint32_t { return (dBase + j) * 128u + ((kg ^ ((dBase + j) & 7u)) << 4); };
+    const uint32_t dstA = dstOf(c), dstB = dstOf(c ^ 1u), dstC = dstOf(c ^ 2u), dstD = dstOf(c ^ 3u);
+    // (first step: d bytes 0, 1 or 2, 3 of the row pair, the pair read in swapped order by the odd key group;
+    //  second step: which of the two d rows)
+    const uint32_t selLo = pb ? 0x1504u : 0x5140u, selHi = pb ? 0x3726u : 0x7362u;
+    const uint32_t selA = (c & 2u) ? selHi : selLo, selC = (c & 2u) ? selLo : selHi;
+    const uint32_t s0 = (c & 1u) ? 0x7632u : 0x5410u, s1 = (c & 1u) ? 0x5410u : 0x7632u;
+#pragma unroll 1
+    for (uint32_t a = 0; a < 4; ++a) {
+      const uint32_t aa = a ^ gx;
+      const uint32_t r0 = ldV(2u * aa + pb), r1 = ldV(2u * aa + (pb ^ 1u)), r2 = ldV(8u + 2u * aa + pb), r3 = ldV(8u + 2u * aa + (pb ^ 1u));
+      const uint32_t tA = prmtB32(r0, r1, selA);
+      const uint32_t tB = prmtB32(r2, r3, selA);
+      const uint32_t tC = prmtB32(r0, r1, selC);
+      const uint32_t tD = prmtB32(r2, r3, selC);
+      *reinterpret_cast<uint32_t*>(sVT8 + dstA + aa * 4u) = prmtB32(tA, tB, s0);
+      *reinterpret_cast<uint32_t*>(sVT8 + dstB + aa * 4u) = prmtB32(tA, tB, s1);
+      *reinterpret_cast<uint32_t*>(sVT8 + dstC + aa * 4u) = prmtB32(tC, tD, s0);
+      *reinterpret_cast<uint32_t*>(sVT8 + dstD + aa * 4u) = prmtB32(tC, tD, s1);
+    }
+  } else {
     const uint32_t kg = (uint32_t)(tid >> 4), dg = (uint32_t)(tid & 15);
     const uint32_t kBase = kg * 16u, dBase = dg * 4u;
     const uint32_t dChunk = dg >> 2, dIn16 = (dg & 3u) << 2;
@@ -2365,6 +2402,13 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
             else
               pdlLaunch(atomwg::atomAttentionWg90E8Dec16K<6, false>,
                         dim3((unsigned)NS, (unsigned)subs, 2u), dim3(128), (size_t)(32768 + 64), wp8);
+          } else if (atomKdaAttOn()) {
+            if (wgUseOrd0)
+              pdlLaunch(atomwg::atomAttentionWg90E8K<6, true, true>,
+                        dim3(2u, (unsigned)NS, (unsigned)subs), dim3(128), (size_t)(24576 + 64), wp8);
+            else
+              pdlLaunch(atomwg::atomAttentionWg90E8K<6, false, true>,
+                        dim3((unsigned)NS, (unsigned)subs, 2u), dim3(128), (size_t)(24576 + 64), wp8);
           } else if (wgUseOrd0)
             pdlLaunch(atomwg::atomAttentionWg90E8K<6, true>,
                       dim3(2u, (unsigned)NS, (unsigned)subs), dim3(128), (size_t)(24576 + 64), wp8);
