@@ -208,6 +208,12 @@ inline int bf16TileBig(bool nt, int m, int batch = 0) {
 #if LF_BF16_TRI_SM89_TN1408 != 0 && LF_BF16_TRI_SM89_TN1408 != 1
 #error "LF_BF16_TRI_SM89_TN1408 must be 0 or 1"
 #endif
+#ifndef LF_BF16_TRI_SM89_TN1088
+#define LF_BF16_TRI_SM89_TN1088 0
+#endif
+#if LF_BF16_TRI_SM89_TN1088 != 0 && LF_BF16_TRI_SM89_TN1088 != 1
+#error "LF_BF16_TRI_SM89_TN1088 must be 0 or 1"
+#endif
 struct Bf16Sm89Pick { int tile, fallback; bool oneFirst; };
 inline Bf16Sm89Pick bf16TileSm89Small(cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k, int batch) {
   if (!LF_BF16_TRI_SM89_SMALL || m != n || n != k || ccOf() != 89 || gemm16Sms() > 72) return {0, 0, false};
@@ -383,6 +389,18 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
             }
           }
         };
+#if LF_BF16_TRI_SM89_TN1088
+        // QWEN3, DAYLIT: an outgoing 1088 plane on 60-SM Ada. Only
+        // promote a single-matrix offer checked for this batch, and keep
+        // the ordinary tile 20 search in its original order on a miss.
+        if (s89.tile == 20 && m == 1088 && batch == 128 && gemm16Sms() == 60 &&
+            ta == CUBLAS_OP_T && tb == CUBLAS_OP_N && abd == CUDA_R_16BF && cd == CUDA_R_16BF &&
+            lda == m && ldb == m && ldc == m && sA == m * m && sB == sA && sC == sA) {
+          tryRange(batched, got, 24);
+          if (proc().mem)
+            fprintf(stderr, "  bf16 TN 1088 batch 128: %s\n", pl.ok ? "tile 24 accepted" : "keep tile 20 search");
+        }
+#endif
         for (int want : {pick.tile, pick.fallback}) {
           if (!want || pl.ok) continue;
           if (pick.oneFirst) { tryRange(batched, got, want); if (!pl.ok) tryRange(0, batched, want); }
