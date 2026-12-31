@@ -4,6 +4,7 @@
 // into one persistent TMA+wgmma kernel, optionally writing K8/Q8/G8 directly into flash90's gated e4m3 path.
 // Controls: AF3_GINW90=0 disables; AF3_GINW90_Q8=0 writes f16 Q/K/V/G instead of e4m3 Q/K/G + f16 V.
 #pragma once
+#include "toutw16_384.h"
 #include "kshard.h"
 #ifndef LF_MOL1_SHORT320
 #define LF_MOL1_SHORT320 0   // Mol-1 narrow trunk, Hopper 16-bit 193..256 only (ginw90_short320.cuh)
@@ -2643,7 +2644,7 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
 #if LF_TOUTW16_GIN16
       if (fromTout16 && fromTout16->done) {
         if (!hacc || fp8Asked90() || !approxAllowed(2) || !fl90::trunkHacc16() ||
-            mg::WORLD != 1 || C != 320 || tr || q0 != 0 ||
+            mg::WORLD != 1 || (C != 320 && !((LF_TOUTW16_384 & 2) && C == 384)) || tr || q0 != 0 ||
             rows != (size_t)n * n || wRows != rows || kvPack || vBias16 || !fromTout16->pvOvf) {
           if (fromTout16->flush) fromTout16->flush(STREAM);
         } else {

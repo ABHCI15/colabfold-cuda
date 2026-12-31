@@ -6,6 +6,7 @@
 // during Phase 1C. Eliminates the full L*L*C BF16 pair HBM read of incoming tri.in + 1 launch/block.
 // Requires LF_TOUTW16_TIN16=1 (default 0).
 #pragma once
+#include "toutw16_384.h"
 #include "kshard.h"
 
 #if LF_TOUTW16_TIN16
@@ -688,7 +689,11 @@ inline void launchToutTin16(const __nv_bfloat16* prod, const float* gammaOut, co
                             const half* wIn, const float* lnScIn, const float* lnOfIn, const float* mask,
                             __nv_bfloat16* aIn, __nv_bfloat16* bIn, half* t2,
                             int n, int np, int Kout, int productsOut, int liveIn, unsigned* pvOvf) {
+#if (LF_TOUTW16_384 & 1)
+  static_assert(C == 320 || C == 384 || C == 448, "launchToutTin16 supports C=320/384/448");
+#else
   static_assert(C == 320 || C == 448, "launchToutTin16 supports C=320/448");
+#endif
   using L = LayTT16<C>;
   const size_t pp = (size_t)np * (size_t)np;
   ToutTin16Params p{};

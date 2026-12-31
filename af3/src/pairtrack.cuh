@@ -2,6 +2,7 @@
 // shared by the pairformer, the MSA stack and the template stack. Transcribed from
 // cpu/af3/trunk/pairformer.js; generic in channels, heads and head width.
 #pragma once
+#include "toutw16_384.h"
 #include "kshard.h"
 #include "q16bytes.h"
 #include "sparsegrid80.h"
@@ -3120,14 +3121,14 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       }
 #if LF_TOUTW16_TIN16 && defined(LF_AF3_MAIN_TU)
       bool privOutT2_16 = false;
-      if (outgoing && C == 320 && bf16Tensor() && tinw90::FUSE_TOUT16.want && tinw90::FUSE_TOUT16.privT2) {
+      if (outgoing && (C == 320 || ((LF_TOUTW16_384 & 2) && C == 384)) && bf16Tensor() && tinw90::FUSE_TOUT16.want && tinw90::FUSE_TOUT16.privT2) {
         privOutT2_16 = leverForScratch("toutgin.priv", { {"toutgin.pbf", cs * (size_t)C * sizeof(__nv_bfloat16)},
                                                          {"toutgin.t2whole", cs * (size_t)C * sizeof(half)} });
         if (!privOutT2_16) tinw90::FUSE_TOUT16.privT2 = false;
       }
 #endif
 #if LF_TOUTW16_GIN16 && defined(LF_AF3_MAIN_TU)
-      const bool deferGin16 = !outgoing && C == 320 && bf16Tensor() &&
+      const bool deferGin16 = !outgoing && (C == 320 || ((LF_TOUTW16_384 & 2) && C == 384)) && bf16Tensor() &&
                               ginw90::DEFER_GIN16.want && ginw90::DEFER_GIN16.C == C &&
                               ginw90::DEFER_GIN16.L == n && ginw90::DEFER_GIN16.pair == pair &&
                               leverForScratch("toutgin.priv", { {"toutgin.pbf", cs * (size_t)C * sizeof(__nv_bfloat16)},
@@ -3301,7 +3302,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           if (skipTin80) pairfuse80::FUSE_TIN = {};
           bool i8In = skipTin80;
 #if LF_TOUTW16_TIN16 && defined(LF_AF3_MAIN_TU)
-          if constexpr (CC == 320 || CC == 448) {
+          if constexpr (CC == 320 || CC == 448 || ((LF_TOUTW16_384 & 1) && CC == 384)) {
             if (!outgoing && tinw90::FUSE_TOUT16.done && tinw90::FUSE_TOUT16.C == CC &&
                 tinw90::FUSE_TOUT16.n == n && tinw90::FUSE_TOUT16.np == np &&
                 tinw90::FUSE_TOUT16.aIn == ab && tinw90::FUSE_TOUT16.bIn == bb &&
@@ -3425,7 +3426,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #endif
             triContractBf16(outgoing, np, cs, products, alpha, ab, bb, pb);
 #if LF_TOUTW16_TIN16 && defined(LF_AF3_MAIN_TU)
-          if constexpr (CC == 320 || CC == 448) {
+          if constexpr (CC == 320 || CC == 448 || ((LF_TOUTW16_384 & 1) && CC == 384)) {
             if (outgoing && C == CC && PAIR16 && into(pair) == pair && (np & 7) == 0 && (K & 63) == 0 &&
                 tinw90::FUSE_TOUT16.want && !tinw90::FUSE_TOUT16.done &&
                 tinw90::FUSE_TOUT16.C == CC && tinw90::FUSE_TOUT16.n == n && tinw90::FUSE_TOUT16.np == np &&
@@ -3448,7 +3449,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           }
 #endif
 #if LF_TOUTW16_GIN16 && defined(LF_AF3_MAIN_TU)
-          if constexpr (CC == 320) {
+          if constexpr (CC == 320 || ((LF_TOUTW16_384 & 2) && CC == 384)) {
             if (!outgoing && deferGin16 && C == CC && PAIR16 && into(pair) == pair && (np & 7) == 0 && (K & 63) == 0 &&
                 ginw90::DEFER_GIN16.want && !ginw90::DEFER_GIN16.done &&
                 toutw90::WIDE_T2_E8_PTR == t2 &&
@@ -6496,7 +6497,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   if (toutw90::DEFER_GIN8.done && (tr || !gw90 || g256 || C != 320)) toutw90::flushDeferGin8(STREAM);
 #endif
 #if LF_TOUTW16_GIN16 && defined(LF_AF3_MAIN_TU)
-  if (ginw90::DEFER_GIN16.done && (tr || !gw90 || g256 || C != 320)) ginw90::DEFER_GIN16.flush(STREAM);
+  if (ginw90::DEFER_GIN16.done && (tr || !gw90 || g256 || (C != 320 && !((LF_TOUTW16_384 & 2) && C == 384)))) ginw90::DEFER_GIN16.flush(STREAM);
 #endif
   // (--fp8 on an A100, a bf16 pair of 256 to 512 channels: the LayerNorm, q, k, v, gate and the bias heads on the INT8 tensor cores -
   // gridi8.cuh - read from the pair in the attention's own order: no normed copy written, none gathered for the column direction.
@@ -6572,7 +6573,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   }
 #endif
 #if LF_TOUTW16_GIN16 && defined(LF_AF3_MAIN_TU)
-  if (ginw90::DEFER_GIN16.done && (!gFused || tr || g256 || !std::is_same_v<T, half> || C != 320)) {
+  if (ginw90::DEFER_GIN16.done && (!gFused || tr || g256 || !std::is_same_v<T, half> || (C != 320 && !((LF_TOUTW16_384 & 2) && C == 384)))) {
     ginw90::DEFER_GIN16.flush(STREAM);
   }
 #endif
@@ -8232,7 +8233,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #if LF_TOUTW16_TIN16 && defined(LF_AF3_MAIN_TU)
     if (hopperKernels() && PAIR16 && bf16Tensor() && !fp8TriHopper() && !fp8Asked90() && !fp8Tensor() &&
         tinw90::enabled16() && toutw90::willUseBytes16() && approxAllowed(2) && haccAllowed() &&
-        (C == 320 || C == 448) &&
+        (C == 320 || C == 448 || ((LF_TOUTW16_384 & 1) && C == 384)) &&
         !isDeadTriangle(pre + ".triangleMultiplicationOutgoing") && !isDeadTriangle(pre + ".triangleMultiplicationIncoming") &&
         !mg::splitting(pair) && !RESIDUAL_INTO && !RESIDUAL_UNTRANSPOSED &&
         !TIGHT_STACK && n >= 768 && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS && triWholeOk()) {
@@ -8257,7 +8258,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #if LF_TOUTW16_GIN16
             if constexpr (std::is_same_v<T, half>) {
               const std::string gPre = pre + ".pairAttention1";
-              if (C == 320 && !LF_PAIR_FP16 && !releaseBetween && MASK_ALL_ONES && !tin90::LNH.want &&
+              if ((C == 320 || ((LF_TOUTW16_384 & 2) && C == 384)) && !LF_PAIR_FP16 && !releaseBetween && MASK_ALL_ONES && !tin90::LNH.want &&
                   fl90::trunkHacc16() && ginw90::mode16() >= 2 && mg::WORLD == 1 &&
                   M.has(gPre + ".heads") && !isDeadGridAttention(gPre) && !M.flag("trunk.dialect.bf16TriAttBias") &&
                   (int)M.meta(gPre + ".heads") <= ginw90::MAX_HEADS &&
@@ -8630,7 +8631,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #else
           false;
 #endif
-      if (!tinConflict16 && C == 320 && n >= 768 && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS && PAIR16 && !LF_PAIR_FP16 &&
+      if (!tinConflict16 && (C == 320 || ((LF_TOUTW16_384 & 2) && C == 384)) && n >= 768 && n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS && PAIR16 && !LF_PAIR_FP16 &&
           hopperKernels() && bf16Tensor() && !fp8TriHopper() && !fp8Asked90() && !fp8Tensor() &&
           toutw90::willUseBytes16() && approxAllowed(2) && haccAllowed() && fl90::trunkHacc16() &&
           ginw90::mode16() >= 2 && mg::WORLD == 1 && tr90::wideHaccFlag() != nullptr &&
