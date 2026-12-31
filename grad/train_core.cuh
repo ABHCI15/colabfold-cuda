@@ -2173,7 +2173,9 @@ template <class Recipe> int trainMain(int argc, char** argv) {
       // arena by 22%, the stream pool by 14%), so the chunk died mapping memory the plan said was there. A width that
       // has never run is a guess: take at most twice the widest that has, and where that binds, measure it and plan
       // again from it rather than keep a width nothing has tested.
-      const int sbFit = keepDiff && nK ? nK : nN;
+      // Forced keep still retains saves when a measured kept sample exceeds the
+      // budget (nK == 0). Try one sample, never the wider replay-only estimate.
+      const int sbFit = keepDiff && sbSeen.keptPer > 0 ? std::max(1, nK) : nN;
       const int sbCap = sbSeen.widestOk > 0 ? 2 * sbSeen.widestOk : sbFit;
       nextS = even(nSamples, std::min(sbFit, sbCap));
       planned = sbFit <= sbCap;   // (capped: the chunk below plans again from what this width actually cost)
