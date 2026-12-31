@@ -3502,8 +3502,8 @@ not on the author: all four PRs were correctly scoped.
 |---|---|---|---|
 | `LF_DIFFLSE16` / `_V2` | `difflse16.h`, `eligible()` | `cc == 70` | never runs |
 | `LF_CHAI_PING_SM89` | `trunk.cuh`, the dispatch `if` | `tri90::smCount() == 142` | never runs |
-| `LF_ATOM80_SAMPLE_LOADS_EXT` | `atom80.cuh`, `useSact` | 165,888 B in one SM | runs, but only the `!SACT` variant |
-| `LF_TRI8_WIDE_SM89` hoist | `pairtrack.cuh`, `inPlanes89` | pair width in {320,384,448,512} | no-op at `C == 256` |
+| `LF_ATOM80_SAMPLE_LOADS_EXT` | `atom80.cuh`, `useSact` | `& 4` for sm_89, then 165,888 B in one SM for the two-block `ffnW10Smem<true>()` `SACT` case | the bit reaches it; only the `!SACT` variant launches |
+| `LF_TRI8_WIDE_SM89` hoist | `pairtrack.cuh`, two guards that must intersect | `inPlanes89` recomputes at {320,384,448,512}, the INT8 branch consumes it at {256,320,448}, and the recompute needs a rounded live width below `K` | only 320 or 448 can exercise the hoist; the INT8 path still launches at `C == 256` |
 
 Two of the four are gated on something other than the architecture -- an SM count and a
 shared-memory budget -- so `ccOf() == 89` being true says very little. `LF_SM_SMEM` groups 86, 89,
@@ -3525,6 +3525,11 @@ What distinguishes them, cheapest first:
 3. **Compare the launched specialization's SASS**, when the change reuses loads or reschedules
    inside one kernel. Launch counts and kernel names cannot see such a change: identical counts are
    what it predicts, so they are not evidence against it.
+4. **Instrument the branch on the host**, when the change only removes a copy. A copy is not a
+   kernel, so it is absent from the kernel list; if the output is byte-identical by design and peak
+   memory is unchanged, then all three of the usual signals agree across arms whether or not the
+   branch was taken. Nothing observable from outside separates them, and a marker in the branch is
+   the cheap answer.
 
 Only once the code is known to run is a timing worth taking, and only then does an identical result
 mean the change is neutral.
