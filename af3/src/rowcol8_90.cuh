@@ -54,7 +54,11 @@ struct ParamsGC8 {
   float q8s;            // 0.25f * qs
   uint8_t kvrnd8;       // #1163 analytic truncation mode
   bool qPk, swap;       // qPk: packed 4D Q8; swap: true => [h][i][j], false (biasT) => [h][j][i] coalesced
+  // One bit per 64-key tile for each (four-row group, head). Null means dense.
+  const unsigned* orbitLive = nullptr;
+  CUtensorMap orbitK, orbitV;   // single-head views of mk8t and mv8t
 };
+static_assert(sizeof(ParamsGC8) <= 4096, "producer argument size");
 
 struct ParamsGT3B8 {
   CUtensorMap mx, mp, mw, mwg, m1p, m2e;
@@ -756,7 +760,7 @@ struct LayGC8_Opt {
   static_assert((P_O & 1023) == 0 && (V_O & 1023) == 0 && SMEM <= 232448, "LayGC8_Opt SMEM");
 };
 
-template <bool OPT = false, bool LM = false>
+template <bool OPT = false, bool LM = false, bool SEL = false>
 __global__ void __launch_bounds__(512, 1) ginColOnly90K8(const __grid_constant__ ParamsGC8 p) {
 #if RC8_SM90
   if constexpr (OPT) {
@@ -981,7 +985,22 @@ __global__ void __launch_bounds__(512, 1) ginColOnly90K8(const __grid_constant__
         barSync(1 + wg);
         if (issuer) {
           const int z = (ar >> 2) * p.T + (bT), r = ar & 3;
-          tma3Store(&p.mk8t, sPu + 8192u, 0, 32 * z + 4 * r, 0);
+          if constexpr (SEL) {
+            const uint4 live = reinterpret_cast<const uint4*>(p.orbitLive)[ar >> 2];
+            const unsigned tile = 1u << (bT);
+            const unsigned orbitHeads = unsigned(!!(live.x & tile)) | (unsigned(!!(live.y & tile)) << 1)
+                                      | (unsigned(!!(live.z & tile)) << 2) | (unsigned(!!(live.w & tile)) << 3);
+            if (orbitHeads == 15u) {
+              tma3Store(&p.mk8t, sPu + 8192u, 0, 32 * z + 4 * r, 0);
+            } else {
+            #pragma unroll
+              for (int h = 0; h < 4; ++h) if (orbitHeads & (1u << h)) {
+                tma3Store(&p.orbitK, sPu + 8192u + 2048u * h, 0, 32 * z + 4 * r, h);
+              }
+            }
+          } else {
+            tma3Store(&p.mk8t, sPu + 8192u, 0, 32 * z + 4 * r, 0);
+          }
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         }
         if constexpr (LM) { lm64EmitK8(sK, p.lmKvDst, ar, bT, p.n, p.lmRg4, p.T, tid & 127); }
@@ -1020,7 +1039,22 @@ __global__ void __launch_bounds__(512, 1) ginColOnly90K8(const __grid_constant__
         barSync(1 + wg);
         if (issuer) {
           const int z = (ar >> 2) * p.T + (bT), r = ar & 3;
-          tma3Store(&p.mv8t, su(smem + LY::V_O + wg * 8192), 128 * r, 8 * z + 4, 0);
+          if constexpr (SEL) {
+            const uint4 live = reinterpret_cast<const uint4*>(p.orbitLive)[ar >> 2];
+            const unsigned tile = 1u << (bT);
+            const unsigned orbitHeads = unsigned(!!(live.x & tile)) | (unsigned(!!(live.y & tile)) << 1)
+                                      | (unsigned(!!(live.z & tile)) << 2) | (unsigned(!!(live.w & tile)) << 3);
+            if (orbitHeads == 15u) {
+              tma3Store(&p.mv8t, su(smem + LY::V_O + wg * 8192), 128 * r, 8 * z + 4, 0);
+            } else {
+            #pragma unroll
+              for (int h = 0; h < 4; ++h) if (orbitHeads & (1u << h)) {
+                tma3Store(&p.orbitV, su(smem + LY::V_O + wg * 8192) + 2048u * h, 128 * r, 8 * z + 4, h);
+              }
+            }
+          } else {
+            tma3Store(&p.mv8t, su(smem + LY::V_O + wg * 8192), 128 * r, 8 * z + 4, 0);
+          }
           asm volatile("cp.async.bulk.commit_group;\n" ::: "memory");
         }
         if constexpr (LM) { lm64EmitV8T(smem + LY::V_O + wg * 8192, p.lmKvDst, ar, bT, p.n, p.lmRg4, p.T, tid & 127); barSync(1 + wg); }
@@ -4046,21 +4080,22 @@ inline void launchPdl(F fn, unsigned grid, unsigned block, size_t smemBytes, con
 RC8_LINK void launch_ginColOnly90K8(const ParamsGC8& p, bool useLm, int sms, cudaStream_t stream, bool pdl) {
   static const bool gcOpt = !(getenv("AF3_RC8_GC_OPT") && atoi(getenv("AF3_RC8_GC_OPT")) == 0);
   (void)useLm;
-  auto go = [&](auto optTag, auto lmTag) {
-    constexpr bool O = decltype(optTag)::value, L = decltype(lmTag)::value;
+  auto go = [&](auto optTag, auto lmTag, auto selTag) {
+    constexpr bool O = decltype(optTag)::value, L = decltype(lmTag)::value, S = decltype(selTag)::value;
     constexpr int RW = O ? detail::LayGC8_Opt::RW : detail::LayGC8::RW;
     constexpr size_t SM = (size_t)(O ? detail::LayGC8_Opt::SMEM : detail::LayGC8::SMEM);
     const int need = (p.tiles + RW - 1) / RW;
     const unsigned grid = (unsigned)(need < sms ? need : sms);
     static LF_TLS uint64_t attrMask = 0;
-    detail::ensureSmemAttr(attrMask, detail::ginColOnly90K8<O, L>, SM);
-    detail::launchPdl(detail::ginColOnly90K8<O, L>, grid, 512u, SM, p, stream, pdl);
+    detail::ensureSmemAttr(attrMask, detail::ginColOnly90K8<O, L, S>, SM);
+    detail::launchPdl(detail::ginColOnly90K8<O, L, S>, grid, 512u, SM, p, stream, pdl);
   };
   if (gcOpt) {
-    if (p.lmKvDst != nullptr) go(std::true_type{}, std::true_type{});
-    else                      go(std::true_type{}, std::false_type{});
+    if (p.lmKvDst != nullptr)        go(std::true_type{}, std::true_type{}, std::false_type{});
+    else if (p.orbitLive != nullptr) go(std::true_type{}, std::false_type{}, std::true_type{});
+    else                             go(std::true_type{}, std::false_type{}, std::false_type{});
   } else {
-    go(std::false_type{}, std::false_type{});
+    go(std::false_type{}, std::false_type{}, std::false_type{});
   }
 }
 
