@@ -90,5 +90,88 @@ inline bool tryRun(const half* gathered, const half* Wout, const half* WqRow,
   return true;
 }
 
+
+#if LF_GRID_STRIP12
+struct GridStripPlan {
+  bool active = false;
+  bool fuseBias2 = false;
+  bool bias2Done = false;
+  bool bias2Zeroed = false;
+  bool swap = false;
+  int n = 0;
+  int heads = 0;
+  int stride = 0;
+  size_t R = 0;
+  size_t offQ8 = 0, offK8 = 0, offVt8 = 0, offGath = 0, arenaBytes = 0;
+  uint8_t* arena = nullptr;
+  half* bias2 = nullptr;
+  size_t stripDoneRows = 0;
+  const float* lnScaleCol = nullptr;
+  const float* lnOffsetCol = nullptr;
+  const half* WbCol = nullptr;
+};
+
+inline bool readyStripDev() {
+  static LF_TLS int devCached = -1;
+  static LF_TLS bool ok = false;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+  if (dev != devCached) {
+    if (capturingNow()) return false;
+    ok = readyStrip();
+    devCached = dev;
+  }
+  return ok;
+}
+
+inline bool canArmStrip(int n, int C, int heads, int D, int stride, bool f8, bool pair16,
+                        bool approx, bool maskOk, bool split,
+                        bool resInto, bool resUntrans, bool tightStack, bool scratchNs,
+                        bool gridFused, bool rawBias, bool go12On, bool q8Built, bool linesReady,
+                        bool f8l128Ready) {
+  if (!pair16 || !f8 || approx || !maskOk || split || resInto || resUntrans || tightStack ||
+      scratchNs || !gridFused || rawBias || !go12On || !q8Built || !linesReady || !f8l128Ready)
+    return false;
+  if (C != 128 || heads != 4 || D != 32 || (stride & 7) != 0) return false;
+  if (ccOf() != 120 || gemm16Sms() < LF_GOUT_GIN_SM12_SMS || n < 2049) return false;
+  if (((unsigned)n + 15u) / 16u > 65535u) return false;
+  if (n < gp12::minTokens(n) || !fitsSmem(SMEM)) return false;
+  return readyStripDev();
+}
+
+inline bool tryRunStrip(const GridStripPlan& plan, const half* gathered, const half* Wout, const half* WqRow,
+                        const float* lnScaleRow, const float* lnOffsetRow,
+                        const float* qbRow, const float* obRow,
+                        void* pair, const half* rowBias,
+                        int n, int row0, int rows, int heads, int stride, bool* bias2Zeroed) {
+  if (!plan.active || !plan.fuseBias2 || !plan.bias2 || plan.bias2 == rowBias) return false;
+  if (n != plan.n || heads != plan.heads || stride != plan.stride) return false;
+  if (row0 < 0 || rows <= 0 || row0 + rows > n || (row0 & 15) != 0 ||
+      (row0 + rows != n && (rows & 15) != 0))
+    return false;
+  if (!gathered || !Wout || !WqRow || !lnScaleRow || !lnOffsetRow || !pair ||
+      !plan.lnScaleCol || !plan.lnOffsetCol || !plan.WbCol)
+    return false;
+  if ((((uintptr_t)gathered | (uintptr_t)Wout | (uintptr_t)WqRow | (uintptr_t)lnScaleRow |
+        (uintptr_t)lnOffsetRow | (uintptr_t)pair | (uintptr_t)plan.lnScaleCol | (uintptr_t)plan.lnOffsetCol |
+        (uintptr_t)plan.WbCol | (uintptr_t)plan.bias2) & 15u) != 0)
+    return false;
+  if ((qbRow && (((uintptr_t)qbRow & 7u) != 0)) || (obRow && (((uintptr_t)obRow & 7u) != 0)))
+    return false;
+  if (!readyStripDev()) return false;
+  CK(cudaGetLastError());
+  if (n < stride && bias2Zeroed && !*bias2Zeroed) {
+    CK(cudaMemsetAsync(plan.bias2, 0, (size_t)heads * (size_t)n * (size_t)stride * sizeof(half), STREAM));
+    *bias2Zeroed = true;
+  }
+  if (!launchStrip(gathered, Wout, WqRow, lnScaleRow, lnOffsetRow, qbRow, obRow, pair,
+                   plan.lnScaleCol, plan.lnOffsetCol, plan.WbCol, plan.bias2,
+                   n, row0, rows, heads, stride, plan.swap, STREAM))
+    return false;
+  CK(cudaGetLastError());
+  return true;
+}
+#endif
+
 }  // namespace goutgin12
 #endif
