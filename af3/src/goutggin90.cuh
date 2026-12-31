@@ -1776,7 +1776,7 @@ __global__ void __launch_bounds__(LayGG_<RW>::NTHR, 1) goutgGin90K(const __grid_
         }
 #if LF_FL_SP_SEER != 0
         if constexpr (SEER) {
-          if (blk == 0) seer::emitQ8Hot<K8 && Q8 && std::is_same_v<PT, ParamsGG> && SM && FOLD && !DYN && !HACC && K136 && PACKED && GO_E8 && RW == 3 && QKV_E8 && !KV_RND && X_E8 && !RF3_TRIM && SEER>(Ys, p.seerQ, ar, b0, p.n, p.seerT, tid & 127, pkQ);
+          if (blk == 0) seer::emitQ8Selected<K8 && Q8 && std::is_same_v<PT, ParamsGG> && SM && FOLD && !DYN && !HACC && K136 && PACKED && GO_E8 && RW == 3 && QKV_E8 && !KV_RND && X_E8 && !RF3_TRIM && SEER>(Ys, p, ar, b0, p.n, p.seerT, tid & 127, pkQ);
         }
 #endif
         return;
@@ -2406,7 +2406,7 @@ __global__ void __launch_bounds__(LayGC8::NTHR, 1) ginColOnly90K(const __grid_co
       }
 #if LF_FL_SP_SEER != 0
       if constexpr (SEER) {
-        seer::emitQ8Hot<true>(sP, p.seerQ, ar, b0, p.n, p.seerT, tid & 127, pkQ);
+        seer::emitQ8Selected<true>(sP, p, ar, b0, p.n, p.seerT, tid & 127, pkQ);
       }
 #endif
     }
@@ -3261,7 +3261,11 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
 #endif
     {
       auto& sm = seer::metaDev();
+#if LF_FL_SP_SEER_V3
+      p.seerQ = reinterpret_cast<half*>(sm.qBox);
+#else
       p.seerQ = sm.qMean;
+#endif
       p.seerK = sm.kBox;
     }
     p.seerT = (n + 63) / 64;

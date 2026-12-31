@@ -1737,6 +1737,9 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
 #endif
     // 6) Pipelined Q, K, V, bias WGMMAs (sY = dead sProd 16 KB!), prefetching next tile's sP during K/V
     constexpr bool EPI_H = !QKV_E8 && (K136 || HACC);
+#if LF_FL_SP_SEER != 0
+    constexpr bool DEFER_SEER = LF_FL_SP_SEER_V3 && LF_FL_SP_SEER_V3_DEFER && QKV_E8 && K8 && Q8 && PACKED;
+#endif
     auto epi = [&](int blk, auto& acc, bool needWaitRead) {
       if constexpr (EPI_H) { fenceU(acc); } else { fenceF(acc); }
       uint8_t* Ys = (K8 && Q8 && blk == 1) ? (sY + 8192) : sY;
@@ -1876,7 +1879,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
                 barSync(1 + wg);
               } else
 #endif
-              {
+              if constexpr (!DEFER_SEER) {
                 seer::emitK8Hot<K8 && Q8 && LM == 3 && K136 && PACK_M == 2 && !HACC && GO_E8 && QKV_E8 && !KV_RND && !GO_H && !RF3_TRIM && SEER && ((R_ == 3 && PROD_E8) || (R_ == 2 && !PROD_E8))>(Ys, p.seerK, i, j0, p.L, p.seerT, tid & 127);
               }
             }
@@ -1948,7 +1951,7 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
         }
 #if LF_FL_SP_SEER != 0
         if constexpr (SEER) {
-          if (blk == 0) seer::emitQ8Hot<K8 && Q8 && LM == 3 && K136 && PACK_M == 2 && !HACC && GO_E8 && QKV_E8 && !KV_RND && !GO_H && !RF3_TRIM && SEER && ((R_ == 3 && PROD_E8) || (R_ == 2 && !PROD_E8))>(Ys, p.seerQ, i, j0, p.L, p.seerT, tid & 127, pkQ);
+          if (blk == 0) seer::emitQ8Selected<K8 && Q8 && LM == 3 && K136 && PACK_M == 2 && !HACC && GO_E8 && QKV_E8 && !KV_RND && !GO_H && !RF3_TRIM && SEER && ((R_ == 3 && PROD_E8) || (R_ == 2 && !PROD_E8)), DEFER_SEER>(Ys, p, i, j0, p.L, p.seerT, tid & 127, pkQ);
         }
 #endif
         return;
@@ -2246,6 +2249,11 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
           float accB[68];
           wgFence();
           chainRS136e8_tt(accB, go8, wklo, wkhi); wgCommit();
+#if LF_FL_SP_SEER != 0 && LF_FL_SP_SEER_V3 != 0
+          if constexpr (SEER && DEFER_SEER) {
+            if (seer::useBox8(p)) seer::emitQ8(sY, reinterpret_cast<uint16_t*>(p.seerQ), i, j0, p.L, p.seerT, tid & 127, p.qPk);
+          }
+#endif
           wgWait0();
           fenceF(accB);
           {
@@ -2261,6 +2269,11 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
         }
         wgFence();
         chainRS128e8_tt(accA, go8, wvlo, wvhi); wgCommit();
+#if LF_FL_SP_SEER != 0 && LF_FL_SP_SEER_V3 != 0
+        if constexpr (SEER && DEFER_SEER) {
+          if (seer::useBox8(p)) seer::emitK8(sY + 8192, p.seerK, i, j0, p.L, p.seerT, tid & 127);
+        }
+#endif
         wgWait0();
 #pragma unroll
         for (int s = 0; s < 4; ++s) fenceR4(go8[s]);
@@ -2278,6 +2291,11 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
         }
         wgFence();
         chainRS128e8_tt(accA, go8, wvlo, wvhi); wgCommit();
+#if LF_FL_SP_SEER != 0 && LF_FL_SP_SEER_V3 != 0
+        if constexpr (SEER && DEFER_SEER) {
+          if (seer::useBox8(p)) seer::emitQ8(sY, reinterpret_cast<uint16_t*>(p.seerQ), i, j0, p.L, p.seerT, tid & 127, p.qPk);
+        }
+#endif
         wgWait1();
         fenceF(accB);
         {
@@ -2290,6 +2308,11 @@ __global__ void __launch_bounds__(R_ * 128, 1) toutGin90K(const __grid_constant_
           }
         }
         epi(1, accB, false);
+#if LF_FL_SP_SEER != 0 && LF_FL_SP_SEER_V3 != 0
+        if constexpr (SEER && DEFER_SEER) {
+          if (seer::useBox8(p)) seer::emitK8(sY + 8192, p.seerK, i, j0, p.L, p.seerT, tid & 127);
+        }
+#endif
         wgWait0();
 #pragma unroll
         for (int s = 0; s < 4; ++s) fenceR4(go8[s]);
@@ -2693,7 +2716,11 @@ inline bool runGatedGin(const __nv_bfloat16* prod, const float* gc, const float*
 #endif
     {
       auto& sm = seer::metaDev();
+#if LF_FL_SP_SEER_V3
+      p.seerQ = reinterpret_cast<half*>(sm.qBox);
+#else
       p.seerQ = sm.qMean;
+#endif
       p.seerK = sm.kBox;
     }
     p.seerT = (L + 63) / 64;

@@ -103,6 +103,12 @@ inline LF_TLS GateOut GATE_OUT;
 //   LF_FL_SP_ROW_TILE_PCT : per-row bias-only tile rescue threshold in percent (default 20 => rescue any tile
 //                           carrying >= 20% of any live query row's bias-only softmax mass, using each row's own
 //                           max before exp2f; falls back dense on non-finite values or empty live rows).
+//   LF_FL_SP_SEER_V3      : 0 (default) = retain current joint/mean and Gen-2 selection.
+//                           1 = opt-in Gen-3 in the four-head 8-bit box interval only (qBox x kBox, bLse, W2, D/(D+R)).
+//   LF_FL_SP_SEER_V3_DEFER: overlap v3 box reductions with WGMMA in the packed output path (default 1).
+//   LF_FL_SP_SEER_W2_X100 : v3 L2 box-spread weight in hundredths (default 40 => 0.40; V3!=0 only).
+//   LF_FL_SP_SEER_PROM_X100 : v3 per-tile promotion ratio in hundredths (default 22 => 0.22; V3!=0 only).
+//   LF_FL_SP_SEER_DR_X100 : v3 cumulative omitted-mass D/(D+R) dense-fallback percent (default 15 => 15%; V3!=0 only).
 #ifndef LF_FL_SP_QK
 #define LF_FL_SP_QK 0  // #1091 sampled Q*K + bias, 8-bit packed 4x4 at --approx=2 only
 #endif
@@ -151,12 +157,7 @@ inline LF_TLS bool SPARSE_QK_PASS = false;
 #ifndef LF_FL64_SEER_JOINT
 #define LF_FL64_SEER_JOINT 0
 #endif
-#ifndef LF_FL_SP_SEER_K
-#define LF_FL_SP_SEER_K 8
-#endif
-#ifndef LF_FL_SP_SEER_FB_TAU
-#define LF_FL_SP_SEER_FB_TAU 12
-#endif
+#include "seer_box_config.h"
 #ifndef LF_FL_SP_PASSES
 #if LF_FL_SP_SEER != 0 || LF_FL_SP_QK
 #define LF_FL_SP_PASSES -1

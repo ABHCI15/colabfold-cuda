@@ -1997,7 +1997,10 @@ static int foldMain(int argc, char** argv) {
         !sharded(t) && recycleTolerance <= 0 &&
         !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED;
 #if LF_FL8_SP_SEER_4K != 0
+    // The joint/mean path otherwise claims the entire v3 interval.
+    // Decide before allocation so producer and consumer see one format.
     const bool wantMean8 = seer8Base && approxAllowed(2) && t.C == 128 &&
+        !(LF_FL_SP_SEER_V3 && seer8Box && hopperKernels() && t.n >= LF_FL_SP_MIN_N && t.n <= seer::MAX_N) &&
         (t.n >= LF_FL8_SEER_4K_MIN_N
 #if LF_FL8_SEER_SHORT
          || (seer8ShortModel && fl90::SEER_JOINT_MODEL && seer::short8Band(t.n))
