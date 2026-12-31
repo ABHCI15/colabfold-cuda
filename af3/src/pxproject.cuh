@@ -425,28 +425,82 @@ inline PairBound pairBound(int i, int j, double lo, double hi, bool bond, bool a
   return {i, j, state, lo, hi};
 }
 
-// All pairs, including clashes, enter the preset's weight-0.5 quadratic term. Bounds can
-// cross after the VDW clamp, in which case both terms of the derivative contribute.
-inline bool pairGradient(const std::vector<PairBound>& pairs, const float* x, const double* update,
-                         double* grad, double weight) {
-  for (const auto& p : pairs) {
-    const size_t a = (size_t)p.i * 3, b = (size_t)p.j * 3;
-    double r[3], n2 = 0;
+inline bool validPairBound(const PairBound& p) {
+  return !std::isnan(p.lower) && !std::isnan(p.upper) &&
+         !(std::isinf(p.lower) && p.lower > 0.0) &&
+         !(std::isinf(p.upper) && p.upper < 0.0);
+}
+
+// A single undo record per active pair. First collect all three increments, so even
+// overlapping update and grad buffers are read in their original state. Commit in
+// pair order, reusing the increment slots for the old values of the first atom.
+// The commit loop allocates nothing. Repeated endpoints require reverse undo.
+struct PairGradEdit {
+  int i, j;
+  double stepOrOldI[3], oldJ[3];
+};
+
+inline bool applyPairGradEdits(std::vector<PairGradEdit>& edits, double* grad) {
+  size_t applied = 0;
+  for (auto& e : edits) {
+    double* a = grad + (size_t)e.i * 3;
+    double* b = grad + (size_t)e.j * 3;
+    bool ok = true;
     for (int c = 0; c < 3; ++c) {
-      r[c] = (x[a+c] + update[a+c]) - (x[b+c] + update[b+c]);
-      n2 += r[c] * r[c];
+      const double step = e.stepOrOldI[c];
+      e.stepOrOldI[c] = a[c];
+      e.oldJ[c] = b[c];
+      a[c] += step;
+      b[c] -= step;
+      if (!std::isfinite(a[c]) || !std::isfinite(b[c])) ok = false;
     }
-    const double len = std::max(std::sqrt(n2), 1e-8);
-    if (!std::isfinite(len)) return false;
-    const double d = std::min(0.0, len - p.lower) + std::max(0.0, len - p.upper);
-    if (d == 0.0) continue;
-    const double f = weight * d / len;
-    for (int c = 0; c < 3; ++c) {
-      grad[a+c] += f * r[c];
-      grad[b+c] -= f * r[c];
+    ++applied;
+    if (!ok) {
+      while (applied) {
+        const auto& old = edits[--applied];
+        for (int c = 0; c < 3; ++c) {
+          grad[(size_t)old.j * 3 + c] = old.oldJ[c];
+          grad[(size_t)old.i * 3 + c] = old.stepOrOldI[c];
+        }
+      }
+      return false;
     }
   }
   return true;
+}
+
+// All pairs, including clashes, enter the preset's weight-0.5 quadratic term. Bounds can
+// cross after the VDW clamp, in which case both terms of the derivative contribute.
+// Leaves `grad` untouched on failure.
+inline bool pairGradient(const std::vector<PairBound>& pairs, const float* x, const double* update,
+                         double* grad, double weight) {
+  if (!std::isfinite(weight)) return false;
+  if (pairs.empty()) return true;
+  if (!x || !update || !grad) return false;
+  std::vector<PairGradEdit> edits;
+  edits.reserve(pairs.size());
+  for (const auto& p : pairs) {
+    if (p.i < 0 || p.j < 0 || !validPairBound(p)) return false;
+    const size_t a = (size_t)p.i * 3, b = (size_t)p.j * 3;
+    double r[3], n2 = 0.0;
+    for (int c = 0; c < 3; ++c) {
+      r[c] = ((double)x[a + c] + update[a + c]) - ((double)x[b + c] + update[b + c]);
+      if (!std::isfinite(r[c])) return false;
+      n2 += r[c] * r[c];
+    }
+    if (!std::isfinite(n2)) return false;
+    const double len = std::max(std::sqrt(n2), 1e-8);
+    if (!std::isfinite(len)) return false;
+    const double d = std::min(0.0, len - p.lower) + std::max(0.0, len - p.upper);
+    if (!std::isfinite(d)) return false;
+    if (d == 0.0) continue;
+    const double f = weight * d / len;
+    if (!std::isfinite(f)) return false;
+    const double dx = f * r[0], dy = f * r[1], dz = f * r[2];
+    if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz)) return false;
+    edits.push_back({p.i, p.j, {dx, dy, dz}, {}});
+  }
+  return applyPairGradEdits(edits, grad);
 }
 
 // The dihedral Boltz's DihedralPotential measures, and its gradient, for one quadruple. Protenix's
@@ -454,23 +508,119 @@ inline bool pairGradient(const std::vector<PairBound>& pairs, const float* x, co
 // test can reach it. forceguide.cuh's dihedral() calls it.
 struct DihedralG { double phi; double g[12]; };
 
-inline DihedralG dihedralBoltz(const double* xi, const double* xj, const double* xk, const double* xl) {
+// Use a common power of two for extreme magnitudes. Keep final gradients in input units.
+inline DihedralG dihedralBoltzScaled(const double* xi, const double* xj, const double* xk, const double* xl) {
   DihedralG out{};
+  if (!xi || !xj || !xk || !xl) return out;
+  for (int c = 0; c < 3; ++c) {
+    if (!std::isfinite(xi[c]) || !std::isfinite(xj[c]) ||
+        !std::isfinite(xk[c]) || !std::isfinite(xl[c])) return out;
+  }
   double* g = out.g;
   double rij[3], rkj[3], rkl[3];
-  for (int c = 0; c < 3; ++c) { rij[c] = xi[c] - xj[c]; rkj[c] = xk[c] - xj[c]; rkl[c] = xk[c] - xl[c]; }
+  int preShift = 0;
+  bool diffOverflow = false;
+  for (int c = 0; c < 3; ++c) {
+    rij[c] = xi[c] - xj[c];
+    rkj[c] = xk[c] - xj[c];
+    rkl[c] = xk[c] - xl[c];
+    if (!std::isfinite(rij[c]) || !std::isfinite(rkj[c]) || !std::isfinite(rkl[c]))
+      diffOverflow = true;
+  }
+  if (diffOverflow) {
+    preShift = 1;
+    for (int c = 0; c < 3; ++c) {
+      rij[c] = std::ldexp(xi[c], -1) - std::ldexp(xj[c], -1);
+      rkj[c] = std::ldexp(xk[c], -1) - std::ldexp(xj[c], -1);
+      rkl[c] = std::ldexp(xk[c], -1) - std::ldexp(xl[c], -1);
+    }
+  }
+  double maxAbs = 0.0;
+  for (int c = 0; c < 3; ++c) {
+    maxAbs = std::fmax(maxAbs, std::fabs(rij[c]));
+    maxAbs = std::fmax(maxAbs, std::fabs(rkj[c]));
+    maxAbs = std::fmax(maxAbs, std::fabs(rkl[c]));
+  }
+  if (!(maxAbs > 0.0) || !std::isfinite(maxAbs)) return out;
+  int exp = 0;
+  (void)std::frexp(maxAbs, &exp);
+  for (int c = 0; c < 3; ++c) {
+    rij[c] = std::ldexp(rij[c], -exp);
+    rkj[c] = std::ldexp(rkj[c], -exp);
+    rkl[c] = std::ldexp(rkl[c], -exp);
+  }
+  const int totalExp = exp + preShift;
+  auto cross = [](const double* a, const double* b, double* o) {
+    o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0];
+  };
+  auto dot = [](const double* a, const double* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+  double nijk[3], njkl[3];
+  cross(rij, rkj, nijk); cross(rkj, rkl, njkl);
+  const double na2 = dot(nijk, nijk), nb2 = dot(njkl, njkl), nkj2 = dot(rkj, rkj);
+  const double na = std::sqrt(na2), nb = std::sqrt(nb2), nkj = std::sqrt(nkj2);
+  if (!(na > 0.0) || !(nb > 0.0) || !(nkj > 0.0) ||
+      !std::isfinite(na) || !std::isfinite(nb) || !std::isfinite(nkj)) return out;
+  double unijk[3], unjkl[3], cr[3];
+  for (int c = 0; c < 3; ++c) {
+    unijk[c] = nijk[c] / na;
+    unjkl[c] = njkl[c] / nb;
+  }
+  cross(unijk, unjkl, cr);
+  double cosine = dot(unijk, unjkl);
+  cosine = cosine < -1.0 + 1e-8 ? -1.0 + 1e-8 : (cosine > 1.0 - 1e-8 ? 1.0 - 1e-8 : cosine);
+  const double phi = (dot(rkj, cr) < 0.0 ? -1.0 : 1.0) * std::acos(cosine);
+
+  const double a = dot(rij, rkj) / nkj2, b = dot(rkl, rkj) / nkj2;
+  double gi[3], gl[3];
+  for (int c = 0; c < 3; ++c) {
+    gi[c] = std::ldexp(unijk[c] * (nkj / na), -totalExp);
+    gl[c] = std::ldexp(-unjkl[c] * (nkj / nb), -totalExp);
+  }
+  double gtmp[12];
+  for (int c = 0; c < 3; ++c) {
+    gtmp[c] = gi[c];                                   // i
+    gtmp[3 + c] = (a - 1.0) * gi[c] - b * gl[c];       // j
+    gtmp[6 + c] = (b - 1.0) * gl[c] - a * gi[c];       // k
+    gtmp[9 + c] = gl[c];                               // l
+  }
+  if (!std::isfinite(phi)) return out;
+  for (int c = 0; c < 12; ++c) if (!std::isfinite(gtmp[c])) return out;
+  out.phi = phi;
+  for (int c = 0; c < 12; ++c) g[c] = gtmp[c];
+  return out;
+}
+
+// Keep the original operation order for the common case (FALSIFY, #2069).
+// Bound the differences before taking cross products. The two normals alone cannot
+// bound the component parallel to rkj, which enters the projections a and b below.
+inline DihedralG dihedralBoltz(const double* xi, const double* xj, const double* xk, const double* xl) {
+  if (!xi || !xj || !xk || !xl) return DihedralG{};
+  double rij[3], rkj[3], rkl[3];
+  constexpr double limit = 1e24;
+  for (int c = 0; c < 3; ++c) {
+    rij[c] = xi[c] - xj[c];
+    rkj[c] = xk[c] - xj[c];
+    rkl[c] = xk[c] - xl[c];
+    if (!(std::fabs(rij[c]) <= limit && std::fabs(rkj[c]) <= limit && std::fabs(rkl[c]) <= limit))
+      return dihedralBoltzScaled(xi, xj, xk, xl);
+  }
   auto cross = [](const double* a, const double* b, double* o) {
     o[0] = a[1] * b[2] - a[2] * b[1]; o[1] = a[2] * b[0] - a[0] * b[2]; o[2] = a[0] * b[1] - a[1] * b[0];
   };
   auto dot = [](const double* a, const double* b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
   double nijk[3], njkl[3], cr[3];
   cross(rij, rkj, nijk); cross(rkj, rkl, njkl); cross(nijk, njkl, cr);
-  const double na2 = dot(nijk, nijk), nb2 = dot(njkl, njkl), nkj = std::sqrt(dot(rkj, rkj));
-  if (!(na2 > 0) || !(nb2 > 0) || !(nkj > 0)) { for (int c = 0; c < 12; ++c) g[c] = 0; out.phi = 0.0; return out; }
+  const double na2 = dot(nijk, nijk), nb2 = dot(njkl, njkl), kj2 = dot(rkj, rkj);
+  // Squared normal lengths are at most 12 * limit^4. The lower bounds keep
+  // na2 * nb2 and all three denominators in the normal range.
+  if (!(na2 >= 1e-100 && nb2 >= 1e-100 && kj2 >= 1e-100))
+    return dihedralBoltzScaled(xi, xj, xk, xl);
+  const double nkj = std::sqrt(kj2);
+  DihedralG out{};
+  double* g = out.g;
   double cosine = dot(nijk, njkl) / std::sqrt(na2 * nb2);
   cosine = cosine < -1.0 + 1e-8 ? -1.0 + 1e-8 : (cosine > 1.0 - 1e-8 ? 1.0 - 1e-8 : cosine);
   out.phi = (dot(rkj, cr) < 0 ? -1.0 : 1.0) * std::acos(cosine);
-
   const double a = dot(rij, rkj) / (nkj * nkj), b = dot(rkl, rkj) / (nkj * nkj);
   double gi[3], gl[3];
   for (int c = 0; c < 3; ++c) { gi[c] = nijk[c] * (nkj / na2); gl[c] = -njkl[c] * (nkj / nb2); }
@@ -486,29 +636,66 @@ inline DihedralG dihedralBoltz(const double* xi, const double* xj, const double*
 // Boltz's PlanarBondPotential over one bond's six atoms, in the constraint's own order. It builds
 // two impropers by position - [1,2,3,0] and [4,5,0,3], read back from Boltz's own compute_args -
 // and holds each |phi| under the buffer with a flat bottom that has no lower bound. Returns how
-// many of the two were outside it, so a caller can tell an inert bond from a corrected one.
+// many of the two were outside it, or -1 on invalid/non-finite inputs (leaving `grad` untouched).
 //
 // This lives here, rather than inline in the refinement loop, because a term buried in that loop
 // cannot be unit-tested: an earlier version of it added no gradient at all and still reported
 // itself as active on every fold.
 inline int planarGradient(const int* six, const float* x, const double* update, double buffer,
                           double weight, double* grad) {
+  if (!six || !x || !update || !grad || !std::isfinite(buffer) || !std::isfinite(weight)) return -1;
+  double coords[6][3];
+  for (int i = 0; i < 6; ++i) {
+    if (six[i] < 0) return -1;
+    const size_t base = (size_t)six[i] * 3;
+    for (int c = 0; c < 3; ++c) {
+      coords[i][c] = (double)x[base + c] + update[base + c];
+      if (!std::isfinite(coords[i][c])) return -1;
+    }
+  }
   static constexpr int IMPROPER[2][4] = {{1, 2, 3, 0}, {4, 5, 0, 3}};
   int fired = 0;
-  for (const auto& imp : IMPROPER) {
-    double xs[4][3];
-    const int q[4] = {six[imp[0]], six[imp[1]], six[imp[2]], six[imp[3]]};
-    for (int v = 0; v < 4; ++v)
-      for (int c = 0; c < 3; ++c)
-        xs[v][c] = (double)x[(size_t)q[v] * 3 + c] + update[(size_t)q[v] * 3 + c];
-    const DihedralG d = dihedralBoltz(xs[0], xs[1], xs[2], xs[3]);
-    const double a = d.phi < 0 ? -d.phi : d.phi;      // (AbsDihedralPotential's variable)
-    const double flip = d.phi < 0 ? -1.0 : 1.0;       // (...and its gradient, flipped below zero)
+  bool active[2] = {false, false};
+  double dgrad[2][4][3] = {};
+  for (int k = 0; k < 2; ++k) {
+    const auto& imp = IMPROPER[k];
+    const DihedralG d = dihedralBoltz(coords[imp[0]], coords[imp[1]], coords[imp[2]], coords[imp[3]]);
+    const double a = d.phi < 0.0 ? -d.phi : d.phi;    // (AbsDihedralPotential's variable)
+    const double flip = d.phi < 0.0 ? -1.0 : 1.0;     // (...and its gradient, flipped below zero)
     if (!(a > buffer)) continue;                      // (flat enough: no energy, no gradient)
+    active[k] = true;
     ++fired;
-    for (int v = 0; v < 4; ++v)
-      for (int c = 0; c < 3; ++c) grad[(size_t)q[v] * 3 + c] += weight * flip * d.g[v * 3 + c];
+    for (int v = 0; v < 4; ++v) {
+      for (int c = 0; c < 3; ++c) {
+        const double step = weight * flip * d.g[v * 3 + c];
+        if (!std::isfinite(step)) return -1;
+        dgrad[k][v][c] = step;
+      }
+    }
   }
+  if (fired == 0) return 0;
+  int touched[6];
+  double staged[6][3];
+  int nTouched = 0;
+  auto stageAtom = [&](int id) -> int {
+    for (int u = 0; u < nTouched; ++u) if (touched[u] == id) return u;
+    const int u = nTouched++;
+    touched[u] = id;
+    for (int c = 0; c < 3; ++c) staged[u][c] = grad[(size_t)id * 3 + c];
+    return u;
+  };
+  for (int k = 0; k < 2; ++k) {
+    if (!active[k]) continue;
+    for (int v = 0; v < 4; ++v) {
+      const int u = stageAtom(six[IMPROPER[k][v]]);
+      for (int c = 0; c < 3; ++c) staged[u][c] += dgrad[k][v][c];
+    }
+  }
+  for (int u = 0; u < nTouched; ++u)
+    for (int c = 0; c < 3; ++c)
+      if (!std::isfinite(staged[u][c])) return -1;
+  for (int u = 0; u < nTouched; ++u)
+    for (int c = 0; c < 3; ++c) grad[(size_t)touched[u] * 3 + c] = staged[u][c];
   return fired;
 }
 
@@ -517,15 +704,24 @@ inline int planarGradient(const int* six, const float* x, const double* update, 
 // above it, whatever the distance. Where the VDW clamp has crossed a pair's bounds both tests hold
 // at once, and Boltz writes the derivative in two statements, the positive one last
 // (FlatBottomPotential.compute_function), so +1 is what stands.
+// Leaves `grad` untouched on failure.
 inline bool pairGradientFlat(const std::vector<PairBound>& pairs, const float* x, const double* update,
                              double* grad, double weight) {
+  if (!std::isfinite(weight)) return false;
+  if (pairs.empty()) return true;
+  if (!x || !update || !grad) return false;
+  std::vector<PairGradEdit> edits;
+  edits.reserve(pairs.size());
   for (const auto& p : pairs) {
+    if (p.i < 0 || p.j < 0 || !validPairBound(p)) return false;
     const size_t a = (size_t)p.i * 3, b = (size_t)p.j * 3;
-    double r[3], n2 = 0;
+    double r[3], n2 = 0.0;
     for (int c = 0; c < 3; ++c) {
-      r[c] = (x[a+c] + update[a+c]) - (x[b+c] + update[b+c]);
+      r[c] = ((double)x[a + c] + update[a + c]) - ((double)x[b + c] + update[b + c]);
+      if (!std::isfinite(r[c])) return false;
       n2 += r[c] * r[c];
     }
+    if (!std::isfinite(n2)) return false;
     const double len = std::max(std::sqrt(n2), 1e-8);
     if (!std::isfinite(len)) return false;
     double dE = 0.0;
@@ -533,18 +729,12 @@ inline bool pairGradientFlat(const std::vector<PairBound>& pairs, const float* x
     if (len > p.upper) dE = 1.0;
     if (dE == 0.0) continue;
     const double f = weight * dE / len;
-    for (int c = 0; c < 3; ++c) {
-      grad[a+c] += f * r[c];
-      grad[b+c] -= f * r[c];
-    }
+    if (!std::isfinite(f)) return false;
+    const double dx = f * r[0], dy = f * r[1], dz = f * r[2];
+    if (!std::isfinite(dx) || !std::isfinite(dy) || !std::isfinite(dz)) return false;
+    edits.push_back({p.i, p.j, {dx, dy, dz}, {}});
   }
-  return true;
-}
-
-inline bool validPairBound(const PairBound& p) {
-  return !std::isnan(p.lower) && !std::isnan(p.upper) &&
-         !(std::isinf(p.lower) && p.lower > 0.0) &&
-         !(std::isinf(p.upper) && p.upper < 0.0);
+  return applyPairGradEdits(edits, grad);
 }
 
 // Rows in different connected components share no atom, so their J J^T blocks are
