@@ -312,9 +312,18 @@ inline unsigned* pvOvfPtr();
 // passes, same bytes, 1,144 -1.6, 1,200 -4.6, 1,256 -5.2, 1,280 -5.0 ms; 1,000 / 1,024 level or slower)
 // (claude #775: 1089 -> 961, which adds 993..1,024. With ONE Q slot packing was level there and so were two slots alone; the pair
 //  pays: 1,000 tokens 8a2 R10 S5, GH200, n = 24: packed -1.6, two slots -1.3, both -9.9 ms of 2,508, same bytes)
+// (fable 12-30: lengths that are not multiples of 8 too, --approx=2, in the passes with dense attention. The writers store all n rows of a
+//  head; the reader's 4-row box of a head's last row group runs into the next head's first rows (or past the map: zero fill) for the
+//  rows past n, and those rows neither store nor raise the overflow flag (the `live && i < n` test in the consumers). Same bytes as the
+//  interleaved rows on the measured cases; trunk 8-bit R10, GH200: 1,001 -.5, 1,131 -.8, 1,259 -.9, 1,387 -1.2 pct. Sparse passes keep
+//  the old rule: with the packed plane the --spatt bytes change at 961..1,024 (equal at 1,131 / 1,387), not understood yet.
+//  AF3_Q_PACKED_PAD=0: multiples of 8 only, as before.)
+inline bool qPackedPadPass();   // (= !SPARSE_PASS, defined with the sparse state below)
 inline bool qPackedOn(int n) {
   static const int lo = getenv("AF3_Q_PACKED") ? atoi(getenv("AF3_Q_PACKED")) : 961;
-  return lo > 0 && n >= lo && n >= 961 && n <= 1408 && (n & 7) == 0 && ((n + 63) / 64) % 4 != 1 && ((n % 64) == 0 || (n % 64) > 32);
+  static const bool padOff = getenv("AF3_Q_PACKED_PAD") && atoi(getenv("AF3_Q_PACKED_PAD")) == 0;
+  const bool rows8 = (n & 7) == 0 || (!padOff && lfmath::allowApprox2() && qPackedPadPass());
+  return lo > 0 && n >= lo && n >= 961 && n <= 1408 && rows8 && ((n + 63) / 64) % 4 != 1 && ((n % 64) == 0 || (n % 64) > 32);
 }
 // (fable #664c: L2 eviction hints on the packed Q reader - AF3_Q_HINT 0 off, 1 (default) Q requests evict_first,
 // 2 = 1 + bias requests evict_last; #670: AF3_Q_ORDER 0 off, 1 (default) head-major item order; see streamRows8_4x4K in flash90.cuh)
@@ -515,6 +524,7 @@ inline bool biasTEnv() { static const bool v = !(getenv("AF3_BIAST") && !atoi(ge
 // Hopper LM64 (1-tile BK=64 32-token landmark-background sparse TriAttn) shared state & fused producer emitters.
 inline LF_TLS bool SPARSE_PASS = false;
 inline bool blk32kPadPass() { return SPARSE_PASS; }
+inline bool qPackedPadPass() { return !SPARSE_PASS; }
 inline LF_TLS unsigned SPARSE_CALLS = 0;
 inline LF_TLS unsigned SPARSE_LM64_CALLS = 0;
 inline LF_TLS unsigned SPARSE_LM64_QKVG_CALLS = 0;
