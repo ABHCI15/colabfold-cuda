@@ -1,0 +1,21 @@
+// tri_jlm0_step1.bean - Stage 1 of Strided JL-M0 (s=8, r=8) for Triangle Multiplication.
+// Computes u[c, r, j] = sum_k B[c, k*s, j] * Om[k, r] (100% coalesced along j for out & in).
+// Verify: python3 /data/b/CuBeans/external/Bean/src/beanc.py compile --targets cuda --out-dir /tmp/jlm0_bean tri_jlm0_step1.bean
+
+bean tri_jlm0_step1(
+    B:      f32[C, MS, N],
+    Om:     f32[MS, R]
+) -> (
+    U:      f32[C, R, N]
+) {
+  par c in 0..C {
+    par r in 0..R {
+      par j in 0..N {
+        let acc = tile_fold k in 0..MS using Sum {
+          B[c, k, j] * Om[k, r]
+        }
+        U[c, r, j] := acc
+      }
+    }
+  }
+}

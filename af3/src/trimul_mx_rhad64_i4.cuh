@@ -208,13 +208,22 @@ quantOutI4_256K(const __nv_bfloat16* __restrict__ X,
                 float* __restrict__ S,
                 unsigned* __restrict__ ovf,
                 int C, int N, int strideN, int Npad, int Kpad, float clip,
-                const uint8_t* __restrict__ skipIf = nullptr)
+                const uint8_t* __restrict__ skipIf = nullptr
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0
+                , const uint8_t* __restrict__ deadCh = nullptr
+#endif
+                )
 #if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   if (skipIf && skipIf[0]) {
     return;
   }
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0
+  if (deadCh && deadCh[(int)blockIdx.z]) {
+    return;
+  }
+#endif
   const int cBase = (int)blockIdx.x * 32;
   const int kb    = (int)blockIdx.y;
   const int c     = (int)blockIdx.z;
@@ -319,13 +328,22 @@ quantInI4_256K(const __nv_bfloat16* __restrict__ X,
                float* __restrict__ S,
                unsigned* __restrict__ ovf,
                int C, int N, int strideN, int Npad, int Kpad, float clip,
-               const uint8_t* __restrict__ skipIf = nullptr)
+               const uint8_t* __restrict__ skipIf = nullptr
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0
+               , const uint8_t* __restrict__ deadCh = nullptr
+#endif
+               )
 #if LF_OWN(0)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   if (skipIf && skipIf[0]) {
     return;
   }
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0
+  if (deadCh && deadCh[(int)blockIdx.z]) {
+    return;
+  }
+#endif
   const int cBase = (int)blockIdx.x * 32;
   const int kb    = (int)blockIdx.y;
   const int c     = (int)blockIdx.z;
@@ -852,7 +870,11 @@ inline void probeRho(cudaStream_t stream, bool outgoing, int np, int C,
 
 inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
                 const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p,
-                unsigned char* ws, unsigned* ovf, const uint8_t* skipIf = nullptr) {
+                unsigned char* ws, unsigned* ovf, const uint8_t* skipIf = nullptr
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0
+                , const uint8_t* extDead = nullptr
+#endif
+                ) {
   const int cChunk = chunkOf(C, np);
   const int nPad = (np + 127) & ~127;
   const int kPad = (np + 255) & ~255;
@@ -880,20 +902,49 @@ inline void run(cudaStream_t stream, bool outgoing, int np, int C, float alpha,
   for (int c0 = 0; c0 < C; c0 += cChunk) {
     const int cc = (c0 + cChunk <= C) ? cChunk : (C - c0);
     const dim3 qGrid((unsigned)(nPad / 32), (unsigned)nk, (unsigned)cc);
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0
+    const uint8_t* dc = extDead ? (extDead + c0) : nullptr;
+#endif
     if (outgoing) {
-      quantOutI4_256K<<<qGrid, 256, 0, stream>>>(srcA + (size_t)c0 * cs, dAq, dSA, ovf, cc, np, np, nPad, kPad, clip, skipIf);
-      quantOutI4_256K<<<qGrid, 256, 0, stream>>>(srcB + (size_t)c0 * cs, dBq, dSB, ovf, cc, np, np, nPad, kPad, clip, skipIf);
+      quantOutI4_256K<<<qGrid, 256, 0, stream>>>(srcA + (size_t)c0 * cs, dAq, dSA, ovf, cc, np, np, nPad, kPad, clip, skipIf
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0
+          , dc
+#endif
+      );
+      quantOutI4_256K<<<qGrid, 256, 0, stream>>>(srcB + (size_t)c0 * cs, dBq, dSB, ovf, cc, np, np, nPad, kPad, clip, skipIf
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0
+          , dc
+#endif
+      );
     } else {
-      quantInI4_256K<<<qGrid, 256, 0, stream>>>(srcA + (size_t)c0 * cs, dAq, dSA, ovf, cc, np, np, nPad, kPad, clip, skipIf);
-      quantInI4_256K<<<qGrid, 256, 0, stream>>>(srcB + (size_t)c0 * cs, dBq, dSB, ovf, cc, np, np, nPad, kPad, clip, skipIf);
+      quantInI4_256K<<<qGrid, 256, 0, stream>>>(srcA + (size_t)c0 * cs, dAq, dSA, ovf, cc, np, np, nPad, kPad, clip, skipIf
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0
+          , dc
+#endif
+      );
+      quantInI4_256K<<<qGrid, 256, 0, stream>>>(srcB + (size_t)c0 * cs, dBq, dSB, ovf, cc, np, np, nPad, kPad, clip, skipIf
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0
+          , dc
+#endif
+      );
     }
 #if LF_TRI_MX_I4_M0
-    if (useM0) {
+    if (useM0
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0
+        && !dc
+#endif
+    ) {
       scaleNormReduceI4K<<<(unsigned)cc, 256, 0, stream>>>(dSA, dSB, dNorm, dNF, nk * nPad, alpha, skipIf);
       scaleNormMarkI4K<<<1, (unsigned)cc, 0, stream>>>(dNorm, dNF, dDead, cc, m0Thr, skipIf);
     }
     triMxI4_128x128_2st_256K<<<dim3(nTile * nTile, (unsigned)cc), 256, SMEM_BYTES, stream>>>(
-        dAq, dBq, dSA, dSB, p + (size_t)c0 * cs, ovf, cc, np, np, nPad, kPad, alpha, useM0 ? dDead : nullptr, skipIf);
+        dAq, dBq, dSA, dSB, p + (size_t)c0 * cs, ovf, cc, np, np, nPad, kPad, alpha,
+#if defined(LF_TRI_JLM0) && LF_TRI_JLM0
+        dc ? dc : (useM0 ? dDead : nullptr),
+#else
+        useM0 ? dDead : nullptr,
+#endif
+        skipIf);
 #else
     triMxI4_128x128_2st_256K<<<dim3(nTile * nTile, (unsigned)cc), 256, SMEM_BYTES, stream>>>(
         dAq, dBq, dSA, dSB, p + (size_t)c0 * cs, ovf, cc, np, np, nPad, kPad, alpha, skipIf);

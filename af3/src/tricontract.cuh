@@ -8,6 +8,7 @@
 #include "fp8pair.h"
 #include "tribean80.h"
 #include "trihad64_i8.cuh"
+#include "tri_jlm0.cuh"
 #include "trimul_mx_rhad64.cuh"
 #include "trimul_mx_rhad64_i4.cuh"
 #include "trimul_pure32_i8.h"
@@ -1030,19 +1031,41 @@ inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha
 #if LF_TRI_MX_I4_RHO_MILLI > 0
         bytes = 256u + std::max(bytes, trimul_mx_rhad64::scratchBytes(np, C));
 #endif
+#if LF_TRI_JLM0
+        const size_t jlBytes = tri_jlm0::scratchBytes(np, C);
+        bytes += jlBytes;
+#endif
         if (leverForScratch("tri.mxi4", { {"tri.mxi4", bytes} })) {
           if (auto* ws = scratch<unsigned char>("tri.mxi4", bytes, false)) {
             fl90::PV_HACC_USED = true;
+#if LF_TRI_JLM0
+            unsigned char* jlWs = ws;
+            ws += jlBytes;
+            const uint8_t* dDead = tri_jlm0::run(STREAM, outgoing, np, C, a16, b16, jlWs);
+            CK(cudaGetLastError());
+#endif
 #if LF_TRI_MX_I4_RHO_MILLI > 0
             uint8_t* useI8 = ws;
             ws += 256u;
             trimul_mx_rhad64_i4::probeRho(STREAM, outgoing, np, C, a16, b16, useI8);
             CK(cudaGetLastError());
-            trimul_mx_rhad64_i4::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, ws, ovf, useI8);
+            trimul_mx_rhad64_i4::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, ws, ovf, useI8
+#if LF_TRI_JLM0
+                , dDead
+#endif
+            );
             CK(cudaGetLastError());
-            trimul_mx_rhad64::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, ws, useI8);
+            trimul_mx_rhad64::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, ws, useI8
+#if LF_TRI_JLM0
+                , dDead
+#endif
+            );
 #else
-            trimul_mx_rhad64_i4::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, ws, ovf);
+            trimul_mx_rhad64_i4::run(STREAM, outgoing, np, C, alpha, a16, b16, p16, ws, ovf
+#if LF_TRI_JLM0
+                , nullptr, dDead
+#endif
+            );
 #endif
             CK(cudaGetLastError());
             return;
