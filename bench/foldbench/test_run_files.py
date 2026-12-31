@@ -49,6 +49,7 @@ class RunFiles(unittest.TestCase):
         for directory in (selected, neighbor):
             pred = directory / "pred" / "T1"
             pred.mkdir(parents=True)
+            (pred / "T1_ranking_scores.csv").write_text("seed,sample,ranking_score\n1,0,0.9\n")
             (pred / "T1.cif").write_text("previous")
             (pred / "T1_seed1_sample0.cif").write_text("sample")
         status = selected / "status.csv"
@@ -110,7 +111,28 @@ class RunFiles(unittest.TestCase):
         submit("T1\n", 0)  # A no-op keeps the original GPU.
         self.assertEqual(meta.read_bytes(), before)
         submit("T2\n", f"{folder} already contains folds with different gpu. Use another --run folder.")
+        # An archive can keep the ranked samples without the top CIF.
+        # score.py still includes T1 when a later subset adds only T2.
+        pred = folder / "pred/T1"
+        (pred / "T1.cif").unlink()
+        (pred / "T1_ranking_scores.csv").write_text("seed,sample,ranking_score\n42,0,0.9\n")
+        (pred / "T1_sample0.cif").write_text("fold")
+        status = folder / "status.csv"
+        saved_status = status.read_bytes()
+        for without_status in (False, True):
+            if without_status:
+                status.unlink()
+            with self.subTest(without_status=without_status):
+                submit("T2\n", f"{folder} already contains folds with different gpu. Use another --run folder.")
+                self.assertEqual(meta.read_bytes(), before)
+                self.assertEqual(marker.read_text(), "ready")
+                self.assertFalse((folder / "pred/T2").exists())
+        status.write_bytes(saved_status)
         gpu.return_value = "GPU A, 12288 MiB"
+        submit("T1\n", 0)  # A missing top CIF still triggers a retry on the same build.
+        self.assertTrue((pred / "T1.cif").is_file())
+        self.assertFalse((pred / "T1_ranking_scores.csv").exists())
+        marker.write_text("ready")
         binary.unlink()
         submit("T1\n", 0)  # A completed request needs no binary.
         binary.write_text("rebuilt")
