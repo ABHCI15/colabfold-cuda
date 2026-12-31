@@ -582,8 +582,11 @@ if [ -n "${NVCC_CCBIN+x}" ] || [ -n "${NVCC_PREPEND_FLAGS-}" ] || [ -n "${NVCC_A
 fi
 # One build of af3 and af2 compiles an attention unit both link (af3/src/flash90*.cu) once, where its text is the same
 # under both programs' flags: af3 goes first and keeps the object, af2 takes it, and compiles its own if none comes.
-share_key="" share_pid="" share_dir="$job_dir/shared"
-if [ -z "$incremental" ] && [[ " ${ports[*]} " == *" af3 "* && " ${ports[*]} " == *" af2 "* ]]; then
+# Each port builds in its own directory. An override can resolve to a different compiler,
+# options file or include path there, and preprocessing in af2 cannot compare codegen flags.
+share_pair="" share_key="" share_pid="" share_dir="$job_dir/shared"
+if [ -z "$incremental" ] && [ -z "$nvcc_env_base" ] && [[ " ${ports[*]} " == *" af3 "* && " ${ports[*]} " == *" af2 "* ]]; then
+  share_pair=1
   first=(af3); for port in "${ports[@]}"; do [ "$port" = af3 ] || first+=("$port"); done; ports=("${first[@]}")
 fi
 hold_object() { ln -f "$1" "$2" 2>/dev/null || { cp "$1" "$2.building" && mv -f "$2.building" "$2"; }; }
@@ -715,7 +718,7 @@ for port in "${ports[@]}"; do
   done
   objs+=(${shard_objs[@]+"${shard_objs[@]}"})
   unit_key="$archflags ${ptxsplit[*]+${ptxsplit[*]}} $fast"
-  if [ "$port" = af3 ] && [[ " ${ports[*]} " == *" af2 "* ]] && [ -z "$incremental" ] && mkdir "$share_dir"; then share_key="$unit_key"; fi
+  if [ "$port" = af3 ] && [ -n "$share_pair" ] && mkdir "$share_dir"; then share_key="$unit_key"; fi
   ( cd "$here/$port" && {
       if [ -n "$incremental" ]; then
         snapshots="$(mktemp -d "$here/.deps.XXXXXXXX")" || exit 1

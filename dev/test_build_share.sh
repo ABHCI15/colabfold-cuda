@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # build.sh compiles an attention unit that af3 and af2 both link once (hold_object, take_or_compile). Fake compilers, no GPU.
 set -euo pipefail
+unset NVCC_CCBIN NVCC_PREPEND_FLAGS NVCC_APPEND_FLAGS
 here="$(cd "$(dirname "$0")/.." && pwd)"; TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 sandbox() {
   local r="$TMP/$1"
@@ -50,5 +51,13 @@ failing() {     # af3 fails on the unit: af2 compiles its own, and the build fai
   want failing "$(calls "$r")" "af2 flash90_one_tu;af2 flash90_two_tu;af3 flash90_one_tu;af3 flash90_two_tu"
   [ -x "$r/cf-af2" ] && [ ! -e "$r/cf-af3" ]
 }
-pids=(); for t in both alone failing; do $t & pids+=($!); done
+options() {     # same preprocessed source, different code generation in each port
+  local r; r="$(sandbox options)"
+  echo "--maxrregcount=64" > "$r/af3/options"
+  echo "--maxrregcount=80" > "$r/af2/options"
+  NVCC_APPEND_FLAGS=--options-file=options run "$r" af3 af2
+  want options "$(calls "$r")" "af2 flash90_one_tu;af2 flash90_two_tu;af3 flash90_one_tu;af3 flash90_two_tu"
+  [ -x "$r/cf-af3" ] && [ -x "$r/cf-af2" ]
+}
+pids=(); for t in both alone failing options; do $t & pids+=($!); done
 ok=0; for p in "${pids[@]}"; do wait "$p" || ok=1; done; [ $ok = 0 ] && echo "PASS test_build_share"
