@@ -1,6 +1,10 @@
 #ifndef LF_KSHARD
 #define LF_KSHARD 0           // (af3/src/kshard.h: the heavy kernels compile in kshardN_tu.cu)
 #endif
+#if defined(__CUDA_ARCH__) && LF_KSHARD == 0
+// The driver launches kernels from the parts. Its device pass has no definitions to emit.
+#else
+#define LF_ZERO_PART 6         // (af3/src/kshard.h: the kernels of part 0 compile in kshard6_tu.cu)
 // BioEmu2 (microsoft/bioemu2, checkpoint bioemu2-preview) in CUDA: the windowed atom encoder, the PairMixer trunk
 // (4 MSA layers, 48 triangle-multiplication blocks, 4 passes), the distogram, and the dual-stream denoiser under its
 // EDM sampler - each stage held to af3-any-model's port (network/bioemu2.py, itself held to the vendor at 0.000 A)
@@ -984,3 +988,4 @@ int main(int argc, char** argv) {
   return foldMain(argc, argv);
 }
 #endif
+#endif  // (the device pass of the driver)
