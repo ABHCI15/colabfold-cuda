@@ -213,5 +213,7 @@ inline void Window::stop(int top) {
   for (int i = 0; i < (int)rows.size() && i < top; ++i)
     printf("  %8.2f ms %5.1f%% %7d  %s\n", rows[i].second.first / 1e6, summed ? 100 * rows[i].second.first / summed : 0.,
            rows[i].second.second, rows[i].first.substr(0, 90).c_str());
+  if (top >= 0 && (size_t)top < rows.size())
+    printf("Showing %d of %zu kernel groups by total GPU time.\n", top, rows.size());
 }
 }  // namespace prof
