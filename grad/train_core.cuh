@@ -3014,6 +3014,16 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     }
     if (rank == 0 && !valExamples.empty() && valEvery > 0 && stepped && opt.step % valEvery == 0) validate(opt.step);
   }
+  if (rank == 0) {
+    // What the run actually took, so a reported number can be read without the harness: the arena's lifetime peak
+    // (`lifeHigh`, which nothing resets - `high` is reset by memPhase() and by the chunk planner), the bytes the
+    // arena had to back physically, and the device's own total, which also counts the context, the library
+    // workspaces and every allocation outside the arena. The three are not interchangeable.
+    size_t freeB = 0, totalB = 0; GK(cudaMemGetInfo(&freeB, &totalB));
+    printf("arena: peak %.2f GiB, mapped %.2f GiB; device %.2f of %.2f GiB in use\n",
+           g::ARENA.lifeHigh / 1073741824.0, g::ARENA.mapped / 1073741824.0,
+           (totalB - freeB) / 1073741824.0, totalB / 1073741824.0);
+  }
   if (!savePath.empty() && savedStep != opt.step) {
     if (rank == 0) { opt.save(optPs, savePath); printf("saved %s (step %ld)\n", savePath.c_str(), opt.step); }
     saveOrder(savePath);

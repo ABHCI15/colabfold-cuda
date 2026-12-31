@@ -183,6 +183,9 @@ struct Arena {
   // growable(): base .. base + reserved addressed, base .. base + mapped backed
   char* base = nullptr;
   size_t reserved = 0, mapped = 0, step = 0;
+  // `high` is reset by memPhase() and saved/restored by the chunk planner, so a late read of it can miss an
+  // earlier peak: `lifeHigh` is the run's maximum and nothing resets it. Only ever read for reporting.
+  size_t lifeHigh = 0;
   CUmemAllocationProp prop{};
   void growable() {
     if (base || !chunks.empty()) { fprintf(stderr, "Arena::growable: the arena is already in use\n"); exit(1); }
@@ -211,7 +214,7 @@ struct Arena {
     if (base) {
       mapTo(at + bytes);
       real* p = (real*)(base + at);
-      at += bytes; used += bytes; high = std::max(high, used);
+      at += bytes; used += bytes; high = std::max(high, used); lifeHigh = std::max(lifeHigh, used);
       return p;
     }
     while (chunk < chunks.size() && at + bytes > chunks[chunk].second) { ++chunk; at = 0; }
@@ -222,7 +225,7 @@ struct Arena {
       at = 0;
     }
     real* p = (real*)(chunks[chunk].first + at);
-    at += bytes; used += bytes; high = std::max(high, used);
+    at += bytes; used += bytes; high = std::max(high, used); lifeHigh = std::max(lifeHigh, used);
     return p;
   }
   real* zeros(size_t n) { real* p = get(n); GK(cudaMemsetAsync(p, 0, n * sizeof(real), STREAM)); return p; }
