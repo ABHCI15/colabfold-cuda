@@ -420,9 +420,10 @@ struct State {
         cublasLtMatrixLayoutCreate(&pl.lc, dt, m, n, m) == CUBLAS_STATUS_SUCCESS) {
       bool bOk = true;
       if (batch > 1) {
-        const long long sA = (long long)m * (long long)(kp >> 1);
-        const long long sB = (long long)n * (long long)(kp >> 1);
-        const long long sC = (long long)m * (long long)n;
+        // CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET is in logical elements (not packed bytes).
+        const int64_t sA = (int64_t)m * (int64_t)kp;
+        const int64_t sB = (int64_t)n * (int64_t)kp;
+        const int64_t sC = (int64_t)m * (int64_t)n;
         bOk = cublasLtMatrixLayoutSetAttribute(pl.la, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)) == CUBLAS_STATUS_SUCCESS &&
               cublasLtMatrixLayoutSetAttribute(pl.lb, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)) == CUBLAS_STATUS_SUCCESS &&
               cublasLtMatrixLayoutSetAttribute(pl.lc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)) == CUBLAS_STATUS_SUCCESS &&
