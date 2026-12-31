@@ -1789,14 +1789,16 @@ inline int outputMode(int L) {
 #endif
   return 1;
 }
-inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& Tn, float* dst = nullptr, float* output = nullptr, float cnScale = 16.f, float* amax = nullptr) {
+inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& Tn, float* dst = nullptr, float* output = nullptr, float cnScale = 16.f, float* amax = nullptr, int live = 0) {
+  // (live: the product planes written; TMA fills the rest with zeros, the values a memset gave them)
+  const uint64_t planesX = (live > 0 && live < CZ) ? (uint64_t)live : (uint64_t)CZ;
   if (dst == pair) dst = nullptr;
   const int e8 = outputMode(L);
   const TriOutW& tw = getTriOutW(Tn, e8 != 0);
   using tc5a::map3;
   const Grid gd = grid(L, Lp);
   GParams p;
-  p.tm_x = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, {gd.pc, gd.pr, (uint64_t)CZ}, {gd.pc * 2, gd.pc * gd.pr * 2}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B);
+  p.tm_x = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, {gd.pc, gd.pr, planesX}, {gd.pc * 2, gd.pc * gd.pr * 2}, {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_z = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, BJ, BI}, CU_TENSOR_MAP_SWIZZLE_128B);
   p.tm_w = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, tw.wp, {(uint64_t)CZ, (uint64_t)2 * CZ, 1}, {(uint64_t)CZ * 2, (uint64_t)2 * CZ * CZ * 2}, {64, 32, 1},
                 CU_TENSOR_MAP_SWIZZLE_128B);
@@ -1815,7 +1817,7 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
     e.tiles_j = L / BJ;
     e.body = body;
     e.num_tiles = edgeTiles;
-    e.xEdge = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, {gd.pc, gd.pr, (uint64_t)CZ}, {gd.pc * 2, gd.pc * gd.pr * 2}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
+    e.xEdge = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, {gd.pc, gd.pr, planesX}, {gd.pc * 2, gd.pc * gd.pr * 2}, {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
     e.zEdge = map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, gd.nc, gd.nr}, {(uint64_t)CZ * 2, gd.nc * CZ * 2}, {64, 16, 8}, CU_TENSOR_MAP_SWIZZLE_128B);
     return e;
   };
@@ -5269,7 +5271,7 @@ inline bool triOutIn16(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab
                       TRI90_F(OutN + "leftNormInputScale"), TRI90_F(OutN + "leftNormInputOffset"),
                       TRI90_F(OutN + "centerNormScale"), TRI90_F(OutN + "centerNormOffset"),
                       TRI90_F(InN + "leftNormInputScale"), TRI90_F(InN + "leftNormInputOffset"),
-                      L, Lp, smCount(), STREAM);
+                      L, Lp, smCount(), STREAM, 0);
   return true;
 }
 #endif

@@ -61,6 +61,7 @@ struct Params {
   float eps;
   float lnScale;                     // W8 input LayerNorm E4M3 scale (default 16.f)
   int half0;                         // tileAt's
+  int liveK;                         // W8: the planes of a (and of b) the contraction reads, a multiple of 64 (CZ: all); the rest are not made
 };
 
 #define T90_DEVI __device__ __forceinline__
@@ -921,6 +922,10 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
   constexpr bool EDGE = std::is_same_v<P, InEdgeParams>;
   constexpr int SMEM_A = Tile<false>::BYTES, NKCA = Tile<false>::NKCA, CHUNK_CH = Tile<false>::CH;
   constexpr int BN = 256, NB = (NAB * 64) / BN, WSLOT = 2, SLOT = BN * CZ, KCHUNK = BN * 128, STG_SLOTS = 4, STG_WG = STG_SLOTS * 4096;
+  // (block b makes plane channels 128 b .. +127, a's below CZ and b's above: the live ones are a's first ka blocks and b's first ka;
+  // a block's second 64 are dead when liveK ends inside it)
+  const int ka = (p.liveK + 127) / 128, NBL = 2 * ka;
+  auto blockOf = [&](int i) { return i < ka ? i : NB / 2 + (i - ka); };
   extern __shared__ __align__(1024) uint8_t smem[];
   uint8_t* sA = smem;
   uint8_t* sW = sA + SMEM_A;
@@ -957,12 +962,12 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
         for (int kc = 0; kc < NKCA; ++kc) tma_load_3d(sA + kc * CHUNK_BYTES, tail ? &p.tm_t2 : &p.tm_z, aFull, kc * CHUNK_CH, j0, i0);
       }
     } else if (warp == 1 && lane == 0) {
-      const uint32_t total = (uint32_t)nIter * NB;
+      const uint32_t total = (uint32_t)nIter * NBL;
       for (uint32_t w = 0; w < total; ++w) {
         const int s = w & 1; const uint32_t u = w >> 1;
         if (u > 0) mbar_wait(wEmpty + s, (u - 1) & 1);
         mbar_expect(wFull + s, SLOT);
-        const int b = w & (NB - 1);
+        const int b = blockOf((int)(w % (uint32_t)NBL));
         tma_load_3d(sW + s * SLOT,          &p.tm_w, wFull + s, 0,   BN * b, 0);
         tma_load_3d(sW + s * SLOT + KCHUNK, &p.tm_w, wFull + s, 128, BN * b, 0);
       }
@@ -1018,10 +1023,13 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
     // Two 128-column groups let the first half run its gate and store while the second half is still on the tensor cores (H100A 22c5c59).
     float blocks[SPLIT ? 2 : 1][SPLIT ? 64 : 128];
 #pragma unroll 1
-    for (int b = 0; b < NB; ++b, ++w) {
+    for (int bi = 0; bi < NBL; ++bi, ++w) {
+      const int b = blockOf(bi);
+      const bool h1 = ((128 * b + 64) & (CZ - 1)) < p.liveK;
       const int s0 = w & 1; mbar_wait(wFull + s0, (w >> 1) & 1);
 #pragma unroll
       for (int h = 0; h < (SPLIT ? 2 : 1); ++h) {
+        if (h == 1 && !h1) break;
         const auto desc = smem_desc(sW_u + s0 * SLOT + h * 16384);
         if constexpr (!SPLIT) { fence_regs(blocks[h]); }
         wgmma_fence();
@@ -1034,8 +1042,9 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
       }
 #pragma unroll
       for (int h = 0; h < 2; ++h, ++stIdx) {
+        if (h == 1 && !h1) break;
         if constexpr (SPLIT) {
-          if (h == 0) { wgmma_wait1(); }
+          if (h == 0 && h1) { wgmma_wait1(); }
           else {
             wgmma_wait0();
             __syncwarp(); if (lane == 0) { mbar_arrive(wEmpty + s0); }
@@ -1106,7 +1115,7 @@ __global__ void __launch_bounds__(NTHR, 1) triIn90W8K(const __grid_constant__ P 
   if constexpr (EDGE) for (int t = full; t < mine; ++t) step(t, true);
   if (idle) {
 #pragma unroll 1
-    for (int b = 0; b < NB; ++b, ++w) {
+    for (int b = 0; b < NBL; ++b, ++w) {
       mbar_wait(wFull + (w & 1), (w >> 1) & 1);
       __syncwarp();
       if (lane == 0) mbar_arrive(wEmpty + (w & 1));
@@ -1262,7 +1271,7 @@ inline void zeroPlaneOnce(void* ab, int n, int np, int ld = 0) {
   if (zeroedPlanes().insert(std::make_tuple((const void*)ab, n, np, pld)).second)
     CK(cudaMemsetAsync(ab, 0, (size_t)2 * CZ * (size_t)np * (size_t)pld, STREAM));
 }
-inline void triIn(const float* pair, const float* mask, const std::string& Tn, void* ab, half* t2, int n, int np, bool transpose = false, bool f8 = false, int ld = 0, float lnScale = 16.f, int rows = 0) {
+inline void triIn(const float* pair, const float* mask, const std::string& Tn, void* ab, half* t2, int n, int np, bool transpose = false, bool f8 = false, int ld = 0, float lnScale = 16.f, int rows = 0, int live = 0) {
   if (transpose && (t2 || (!f8 && grid(n, np).nc == 64))) { fprintf(stderr, "triin90: a transposed read takes the square grid and no t2\n"); lfExit(1); }
   if (f8 && (t2 || !PAIR16)) { fprintf(stderr, "triin90: e4m3 planes take a bf16 pair and no t2\n"); lfExit(1); }
   half* wp = getTriInW16(Tn);
@@ -1274,6 +1283,7 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   const uint64_t pld = customLd ? (uint64_t)ld : gd.pc;
   Params p;
   p.half0 = 0;
+  p.liveK = (f8 && live > 0 && live < CZ && live % 64 == 0) ? live : CZ;
   const bool z16 = PAIR16;
   const uint64_t es = z16 ? 2 : 4;
   const uint64_t sFast = transpose ? gd.nc * CZ * es : (uint64_t)CZ * es, sSlow = transpose ? (uint64_t)CZ * es : gd.nc * CZ * es;

@@ -625,14 +625,15 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
                          const half* wOut, const half* wIn,
                          const float* gi, const float* bi, const float* go, const float* bo,
                          const float* gin, const float* bin,
-                         int L, int Lp, int sms, cudaStream_t s) {
+                         int L, int Lp, int sms, cudaStream_t s, int live) {
   const uint64_t n = (uint64_t)L, np = (uint64_t)Lp;
+  const uint64_t planesX = (live > 0 && live < CZ) ? (uint64_t)live : (uint64_t)CZ;   // (TMA zero-fills planes [live, CZ))
   // Flat 1D contiguous path when Lp == L and 8 | L (so L*L is a multiple of 64): matches triIn90K/triOutG90K's
   // 1D grid (zero wasted right-edge tiles at e.g. 400/600/800/1200) and uses 100% contiguous pair TMA loads/stores.
   if (Lp == L && (L & 7) == 0) {
     const uint64_t n2 = n * n, nr = n2 / BJ;
     OI16Params p{};
-    p.tm_x     = oi16Map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, {(uint64_t)BJ, nr, (uint64_t)CZ}, {(uint64_t)BJ * 2, n2 * 2},
+    p.tm_x     = oi16Map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, {(uint64_t)BJ, nr, planesX}, {(uint64_t)BJ * 2, n2 * 2},
                           {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_z     = oi16Map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, (uint64_t)BJ, nr},
                           {(uint64_t)CZ * 2, (uint64_t)BJ * CZ * 2}, {64, BJ, BI},
@@ -660,7 +661,7 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
   }
   const uint64_t sFast = n * CZ * 2, sSlow = (uint64_t)CZ * 2;
   auto fillBase = [&](OI16Params& p) {
-    p.tm_x     = oi16Map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, {np, np, (uint64_t)CZ}, {np * 2, np * np * 2},
+    p.tm_x     = oi16Map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, {np, np, planesX}, {np * 2, np * np * 2},
                           {64, 1, 64}, CU_TENSOR_MAP_SWIZZLE_128B);
     p.tm_z     = oi16Map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, n, n}, {sFast, sSlow},
                           {64, BJ, BI}, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
@@ -691,7 +692,7 @@ void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* 
 #else
     p.num_tiles = edge_tiles;
 #endif
-    p.tm_xe  = oi16Map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, {np, np, (uint64_t)CZ}, {np * 2, np * np * 2},
+    p.tm_xe  = oi16Map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, prod, {np, np, planesX}, {np * 2, np * np * 2},
                         {16, 4, 64}, CU_TENSOR_MAP_SWIZZLE_NONE);
     p.tm_ze  = oi16Map3(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, pair, {(uint64_t)CZ, n, n}, {sFast, sSlow},
                         {64, 16, 8}, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_128B);
