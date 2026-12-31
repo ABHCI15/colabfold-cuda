@@ -242,6 +242,26 @@ inline void computeStepCondBatch(const Denoiser& d, const float* cndBatch, int B
   if (GEMM_HALF) {
     half* cnhAll = scratch<half>("be2.dn.cnhAll", 4 * streamStride);
     lnToCond4K<half><<<c0Grid, 256, 0, STREAM>>>(cndBatch, cnhAll, T, rows, c0Tab);
+#if LF_BE2_COND_BIAS_FUSE
+    auto runCond = [&](int streamIdx, const std::string& wKey, const std::string& bKey,
+                       float* dst, size_t dstStride, int r, int outC) {
+      const half* x = cnhAll + (size_t)streamIdx * streamStride;
+      const half* w = halfMirror<half>(P(wKey), (size_t)d.layers * outC * Dt);
+      const float* b = Popt(bKey);
+      if (linearBatchPreBias<half>(x, (long long)cnhStride, w, (long long)outC * Dt,
+                                   b, dst, (long long)dstStride, r, Dt, outC, d.layers)) {
+        return;
+      }
+      linearBatchPre<half>(x, (long long)cnhStride, w, (long long)outC * Dt,
+                           dst, (long long)dstStride, r, Dt, outC, d.layers);
+      addBiasBatchRows(dst, b, r, outC, d.layers);
+    };
+    runCond(0, ap + "cond_2/weight", ap + "cond_2/bias", condAAll, condAStride, rows, 6 * Ca);
+    runCond(1, tp + "cond_2/weight", tp + "cond_2/bias", condTAll, condTStride, rowsT, 6 * Dt);
+    runCond(2, cp + "q_coupling_cond_2/weight", cp + "q_coupling_cond_2/bias", cqcAll, cqcStride, rows, 2 * Dc + Ca);
+    runCond(3, cp + "s_coupling_cond_2/weight", cp + "s_coupling_cond_2/bias", cscAll, cscStride, rowsT, 2 * Dc + Dt);
+    return;
+#else
     linearBatchPre<half>(cnhAll + 0 * streamStride, (long long)cnhStride,
                          halfMirror<half>(P(ap + "cond_2/weight"), (size_t)d.layers * (6 * Ca) * Dt),
                          (long long)(6 * Ca) * Dt, condAAll, (long long)condAStride, rows, Dt, 6 * Ca, d.layers);
@@ -254,6 +274,7 @@ inline void computeStepCondBatch(const Denoiser& d, const float* cndBatch, int B
     linearBatchPre<half>(cnhAll + 3 * streamStride, (long long)cnhStride,
                          halfMirror<half>(P(cp + "s_coupling_cond_2/weight"), (size_t)d.layers * (2 * Dc + Dt) * Dt),
                          (long long)(2 * Dc + Dt) * Dt, cscAll, (long long)cscStride, rowsT, Dt, 2 * Dc + Dt, d.layers);
+#endif
   } else {
     float* cnAll = scratch<float>("be2.dn.cnAll", 4 * streamStride);
     lnToCond4K<float><<<c0Grid, 256, 0, STREAM>>>(cndBatch, cnAll, T, rows, c0Tab);
@@ -281,12 +302,21 @@ __global__ void __launch_bounds__(128, 8)
 qInitK(const float* __restrict__ q0, const float* __restrict__ x, const int* __restrict__ mask,
        const float* __restrict__ wR2Q, const float* __restrict__ cond, const float* __restrict__ wC2Q,
        float* __restrict__ q, half* __restrict__ hh0, const float* __restrict__ condA0,
-       const int* __restrict__ mapA, size_t RN, int N, float cIn, float dynGate, bool condPerSample)
+       const int* __restrict__ mapA, size_t RN, int N, float cIn, float dynGate, bool condPerSample,
+       const StepParamsDev* __restrict__ stepP = nullptr, size_t condAStride = 0)
 #if LF_OWN(0)
 {
   size_t row = (size_t)blockIdx.x * 4 + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   if (row >= RN) return;
+#if LF_BE2_SAMPLER_GRAPH
+  if (stepP) {
+    cIn = stepP->cIn;
+    if constexpr (DO_ADALN) { condA0 += (size_t)stepP->stepIdx * condAStride; }
+  }
+#else
+  (void)stepP; (void)condAStride;
+#endif
   int al = (int)(row % (size_t)N);
   int m = __ldg(mask + al);
   float rx = m ? __ldg(x + row * 3 + 0) * cIn : 0.f;
@@ -347,12 +377,21 @@ __global__ void __launch_bounds__(128, 4)
 aInitK(const float* __restrict__ a0, const float* __restrict__ x, const int* __restrict__ mask,
        const int* __restrict__ centre, const float* __restrict__ wR2A,
        float* __restrict__ a, half* __restrict__ thh0, const float* __restrict__ condT0,
-       const int* __restrict__ mapT, size_t RT, int T, int N, float cIn)
+       const int* __restrict__ mapT, size_t RT, int T, int N, float cIn,
+       const StepParamsDev* __restrict__ stepP = nullptr, size_t condTStride = 0)
 #if LF_OWN(0)
 {
   size_t row = (size_t)blockIdx.x * 4 + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   if (row >= RT) return;
+#if LF_BE2_SAMPLER_GRAPH
+  if (stepP) {
+    cIn = stepP->cIn;
+    if constexpr (DO_ADALN) { condT0 += (size_t)stepP->stepIdx * condTStride; }
+  }
+#else
+  (void)stepP; (void)condTStride;
+#endif
   size_t s = row / (size_t)T;
   int il = (int)(row - s * (size_t)T);
   int ca = __ldg(centre + il);
@@ -415,13 +454,23 @@ aInitK(const float* __restrict__ a0, const float* __restrict__ x, const int* __r
 // Layer 15's final gatedAdd fused with f32->f16 conversion for readout's q_to_hidden and s_to_hidden GEMMs.
 __global__ void gatedAddToHalfK(const float* __restrict__ x, const float* __restrict__ h,
                                 const float* __restrict__ gate, half* __restrict__ xh,
-                                size_t rows, int C, int ldg, const int* __restrict__ map)
+                                size_t rows, int C, int ldg, const int* __restrict__ map,
+                                const StepParamsDev* __restrict__ stepP = nullptr, int stepLayer = 0,
+                                size_t gateStride = 0)
 #if LF_OWN(0)
 {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   int c4 = C >> 2, ldg4 = ldg >> 2;
   size_t n4 = rows * (size_t)c4;
   if (t >= n4) return;
+#if LF_BE2_SAMPLER_GRAPH
+  if (stepP) {
+    const size_t lb = (size_t)stepLayer * (size_t)stepP->stepBatch + (size_t)stepP->stepIdx;
+    gate += lb * gateStride;
+  }
+#else
+  (void)stepP; (void)stepLayer; (void)gateStride;
+#endif
   size_t r; int col4;
   if ((c4 & (c4 - 1)) == 0) {
     col4 = (int)(t & (size_t)(c4 - 1));
@@ -450,7 +499,8 @@ readoutTailK(const float* __restrict__ h, const float* __restrict__ ah,
              const int* __restrict__ atomTok, const int* __restrict__ atomPad,
              const float* __restrict__ normW, const float* __restrict__ wOut,
              const float* __restrict__ x, float* __restrict__ den,
-             size_t RN, int N, int T, float skip, float cout)
+             size_t RN, int N, int T, float skip, float cout,
+             const StepParamsDev* __restrict__ stepP = nullptr)
 #if LF_OWN(0)
 {
   constexpr int Hd = 384, K4 = Hd / 4;
@@ -514,6 +564,11 @@ readoutTailK(const float* __restrict__ h, const float* __restrict__ ah,
     oz += __shfl_xor_sync(~0u, oz, o);
   }
   if (lane == 0) {
+#if LF_BE2_SAMPLER_GRAPH
+    if (stepP) { skip = stepP->skip; cout = stepP->cout; }
+#else
+    (void)stepP;
+#endif
     const float* xr = x + row * 3;
     float* dr = den + row * 3;
     dr[0] = skip * __ldg(xr + 0) + cout * ox;
@@ -529,7 +584,7 @@ readoutTailK(const float* __restrict__ h, const float* __restrict__ ah,
 // sample's conditioning frame (propagation's companion, augmented with the state); null takes the featurised
 // coords_cond for every sample
 inline void denoise(const Denoiser& d, const float* x, float sigma, float* den, const float* cond = nullptr,
-                    int samples = 1, const StepCond* preCond = nullptr) {
+                    int samples = 1, const StepCond* preCond = nullptr, const StepParamsDev* stepP = nullptr) {
   const int T = d.T, N = d.N, Ca = 128, Dt = 768;
   if (samples <= 0 || samples > 65535 || d.layers <= 0 || d.layers > 16 || T <= 0 || N < WQ || (N % WQ) != 0 ||
       (size_t)T >= (size_t)INT_MAX / 2 ||
@@ -587,17 +642,17 @@ inline void denoise(const Denoiser& d, const float* x, float sigma, float* den, 
   float* a = scratch<float>("be2.dn.a", RT * Dt);
   const float* condSrc = d.dyn ? (cond ? cond : d.coordsCond) : nullptr;
   const float* wC2Q    = d.dyn ? P(af + "cond_to_q_trans/weight") : nullptr;
-  const float* condA0  = preCond->condAAll + (size_t)preCond->stepIdx * condAStride;
-  const float* condT0  = preCond->condTAll + (size_t)preCond->stepIdx * condTStride;
+  const float* condA0  = stepP ? preCond->condAAll : (preCond->condAAll + (size_t)preCond->stepIdx * condAStride);
+  const float* condT0  = stepP ? preCond->condTAll : (preCond->condTAll + (size_t)preCond->stepIdx * condTStride);
   half* hh0  = GEMM_HALF ? scratch<half>("be2.dn.hh0",  RN * Ca) : nullptr;
   half* thh0 = GEMM_HALF ? scratch<half>("be2.dn.thh0", RT * Dt) : nullptr;
   if (GEMM_HALF) {
     qInitK<true><<<(unsigned)((RN + 3) / 4), 128, 0, STREAM>>>(
         d.q0, x, atomMaskDev, P(af + "r_to_q_trans/weight"), condSrc, wC2Q,
-        q, hh0, condA0, maps.atomTok, RN, N, cIn, d.dynGate, cond != nullptr);
+        q, hh0, condA0, maps.atomTok, RN, N, cIn, d.dynGate, cond != nullptr, stepP, condAStride);
     aInitK<true><<<(unsigned)((RT + 3) / 4), 128, 0, STREAM>>>(
         d.a0, x, atomMaskDev, centreDev, P(SM + "r_token_to_a/weight"),
-        a, thh0, condT0, maps.tok, RT, T, N, cIn);
+        a, thh0, condT0, maps.tok, RT, T, N, cIn, stepP, condTStride);
   } else {
     qInitK<false><<<(unsigned)((RN + 3) / 4), 128, 0, STREAM>>>(
         d.q0, x, atomMaskDev, P(af + "r_to_q_trans/weight"), condSrc, wC2Q,
@@ -619,20 +674,22 @@ inline void denoise(const Denoiser& d, const float* x, float sigma, float* den, 
   for (int l = 0; l < d.layers; ++l) {
     const size_t lb = (size_t)l * preCond->stepBatch + preCond->stepIdx;
     const size_t lbPrev = l > 0 ? ((size_t)(l - 1) * preCond->stepBatch + preCond->stepIdx) : 0;
-    const float* condA = preCond->condAAll + lb * condAStride;
-    const float* condT = preCond->condTAll + lb * condTStride;
-    const float* cqc   = preCond->cqcAll   + lb * cqcStride;
-    const float* csc   = preCond->cscAll   + lb * cscStride;
-    const float* preGateQ = l > 0 ? (preCond->cqcAll + lbPrev * cqcStride + 2 * Dc) : nullptr;
-    const float* preGateA = l > 0 ? (preCond->cscAll + lbPrev * cscStride + 2 * Dc) : nullptr;
+    const float* condA = stepP ? preCond->condAAll : (preCond->condAAll + lb * condAStride);
+    const float* condT = stepP ? preCond->condTAll : (preCond->condTAll + lb * condTStride);
+    const float* cqc   = stepP ? preCond->cqcAll   : (preCond->cqcAll   + lb * cqcStride);
+    const float* csc   = stepP ? preCond->cscAll   : (preCond->cscAll   + lb * cscStride);
+    const float* preGateQ = l > 0 ? (stepP ? (preCond->cqcAll + 2 * Dc) : (preCond->cqcAll + lbPrev * cqcStride + 2 * Dc)) : nullptr;
+    const float* preGateA = l > 0 ? (stepP ? (preCond->cscAll + 2 * Dc) : (preCond->cscAll + lbPrev * cscStride + 2 * Dc)) : nullptr;
     const CondLayer atomL{ap, ab, l, true, 4};
     condLayer(atomL, q, (int)RN, Ca, condA, maps.atomTok, d.wbias + wb * l, N, tAtom,
-              l > 0 ? dq : nullptr, preGateQ, 2 * Dc + Ca, l == 0 ? hh0 : nullptr);
+              l > 0 ? dq : nullptr, preGateQ, 2 * Dc + Ca, l == 0 ? hh0 : nullptr,
+              stepP, condAStride, l > 0 ? cqcStride : 0);
     const float* bias = d.tbias ? d.tbias + tbn * l : tbias;
     if (!d.tbias) tokenBias(d.z, PL(tp + tb + "norm_z/weight", l), PL(tp + tb + "proj_z/weight", l), tbias, T, 256, 16);
     const CondLayer tokL{tp, tb, l, false, 16};
     condLayer(tokL, a, (int)RT, Dt, condT, maps.tok, bias, T, tTok,
-              l > 0 ? da : nullptr, preGateA, 2 * Dc + Dt, l == 0 ? thh0 : nullptr);
+              l > 0 ? da : nullptr, preGateA, 2 * Dc + Dt, l == 0 ? thh0 : nullptr,
+              stepP, condTStride, l > 0 ? cscStride : 0);
     if (GEMM_HALF) {
       // s_to_q = [a broadcast | q]; q_to_s = [q centre | a], fused with post-transition gatedAdd directly into adaLN
       const size_t Rtok = RT + 2 * ((size_t)T + 1);
@@ -642,10 +699,11 @@ inline void denoise(const Denoiser& d, const float* x, float sigma, float* den, 
       adaLnQ2SK<half><<<(unsigned)((Rtok + 3) / 4), 128, 0, STREAM>>>(q, tAtom, condA + 5 * Ca, 6 * Ca, maps.atomTok,
                                                                       a, tTok, condT + 5 * Dt, 6 * Dt, centreDev,
                                                                       qsh, RT, N, T, csc, csc + Dc, 2 * Dc + Dt, maps.tok,
-                                                                      uvb, tokStats, cqc, cqc + Dc, 2 * Dc + Ca);
+                                                                      uvb, tokStats, cqc, cqc + Dc, 2 * Dc + Ca,
+                                                                      stepP, l, condAStride, condTStride, cscStride, cqcStride);
       s2qMixerHalf(a, q, tAtom, condA + 5 * Ca, 6 * Ca, atomTokDev, atomPadDev,
                    dq, RN, N, T, RT, cqc, cqc + Dc, 2 * Dc + Ca, maps.atomTok, cp + "s_to_q_mixer/", l,
-                   uvb, tokStats, maps.canonicalAtomTok);
+                   uvb, tokStats, maps.canonicalAtomTok, stepP, condAStride, cqcStride);
       transitionHalf(nullptr, qsh, da, RT, Dc, cp + "q_to_s_mixer/", l, false, false, 0);
     } else {
       float* sqn = scratch<float>("be2.dn.sqn", RN * Dc); float* qsn = scratch<float>("be2.dn.qsn", RT * Dc);
@@ -660,8 +718,10 @@ inline void denoise(const Denoiser& d, const float* x, float sigma, float* den, 
     }
     if (l + 1 == d.layers) {
       if (qhLast && ahLast) {
-        gatedAddToHalfK<<<blocks((RN * Ca) >> 2), 256, 0, STREAM>>>(q, dq, cqc + 2 * Dc, qhLast, RN, Ca, 2 * Dc + Ca, maps.atomTok);
-        gatedAddToHalfK<<<blocks((RT * Dt) >> 2), 256, 0, STREAM>>>(a, da, csc + 2 * Dc, ahLast, RT, Dt, 2 * Dc + Dt, maps.tok);
+        gatedAddToHalfK<<<blocks((RN * Ca) >> 2), 256, 0, STREAM>>>(q, dq, cqc + 2 * Dc, qhLast, RN, Ca, 2 * Dc + Ca, maps.atomTok,
+                                                                    stepP, l, cqcStride);
+        gatedAddToHalfK<<<blocks((RT * Dt) >> 2), 256, 0, STREAM>>>(a, da, csc + 2 * Dc, ahLast, RT, Dt, 2 * Dc + Dt, maps.tok,
+                                                                    stepP, l, cscStride);
       } else {
         gatedAdd(q, dq, cqc + 2 * Dc, RN, Ca, 2 * Dc + Ca, maps.atomTok);
         gatedAdd(a, da, csc + 2 * Dc, RT, Dt, 2 * Dc + Dt, maps.tok);
@@ -685,7 +745,7 @@ inline void denoise(const Denoiser& d, const float* x, float sigma, float* den, 
   if (Hd == 384) {
     readoutTailK<<<(unsigned)((RN + 7) / 8), 256, 0, STREAM>>>(
         h, ah, atomTokDev, atomPadDev, P(ro + "to_out_0/weight"), P(ro + "to_out_1/weight"),
-        x, den, RN, N, T, skip, cout);
+        x, den, RN, N, T, skip, cout, stepP);
     return;
   }
   tokensToAtoms(ah, h, N, Hd, 0, 1.f, samples, T);
