@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 #ifndef LF_AF2_SP80_NO_CUDA_HEADERS
 #include <cuda_bf16.h>
@@ -136,26 +137,50 @@ struct MetaLayout {
   size_t totalBytes;
 };
 
+inline bool addAlignedBytes(size_t& cur, size_t a, size_t b, size_t c, size_t d, size_t elemBytes) {
+  constexpr size_t kMax = std::numeric_limits<size_t>::max() - 15u;
+  if (a == 0 || b == 0 || c == 0 || d == 0 || elemBytes == 0) return true;
+  if (a > kMax / b) return false;
+  size_t n = a * b;
+  if (n > kMax / c) return false;
+  n *= c;
+  if (n > kMax / d) return false;
+  n *= d;
+  if (n > kMax / elemBytes) return false;
+  const size_t bytes = n * elemBytes;
+  if (bytes > kMax - cur) return false;
+  cur = align16(cur + bytes);
+  return true;
+}
+
 // Shared bias stats [H, NQ_BLK, NK_BLK] live at the front of the buffer (offsets depend only on n, heads)
 // so both internal row slices (SLICE_ROWS = 256) and outer triangleAttentionGrid chunks reuse them intact.
 inline MetaLayout layout(int n, size_t rows, int heads, int nkKeep) {
   MetaLayout m{};
   if (n <= 0 || rows == 0 || heads <= 0 || nkKeep <= 0) return m;
   const size_t sr = (rows < SLICE_ROWS) ? rows : SLICE_ROWS;
-  const size_t G = (sr + RB - 1) / RB;
+  const size_t G = (sr - 1u) / (size_t)RB + 1u;
   const size_t H = (size_t)heads;
-  const size_t nqBlk = (size_t)(n + QB - 1) / QB;
-  const size_t nkBlk = (size_t)(n + BK - 1) / BK;
+  const size_t nqBlk = ((size_t)n - 1u) / (size_t)QB + 1u;
+  const size_t nkBlk = ((size_t)n - 1u) / (size_t)BK + 1u;
   m.sliceRows = sr;
   size_t cur = 0;
-  m.offBlse  = cur; cur = align16(cur + H * nqBlk * nkBlk * sizeof(float));
-  m.offBmean = cur; cur = align16(cur + H * nqBlk * nkBlk * sizeof(float));
-  m.offBpm   = cur; cur = align16(cur + H * nqBlk * nkBlk * sizeof(float));
-  m.offQblk  = cur; cur = align16(cur + G * H * nqBlk * D_HEAD * sizeof(float));
-  m.offQrad  = cur; cur = align16(cur + G * H * nqBlk * sizeof(float));
-  m.offKblk  = cur; cur = align16(cur + G * H * nkBlk * D_HEAD * sizeof(float));
-  m.offKrad  = cur; cur = align16(cur + G * H * nkBlk * sizeof(float));
-  m.offBidx  = cur; cur = align16(cur + G * H * nqBlk * (size_t)nkKeep * sizeof(int32_t));
+  m.offBlse = cur;
+  if (!addAlignedBytes(cur, 1u, H, nqBlk, nkBlk, sizeof(float))) return MetaLayout{};
+  m.offBmean = cur;
+  if (!addAlignedBytes(cur, 1u, H, nqBlk, nkBlk, sizeof(float))) return MetaLayout{};
+  m.offBpm = cur;
+  if (!addAlignedBytes(cur, 1u, H, nqBlk, nkBlk, sizeof(float))) return MetaLayout{};
+  m.offQblk = cur;
+  if (!addAlignedBytes(cur, G, H, nqBlk, (size_t)D_HEAD, sizeof(float))) return MetaLayout{};
+  m.offQrad = cur;
+  if (!addAlignedBytes(cur, G, H, nqBlk, 1u, sizeof(float))) return MetaLayout{};
+  m.offKblk = cur;
+  if (!addAlignedBytes(cur, G, H, nkBlk, (size_t)D_HEAD, sizeof(float))) return MetaLayout{};
+  m.offKrad = cur;
+  if (!addAlignedBytes(cur, G, H, nkBlk, 1u, sizeof(float))) return MetaLayout{};
+  m.offBidx = cur;
+  if (!addAlignedBytes(cur, G, H, nqBlk, (size_t)nkKeep, sizeof(int32_t))) return MetaLayout{};
   m.totalBytes = cur;
   return m;
 }
