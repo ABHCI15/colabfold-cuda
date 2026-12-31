@@ -63,6 +63,12 @@
 #if LF_MOL1_F8L128_VT8_SM12 != 0 && LF_MOL1_F8L128_VT8_SM12 != 1
 #error "LF_MOL1_F8L128_VT8_SM12 must be 0 or 1"
 #endif
+#ifndef LF_MOL1_F8L128_VT8_PAD16_SM12
+#define LF_MOL1_F8L128_VT8_PAD16_SM12 0  // 1: virtual row stride n16=ceil_16(n) for (n&15)!=0 when vt8Out!=nullptr (0 split slots, 0-BYTE)
+#endif
+#if LF_MOL1_F8L128_VT8_PAD16_SM12 != 0 && LF_MOL1_F8L128_VT8_PAD16_SM12 != 1
+#error "LF_MOL1_F8L128_VT8_PAD16_SM12 must be 0 or 1"
+#endif
 namespace mx8g12 {
 #if LF_MOL1_F8L128_SM12
 struct F8Out {
