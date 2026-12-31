@@ -3163,7 +3163,20 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           }
 #endif
           bool live90 = false;
+          bool liveProd80 = false;
           int inputPlanes = 0;      // 0: triInGemm's own count
+#if LF_TRI_LIVE_PROD_SM80
+          if constexpr (CC == 256 || CC == 320 || CC == 384 || CC == 448 || CC == 512) {
+            if (products == K && C == CC && K > 0 && K < C && (K % 64 == 0) &&
+                ccOf() == 80 && bf16Kernels()) {
+              const int rawProd = std::max(1, live::products(pre, C));
+              if (rawProd < K) {
+                products = rawProd;
+                liveProd80 = true;
+              }
+            }
+          }
+#endif
 #if LF_TRI16_LIVE_H90 && defined(LF_AF3_MAIN_TU)
           if constexpr (CC == 320 || CC == 384 || CC == 448) {
             if (C == CC && K < C && PAIR16 && hopperKernels() && tinw90::enabled16() && n >= h90TriMin() && !(np & 7) && products == K) {
@@ -3173,7 +3186,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             }
           }
 #endif
-          const size_t elems = triPlaneElements<__nv_bfloat16>(cs, C, products < K && !live90 ? K : C);
+          const size_t elems = triPlaneElements<__nv_bfloat16>(cs, C, products < K && !live90 && !liveProd80 ? K : C);
           __nv_bfloat16 *ab, *bb, *pb;
           auto reservePlanes = [&](size_t count) {
             ab = scratch<__nv_bfloat16>("tri.abf", count);
@@ -3188,7 +3201,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
           };
           reservePlanes(elems);
           if (products < K && ((uintptr_t)pb & 15)) {
-            products = K; live90 = false; inputPlanes = 0;
+            products = K; live90 = false; liveProd80 = false; inputPlanes = 0;
             if (elems < cs * C) reservePlanes(cs * C);
           }
 #if LF_TRICONTRACT_H16_SM12
@@ -3355,7 +3368,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             // (256 channels on an A100: trii8.cuh's INT8 form - ESMFold2's, 1.37-1.41x of triIn256K from 512 tokens)
             if (CC == 256 && C == 256 && PAIR16 && int8Asked() && smHolds(4, tri8::smem<256>())) {
               const unsigned char* wq = i8Packed(pre + ".tri8", tri8::packedBytes<256>(), [&](unsigned char* d) { tri8::pack<256>(wt, d); });
+#if LF_TRI_LIVE_PROD_SM80
+              tri8::run<P16, __nv_bfloat16, 256>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs, RectMap{}, nullptr, liveProd80 ? ((products + 31) & ~31) : K);
+#else
               tri8::run<P16, __nv_bfloat16, 256>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wq, ab, bb, t2, n, np, cs, RectMap{}, nullptr, K);
+#endif
             } else
             if (!(C == 128 && triInSets(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"), wt, ab, bb, t2, n, np, cs, nullptr)))
 #if LF_PAIRH16_SM86 && defined(LF_AF3_MAIN_TU)
@@ -3423,7 +3440,11 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #if LF_TRI_CHROUTE_Q4 && defined(LF_AF3_MAIN_TU)
           if (!trimul_chroute_q4::tryProduct(pre, outgoing, np, cs, C, products, alpha, ab, bb, pb))
 #endif
+#if LF_TRI_LIVE_PROD_SM80
+            triContractBf16(outgoing, np, cs, products, alpha, ab, bb, pb, false, CUDA_R_16BF, CUDA_R_16BF, liveProd80 ? K : 0);
+#else
             triContractBf16(outgoing, np, cs, products, alpha, ab, bb, pb);
+#endif
 #if LF_TOUTW16_TIN16 && defined(LF_AF3_MAIN_TU)
           if constexpr (CC == 320 || CC == 448) {
             if (outgoing && C == CC && PAIR16 && into(pair) == pair && (np & 7) == 0 && (K & 63) == 0 &&
@@ -3491,7 +3512,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
 #endif
 #if LF_TRIOUT80_COMPACT && LF_TRIOUT80_I8 && LF_TRIOUT80_F16 && !LF_TRI_BEAN80
           if constexpr (CC == 320 || CC == 448) {
-            if (products < K && !live90) {
+            if (products < K && !live90 && !liveProd80) {
               triout80::runCompact<CC>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                        Wh(pre + ".outputProjection"), t2, into(pair), n, np, K, products);
               return;
@@ -3510,8 +3531,13 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             }
           }
           if (!outFused80)
+#if LF_TRI_LIVE_PROD_SM80
+            triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
+                                                  Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, {}, nullptr, true, K, false, liveProd80 ? products : -1);
+#else
             triangleOutRun<CC, WO, __nv_bfloat16>(pb, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"),
                                                   Wh(pre + ".outputProjection"), t2, into(pair), n, np, nullptr, {}, nullptr, true, K);
+#endif
         });
         return;
       }

@@ -941,7 +941,8 @@ inline void triContractTN8(int np, size_t cs, int C, float alpha, const void* a,
 }
 inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha, const void* a,
                             const void* b, void* p, bool planAll = false,
-                            cudaDataType abd = CUDA_R_16BF, cudaDataType cd = CUDA_R_16BF) {
+                            cudaDataType abd = CUDA_R_16BF, cudaDataType cd = CUDA_R_16BF,
+                            int planBatch = 0) {
   // The approximate dispatchers below are bf16-typed; off the bf16 arm they are skipped rather than
   // re-instantiated, and their own cc gates would exclude pre-Ampere anyway.
   const bool bf16ab = (abd == CUDA_R_16BF);
@@ -1010,6 +1011,113 @@ inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha
   }
 #endif
   const float zero = 0.f;
+#if LF_TRI_LIVE_PROD_SM80
+  if (planBatch > C && C > 0 && ccOf() == 80 && !planAll) {
+    // Select the exact cuBLASLt algorithm that stock batch=planBatch (K) picks, then run it
+    // over batch=C (live products) so every live plane is 0-byte bit-exact to stock batch=K.
+    struct Plan80 {
+      cublasLtMatmulDesc_t op;
+      cublasLtMatrixLayout_t l, lp;
+      cublasLtMatmulAlgo_t algo;
+      uint32_t al[4];
+      bool ok;
+    };
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+      (void)cudaGetLastError();
+      dev = -1;
+    }
+    if (dev >= 0) {
+      static LF_TLS cublasLtHandle_t lt80[64] = {};
+      static LF_TLS std::map<std::tuple<int, int, bool, int, int, size_t, int, int>, Plan80> plans80;
+      if (!lt80[dev]) {
+        CaptureRelaxed scope;
+        CB(cublasLtCreate(&lt80[dev]));
+      }
+      const auto key = std::make_tuple(dev, np, outgoing, C, planBatch, cs, (int)abd, (int)cd);
+      auto it = plans80.find(key);
+      if (it == plans80.end()) {
+        CaptureRelaxed scope;
+        Plan80 pl{};
+        const bool win80 = np >= 200 && np <= 352;
+        CB(cublasLtMatmulDescCreate(&pl.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+        cublasOperation_t ta = outgoing ? CUBLAS_OP_T : CUBLAS_OP_N;
+        cublasOperation_t tb = outgoing ? CUBLAS_OP_N : CUBLAS_OP_T;
+        CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
+        CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
+        auto mkLay = [&](int batch, cudaDataType dt) {
+          cublasLtMatrixLayout_t lay;
+          CB(cublasLtMatrixLayoutCreate(&lay, dt, np, np, np));
+          if (batch > 1) {
+            long long stride = (long long)cs;
+            CB(cublasLtMatrixLayoutSetAttribute(lay, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch)));
+            CB(cublasLtMatrixLayoutSetAttribute(lay, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride)));
+          }
+          return lay;
+        };
+        const int qBatch = (!win80 && (double)np * np * np >= oneChannelFrom()) ? 1 : planBatch;
+        cublasLtMatrixLayout_t lq = mkLay(qBatch, abd), lqp = mkLay(qBatch, cd);
+        pl.l = mkLay(C, abd);
+        pl.lp = mkLay(C, cd);
+        cublasLtMatmulPreference_t pref;
+        CB(cublasLtMatmulPreferenceCreate(&pref));
+        size_t ws = 0;
+        CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+        cublasLtMatmulHeuristicResult_t res[32];
+        int got = 0;
+        if (cublasLtMatmulAlgoGetHeuristic(lt80[dev], pl.op, lq, lq, lqp, lqp, pref, 32, res, &got) != CUBLAS_STATUS_SUCCESS)
+          got = 0;
+        CB(cublasLtMatmulPreferenceDestroy(pref));
+        for (int i = 0; i < got && !pl.ok; ++i) {
+          if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize != 0) continue;
+          int tile = 0, splitk = 1;
+          size_t sz = 0;
+          if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) != CUBLAS_STATUS_SUCCESS)
+            continue;
+          if (splitk > 1) continue;
+          if (win80) {
+            if (cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) != CUBLAS_STATUS_SUCCESS ||
+                tile != CUBLASLT_MATMUL_TILE_128x128)
+              continue;
+          }
+          cublasLtMatmulHeuristicResult_t chk{};
+          if (cublasLtMatmulAlgoCheck(lt80[dev], pl.op, pl.l, pl.l, pl.lp, pl.lp, &res[i].algo, &chk) == CUBLAS_STATUS_SUCCESS &&
+              chk.workspaceSize == 0) {
+            pl.algo = res[i].algo;
+            pl.ok = true;
+          }
+        }
+        cublasLtMatrixLayoutDestroy(lq);
+        cublasLtMatrixLayoutDestroy(lqp);
+        if (pl.ok) {
+          const cublasLtMatmulAlgoCapAttributes_t cap[4] = {
+              CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_A_BYTES, CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_B_BYTES,
+              CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_C_BYTES, CUBLASLT_ALGO_CAP_MIN_ALIGNMENT_D_BYTES};
+          size_t sz = 0;
+          for (int i = 0; i < 4; ++i)
+            CB(cublasLtMatmulAlgoCapGetAttribute(&pl.algo, cap[i], &pl.al[i], sizeof(uint32_t), &sz));
+        } else {
+          cublasLtMatrixLayoutDestroy(pl.l);
+          cublasLtMatrixLayoutDestroy(pl.lp);
+          cublasLtMatmulDescDestroy(pl.op);
+          pl.l = nullptr; pl.lp = nullptr; pl.op = nullptr;
+        }
+        it = plans80.emplace(key, pl).first;
+      }
+      const Plan80& pl = it->second;
+      const void* lhs = outgoing ? b : a;
+      const void* rhs = outgoing ? a : b;
+      const auto on = [](const void* ptr, uint32_t al) { return !al || (uintptr_t)ptr % al == 0; };
+      if (pl.ok && on(lhs, pl.al[0]) && on(rhs, pl.al[1]) && on(p, pl.al[2]) && on(p, pl.al[3])) {
+        CB(cublasLtMatmul(lt80[dev], pl.op, &alpha, lhs, pl.l, rhs, pl.l, &zero, p, pl.lp, p, pl.lp,
+                          &pl.algo, nullptr, 0, STREAM));
+        return;
+      }
+    }
+  }
+#else
+  (void)planBatch;
+#endif
   if (bf16TileBig(!outgoing, np, C) || (bf16Tile(np, np, np, np, C) && tri16At(np)) ||
       (LF_BF16_TRI_SM89_MID && np >= 304 && np <= 352 &&
        bf16TileSm89Mid(outgoing ? CUBLAS_OP_T : CUBLAS_OP_N, outgoing ? CUBLAS_OP_N : CUBLAS_OP_T, np, np, np, C, abd, cd).tile)) {
