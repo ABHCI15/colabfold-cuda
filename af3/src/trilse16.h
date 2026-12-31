@@ -14,6 +14,7 @@
 //   LF_TRILSE16             : 1 enables under --approx on sm_70, 0 compiled out (default 0)
 //   LF_TRILSE16_MIN_N       : minimum sequence length N to activate (default 769)
 //   LF_TRILSE16_SKIP_BLOCKS : leading blocks per stack kept dense (default 2)
+//   LF_TRILSE16_SKIP_CONF   : leading confidence.blocks.* kept dense (-1=inherit SKIP_BLOCKS, 0=none)
 //   LF_TRILSE16_DELTA_MILLI : LSE log2 margin delta x1000 (default 8600 -> 8.6; 7500=turbo, 9000=hq)
 //   LF_TRILSE16_TAU_MILLI   : LSE temperature tau x1000 (default 1400 -> 1.4)
 //   LF_TRILSE16_ALPHA_MILLI : key-box half-width weight alpha x1000 (default 350 -> 0.35)
@@ -28,6 +29,12 @@
 #endif
 #ifndef LF_TRILSE16_SKIP_BLOCKS
 #define LF_TRILSE16_SKIP_BLOCKS 2
+#endif
+#ifndef LF_TRILSE16_SKIP_CONF
+#define LF_TRILSE16_SKIP_CONF -1
+#endif
+#if LF_TRILSE16_SKIP_CONF < -1
+#error "LF_TRILSE16_SKIP_CONF must be >= -1"
 #endif
 #ifndef LF_TRILSE16_DELTA_MILLI
 #define LF_TRILSE16_DELTA_MILLI 8600
@@ -98,6 +105,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include "sp_conf.h"
 
 namespace trilse16 {
 
@@ -115,10 +123,16 @@ inline constexpr size_t align16(size_t bytes) { return (bytes + 15u) & ~size_t(1
 // True iff pre names one of the first LF_TRILSE16_SKIP_BLOCKS blocks of its stack
 // ("trunk.pairformerBlocks.<k>.", "trunk.msaBlocks.<k>.", ".blocks.<k>.").
 inline bool isEarlyBlock(const char* pre) {
+  if (!pre) return false;
+#if LF_TRILSE16_SKIP_CONF >= 0
+  int confBlk = -1;
+  if (sp_conf::isConfidenceBlockPrefix(pre, &confBlk)) {
+    return confBlk < LF_TRILSE16_SKIP_CONF;
+  }
+#endif
   if constexpr (LF_TRILSE16_SKIP_BLOCKS <= 0) {
     return false;
   }
-  if (!pre) return false;
   const char* p = std::strstr(pre, "locks.");
   if (!p) return false;
   p += 6;
