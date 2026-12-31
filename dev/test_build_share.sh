@@ -66,6 +66,9 @@ if [ -n "$src" ]; then
   if [[ $all == *" -DLF_BUILD_NO_FG2R64_ADA=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/nofg64"; fi
   if [[ $all == *" -DLF_BUILD_NO_SM86=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/no86"; fi
   if [[ $all == *" -DLF_AF2_ONLY=1 "* ]]; then echo "$(basename "$src" .cu)" >> "$dir/only"; fi
+  if [[ $all == *" -DLF_AF3_HEADS_SPLIT=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/heads_split"; fi
+  if [[ $all == *" -DLF_KSHARD_HALF=1 "* ]]; then echo "$port $(basename "$src" .cu) h1" >> "$dir/halves"; fi
+  if [[ $all == *" -DLF_KSHARD_HALF=2 "* ]]; then echo "$port $(basename "$src" .cu) h2" >> "$dir/halves"; fi
   if [ -f "$dir/fail" ] && [ "$port $(basename "$src" .cu)" = "$(cat "$dir/fail")" ]; then exit 1; fi
 fi
 [ -z "$out" ] || { echo "$port" > "$out"; chmod +x "$out"; }
@@ -300,5 +303,43 @@ shard_retry() {
     if [ "$scenario" = missing ]; then grep -q 'kshard2: 2 missing forms' "$r/out"; fi
   done
 }
-pids=(); for t in both alone failing options targets shard_retry; do $t & pids+=($!); done
+wide_mode() {
+  local r test_archs
+  r="$(sandbox wide)"
+  mkdir -p "$r/dev" "$r/af3/src/kshard_forms"
+  cp "$here/dev/host_cut.py" "$r/dev/"
+  echo '// heads_driver_tu' > "$r/af3/src/heads_driver_tu.cu"
+  for n in 1 2; do
+    printf '#if LF_KSHARD_EXPLICIT\n#include "kshard_forms/%s.inc"\n#endif\n' "$n" > "$r/af3/src/kshard${n}_tu.cu"
+    printf 'template __global__ void k%s<1>();\ntemplate __global__ void k%s<2>();\n' "$n" "$n" > "$r/af3/src/kshard_forms/$n.inc"
+  done
+  # 16 jobs on sm_80: auto-wide stays OFF
+  : > "$r/bin/heads_split"; : > "$r/bin/halves"
+  test_archs="80"
+  run "$r" --jobs=16 af3
+  [ ! -s "$r/bin/heads_split" ] || { echo "FAIL: wide enabled at 16 jobs" >&2; exit 1; }
+  [ ! -s "$r/bin/halves" ] || { echo "FAIL: halves enabled at 16 jobs" >&2; exit 1; }
+  want "16 jobs omits heads" "$(grep -c ' heads_driver_tu$' "$r/bin/calls" || true)" 0
+  # 20 jobs on sm_80: auto-wide turns ON (heads_driver_tu + kshard1..6 halved)
+  : > "$r/bin/heads_split"; : > "$r/bin/halves"
+  run "$r" --jobs=20 af3
+  want "20 jobs heads_split" "$(cat "$r/bin/heads_split")" "af3 af3"
+  want "20 jobs compiles heads" "$(grep -c ' heads_driver_tu$' "$r/bin/calls")" 1
+  want "20 jobs halves" "$(sort "$r/bin/halves" | paste -sd';')" "af3 kshard1_tu h1;af3 kshard1_tu h2;af3 kshard2_tu h1;af3 kshard2_tu h2"
+  # 24 jobs on sm_90a: auto-wide stays OFF (Hopper target)
+  : > "$r/bin/heads_split"; : > "$r/bin/halves"
+  test_archs="90a"
+  run "$r" --jobs=24 af3
+  [ ! -s "$r/bin/heads_split" ] || { echo "FAIL: wide enabled on sm_90a" >&2; exit 1; }
+  [ ! -s "$r/bin/halves" ] || { echo "FAIL: halves enabled on sm_90a" >&2; exit 1; }
+  # LF_BUILD_WIDE=1 override at 8 jobs; LF_BUILD_WIDE=0 override at 24 jobs on sm_80
+  : > "$r/bin/heads_split"; : > "$r/bin/halves"
+  test_archs="80"
+  LF_BUILD_WIDE=1 run "$r" --jobs=8 af3
+  want "override=1 halves" "$(sort "$r/bin/halves" | paste -sd';')" "af3 kshard1_tu h1;af3 kshard1_tu h2;af3 kshard2_tu h1;af3 kshard2_tu h2"
+  : > "$r/bin/heads_split"; : > "$r/bin/halves"
+  LF_BUILD_WIDE=0 run "$r" --jobs=24 af3
+  [ ! -s "$r/bin/heads_split" ] && [ ! -s "$r/bin/halves" ]
+}
+pids=(); for t in both alone failing options targets shard_retry wide_mode; do $t & pids+=($!); done
 ok=0; for p in "${pids[@]}"; do wait "$p" || ok=1; done; [ $ok = 0 ] && echo "PASS test_build_share"

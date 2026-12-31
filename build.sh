@@ -237,7 +237,7 @@ fi
 # written by the next, and two checkouts building at once shared one log)
 marker="$here/build.pid" log="$here/build.log"
 job_dir="$(mktemp -d "$here/.jobs.XXXXXXXX")" || exit 1
-kcut="" kcut_done="" dcut="" dcut_done=""      # (host-cut copy for kernel parts; device-cut copy for empty-device drivers)
+kcut="" kcut_done="" kcut_w="" kcut_w_done="" dcut="" dcut_done=""      # (host-cut copies for kernel parts; device-cut copy for empty-device drivers)
 echo $$ > "$marker"
 # (LocalFold's Colab worker still waits on the old name; best effort, and another user's file there is left alone)
 oldmarker=/tmp/localfold-cuda-build
@@ -329,6 +329,11 @@ else
   [[ $job_limit =~ ^[1-9][0-9]*$ ]] || job_limit=1
   job_mib="$(build_memory_mib /proc)" || exit 1
 fi
+wide_override="${LF_BUILD_WIDE-}"
+case "$wide_override" in
+  ""|0|1) ;;
+  *) echo "LF_BUILD_WIDE must be 0 or 1" >&2; exit 1 ;;
+esac
 : > "$log"
 pids=()
 # every file a port's sources reach through #include "...", followed header by header (a quoted include is resolved
@@ -681,13 +686,15 @@ compile_obj() {
 # Save only successful short commands, with their argument boundaries, per port and invocation.
 # Retry with the original headers in the same slot on compile failure, or a new slot after linking.
 full_shard() {
-  local why="$1" name="${3##*/}" arg
+  local why="$1" name="${3##*/}" part="${3##*/kshard}" arg
+  part="${part%_tu.cu}"
   shift
   local -a args=()
   for arg in "$@"; do
-    case "$arg" in -DLF_KSHARD_EXPLICIT|-DLF_KSHARD_EXPLICIT=*) ;; *) args+=("$arg") ;; esac
+    case "$arg" in -DLF_KSHARD_EXPLICIT|-DLF_KSHARD_EXPLICIT=*|-DLF_KSHARD_HALF|-DLF_KSHARD_HALF=*) ;; *) args+=("$arg") ;; esac
   done
   compile_obj "${args[@]}" -DLF_KSHARD_EXPLICIT=0 || return 1
+  [ ! -d "${retry_dir-}/full" ] || : > "$retry_dir/full/$part"
   echo "$port ${name%_tu.cu}: $why, compiled the full way (dev/gen_kshard_forms.py updates the list)" | tee -a "$log" >&8
 }
 # Empty-device host drivers compile from the device-cut copy (dev/device_cut.py) in incremental/fastcc builds.
@@ -707,12 +714,34 @@ cut_driver() {
 # (the short form is compiled from the copy without host bodies, dev/host_cut.py; the full form from the sources themselves)
 listed_shard() {
   local compiler_failed="" part="${2##*/kshard}"
-  if compile_obj "$1" "$kcut/${2#"$here"/}" "${@:3}" -DLF_KSHARD_EXPLICIT=1; then
+  if compile_obj "$1" "$port_kcut/${2#"$here"/}" "${@:3}" -DLF_KSHARD_EXPLICIT=1; then
     printf '%s\0' "$full_mib" "$@" > "$retry_dir/${part%_tu.cu}"
   elif [ -n "$compiler_failed" ]; then
     # (the full form needs more memory: tell the queue)
     mv -f -- "$worker_ticket" "$job_dir/$BASHPID.$full_mib" 2>/dev/null && worker_ticket="$job_dir/$BASHPID.$full_mib"
     full_shard "short compile failed" "$@"
+  else
+    return 1
+  fi
+}
+listed_shard_half() {
+  local compiler_failed="" full_obj="$1" obj="$2" src="$3" part="${3##*/kshard}" arg
+  shift 3
+  part="${part%_tu.cu}"
+  local -a full_args=()
+  for arg in "$@"; do
+    case "$arg" in -DLF_KSHARD_HALF|-DLF_KSHARD_HALF=*) ;; *) full_args+=("$arg") ;; esac
+  done
+  if compile_obj "$obj" "$port_kcut/${src#"$here"/}" "$@" -DLF_KSHARD_EXPLICIT=1; then
+    printf '%s\0' "$full_mib" "$full_obj" "$src" "${full_args[@]}" > "$retry_dir/lock/$part.tmp.$BASHPID" &&
+      mv -f -- "$retry_dir/lock/$part.tmp.$BASHPID" "$retry_dir/$part"
+  elif [ -n "$compiler_failed" ]; then
+    {
+      flock -x 7 || return 1
+      [ ! -f "$retry_dir/full/$part" ] || return 0
+      mv -f -- "$worker_ticket" "$job_dir/$BASHPID.$full_mib" 2>/dev/null && worker_ticket="$job_dir/$BASHPID.$full_mib"
+      full_shard "short compile failed" "$full_obj" "$src" "${full_args[@]}" || return 1
+    } 7>"$retry_dir/lock/$part"
   else
     return 1
   fi
@@ -743,6 +772,7 @@ retry_shards() {
   done < "$retry_dir/missing"
   for f in "${saved[@]}"; do
     part="${f##*/}"
+    [ ! -f "$retry_dir/full/$part" ] || continue
     if [ -n "$unknown" ]; then
       why="a symbol no list names"
     elif [ -n "${count[$part]-}" ]; then
@@ -773,12 +803,25 @@ link_once() {
         { echo "Dependencies changed before linking $port, please rebuild" >> "$log"; return 1; }
     fi
   fi
+  local -a link_objs=()
+  local o pnum
+  for o in ${objs[@]+"${objs[@]}"}; do
+    case "$o" in
+      *.kshard[0-9]*_tu.h1.o)
+        pnum="${o##*.kshard}"; pnum="${pnum%_tu.h1.o}"
+        if [ -f "$retry_dir/full/$pnum" ]; then link_objs+=("${o%.h1.o}.o"); else link_objs+=("$o"); fi ;;
+      *.kshard[0-9]*_tu.h2.o)
+        pnum="${o##*.kshard}"; pnum="${pnum%_tu.h2.o}"
+        [ -f "$retry_dir/full/$pnum" ] || link_objs+=("$o") ;;
+      *) link_objs+=("$o") ;;
+    esac
+  done
   if [ ${#cuda_link_libs[@]} -gt 0 ]; then
-    run_build_job 1024 g++ -Wl,--start-group "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} \
+    run_build_job 1024 g++ -Wl,--start-group "$out.o" ${link_objs[@]+"${link_objs[@]}"} ${link[@]+"${link[@]}"} \
       "${cuda_link_libs[@]}" -lcublas -lcublasLt -lcudart_static -lrt -lpthread -ldl -Wl,--end-group \
       ${rpath[@]+"${rpath[@]}"} -o "$out.building"
   else
-    run_build_job 1024 nvcc ${archflags/--threads 0/} "$out.o" ${objs[@]+"${objs[@]}"} ${link[@]+"${link[@]}"} -lcublas -lcublasLt -ldl ${rpath[@]+"${rpath[@]}"} -o "$out.building"
+    run_build_job 1024 nvcc ${archflags/--threads 0/} "$out.o" ${link_objs[@]+"${link_objs[@]}"} ${link[@]+"${link[@]}"} -lcublas -lcublasLt -ldl ${rpath[@]+"${rpath[@]}"} -o "$out.building"
   fi
 }
 link_port() {
@@ -887,6 +930,14 @@ for port in "${ports[@]}"; do
       esac
       ;;
   esac
+  wide_af3=""
+  if [ "$port" = af3 ]; then
+    if [ "$wide_override" = 1 ]; then
+      wide_af3=1
+    elif [ -z "$wide_override" ] && [ -n "$omit_h90_attn" ] && (( job_limit >= 20 && job_mib >= 28672 )); then
+      wide_af3=1
+    fi
+  fi
   af2_only=""; af2_only_flag=()
   if [ "$port" = af2 ] && [ -z "$share_pair" ]; then
     af2_only=1; has_af2_only=""
@@ -940,6 +991,7 @@ for port in "${ports[@]}"; do
   if [ "${CFW_KERNELS:-0}" = 1 ] && [ -n "${CFW_KEYBASE:-}" ]; then stamp+=" cfw-kernels"; fi
   # Keep standalone LF_AF2_ONLY binaries distinct from joint af3+af2 binaries in the ready check.
   [ -z "$af2_only" ] || stamp+=" af2only-shards"
+  [ -z "$wide_af3" ] || stamp+=" wide-af3"
   [ ${#target_defs[@]} -eq 0 ] || stamp+=" ${target_defs[*]}"
   # A header found via -I or CPATH can change outside the quoted-include walk above.
   # An incremental binary must not satisfy a subsequent ordinary build's ready check.
@@ -990,6 +1042,8 @@ for port in "${ports[@]}"; do
       # Match individual filenames. A new split must first cover any extra
       # host references in the driver, as in af3/src/h90_api.h.
       case "$port:${x##*/}" in
+        af3:heads_driver_tu.cu)
+          [ -n "$wide_af3" ] || continue ;;
         af[23]:flash90_4x4_8_tu.cu|af[23]:flash90_4x4_8_hot_tu.cu) ;;      # (the hot unit holds the Blackwell selector itself)
         af[23]:flash90_4x4_8_l[0-9]*_tu.cu|af[23]:flash90_4x4_8_e0_tu.cu|\
         af[23]:flash90_4x4_16_tu.cu|af[23]:flash90_4x4_16_hot_tu.cu|\
@@ -1042,7 +1096,7 @@ for port in "${ports[@]}"; do
       case "$port:$(basename "$x")" in
         af3:kshard[789]_tu.cu) heavy+=("$x") ;;
         *:kshard*_tu.cu) shards+=("$x") ;;
-        *:trunk_driver_tu.cu|*:pair_driver_tu.cu) heavy=("$x" ${heavy[@]+"${heavy[@]}"}) ;;
+        *:trunk_driver_tu.cu|*:pair_driver_tu.cu|*:heads_driver_tu.cu) heavy=("$x" ${heavy[@]+"${heavy[@]}"}) ;;
         *:ofold_driver_tu.cu|*:diffusion_driver_tu.cu) heavy+=("$x") ;;
         *:flash90_4x4_8_hot_tu.cu|*:flash90_4x4_16_hot_tu.cu) med+=("$x") ;;
         *:flash90_4x4_8*_tu.cu|*:flash90_4x4_16*_tu.cu|*:flash90_long.cu|*:flash90_long_*_tu.cu) heavy+=("$x") ;;
@@ -1057,12 +1111,26 @@ for port in "${ports[@]}"; do
   # The parts of a driver (af3/src/kshard.h) name their kernels in src/kshard_forms, so they need none of the host code of their headers:
   # one copy of the sources without it for all ports. Without python3, and before sm_80 (whose device pass skips launches the host pass
   # compiles), a part is compiled the full way.
-  if [ -n "$use_cut" ] && [ -z "$kcut_done" ]; then
-    kcut_done=1
-    case " $archflags ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in *sm_7[0-9]*|*"LF_KSHARD_EXPLICIT=0 "*) ;; *)
-      kcut="$job_dir/cut"; [ -z "$incremental" ] || kcut="$here/.kcut/v1"      # (its paths stand in the kept objects' lists of dependencies)
-      python3 "$here/dev/host_cut.py" "$here" "$kcut" >> "$log" 2>&1 || { echo "no short kernel parts (dev/host_cut.py)" >> "$log"; kcut=""; } ;;
+  if [ -n "$use_cut" ]; then
+    case " $archflags ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in *sm_7[0-9]*|*"LF_KSHARD_EXPLICIT=0 "*) port_kcut="" ;; *)
+      if [ -n "$wide_af3" ]; then
+        if [ -z "$kcut_w_done" ]; then
+          kcut_w_done=1
+          kcut_w="$job_dir/cut_w"; [ -z "$incremental" ] || kcut_w="$here/.kcut/v1w"
+          python3 "$here/dev/host_cut.py" --half-forms "$here" "$kcut_w" >> "$log" 2>&1 || { echo "no short kernel parts (dev/host_cut.py)" >> "$log"; kcut_w=""; }
+        fi
+        port_kcut="$kcut_w"
+      else
+        if [ -z "$kcut_done" ]; then
+          kcut_done=1
+          kcut="$job_dir/cut"; [ -z "$incremental" ] || kcut="$here/.kcut/v1"      # (its paths stand in the kept objects' lists of dependencies)
+          python3 "$here/dev/host_cut.py" "$here" "$kcut" >> "$log" 2>&1 || { echo "no short kernel parts (dev/host_cut.py)" >> "$log"; kcut=""; }
+        fi
+        port_kcut="$kcut"
+      fi ;;
     esac
+  else
+    port_kcut=""
   fi
   if [ -n "$use_dcut" ] && [ -z "$dcut_done" ]; then
     dcut_done=1
@@ -1080,7 +1148,12 @@ for port in "${ports[@]}"; do
     # then drops the host functions nothing in a shard calls. At -O0 it compiled them all, 56 s for 21 and 48 MB for 10.
     # Cards before sm_80 stay at -O0: their device pass skips launches the host pass compiles, LF_REG_STAGES in af3/src/flash.cuh, and the driver
     # then asks for launchers of kernels that have no code there, which -O1 drops.)
-    case "$x" in */kshard*_tu.cu) shard_objs+=("$out.$(basename "$x" .cu).o") ;; *) objs+=("$out.$(basename "$x" .cu).o") ;; esac
+    pnum="${x##*/kshard}"; pnum="${pnum%_tu.cu}"
+    if [ -n "$wide_af3" ] && [ -n "$use_cut" ] && [ -n "$port_kcut" ] && [[ "$x" == */kshard[1-6]_tu.cu ]] && grep -q LF_KSHARD_EXPLICIT "$x" && grep -q LF_KSHARD_HALF "$port_kcut/$port/src/kshard_forms/$pnum.inc" 2>/dev/null; then
+      shard_objs+=("$out.$(basename "$x" .cu).h1.o" "$out.$(basename "$x" .cu).h2.o")
+    else
+      case "$x" in */kshard*_tu.cu) shard_objs+=("$out.$(basename "$x" .cu).o") ;; *) objs+=("$out.$(basename "$x" .cu).o") ;; esac
+    fi
   done
   objs+=(${shard_objs[@]+"${shard_objs[@]}"})
   # Keep the link order above. On Hopper these long compiles were starting
@@ -1089,7 +1162,7 @@ for port in "${ports[@]}"; do
     first=(); long_h90=(); med_h90=(); remaining=()
     for x in "${others[@]}"; do
       case "$port:${x##*/}" in
-        *:kshard*_tu.cu|*:ofold_driver_tu.cu|*:diffusion_driver_tu.cu|*:trunk_driver_tu.cu|*:pair_driver_tu.cu|*:flash90_d1664_tu.cu)
+        *:kshard*_tu.cu|*:ofold_driver_tu.cu|*:diffusion_driver_tu.cu|*:trunk_driver_tu.cu|*:pair_driver_tu.cu|*:heads_driver_tu.cu|*:flash90_d1664_tu.cu)
           first+=("$x") ;;
         *:flash90_4x4_8_l*_e1_tu.cu|\
         af3:tok90_e8_tu.cu|af3:tok90_vt8_tu.cu|af3:tok90_hot_vt8_tu.cu|*:tout90_tu.cu|*:tout90_hot_tu.cu|\
@@ -1118,7 +1191,7 @@ for port in "${ports[@]}"; do
       fi
       exec 8>&2
       retry_dir="$job_dir/$port"
-      mkdir -p "$retry_dir" || exit 1
+      mkdir -p "$retry_dir/full" "$retry_dir/lock" || exit 1
       subpids=()
       driver_mib=4608
       # (a driver with parts has an empty device pass)
@@ -1131,13 +1204,14 @@ for port in "${ports[@]}"; do
             driver_how=cut_driver; driver_src="$here/$port/src/$port.cu"
           fi ;;
       esac
+      wide_driver_def=(); [ -z "$wide_af3" ] || wide_driver_def=(-DLF_AF3_HEADS_SPLIT=1)
       start_build_job "$driver_mib" "$driver_how" "$out.o" "$driver_src" $prio nvcc -O1 -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} ${stub[@]+"${stub[@]}"} \
         --default-stream per-thread $fast ${cupti[@]+"${cupti[@]}"} \
-        ${target_defs[@]+"${target_defs[@]}"} ${af2_only_flag[@]+"${af2_only_flag[@]}"} ${defines[@]+"${defines[@]}"} >> "$log" 2>&1 || { wait; exit 1; }
+        ${target_defs[@]+"${target_defs[@]}"} ${af2_only_flag[@]+"${af2_only_flag[@]}"} ${wide_driver_def[@]+"${wide_driver_def[@]}"} ${defines[@]+"${defines[@]}"} >> "$log" 2>&1 || { wait; exit 1; }
       subpids+=("$build_pid")
       for x in ${others[@]+"${others[@]}"}; do
         case "${x##*/}" in
-          diffusion_driver_tu.cu|trunk_driver_tu.cu|pair_driver_tu.cu) unit_mib=2048 ;;
+          diffusion_driver_tu.cu|trunk_driver_tu.cu|pair_driver_tu.cu|heads_driver_tu.cu) unit_mib=2048 ;;
           ofold_driver_tu.cu) unit_mib=1536 ;;
           kshard*_tu.cu)
             unit_mib=4608; case "$port" in ef2|msap) unit_mib=7168 ;; rfd4p) unit_mib=5632 ;; esac ;;
@@ -1147,16 +1221,24 @@ for port in "${ports[@]}"; do
         esac
         inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax")
         # (their shared state a thread's own, as cf-af2 has it for --multi: af2.cu's LF_TLS)
-        opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local ${af2_only_flag[@]+"${af2_only_flag[@]}"}) ;; *:*/kshard*_tu.cu) inc=(${gstub[@]+"${gstub[@]}"} ${af2_only_flag[@]+"${af2_only_flag[@]}"}); case "$archflags" in *sm_7[0-9]*) opt=-O0 ;; esac ;; af3:*/diffusion_driver_tu.cu|af3:*/trunk_driver_tu.cu|af3:*/pair_driver_tu.cu|af3:*/ofold_driver_tu.cu) inc=(${gstub[@]+"${gstub[@]}"}) ;; esac
+        opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local ${af2_only_flag[@]+"${af2_only_flag[@]}"}) ;; *:*/kshard*_tu.cu) inc=(${gstub[@]+"${gstub[@]}"} ${af2_only_flag[@]+"${af2_only_flag[@]}"}); case "$archflags" in *sm_7[0-9]*) opt=-O0 ;; esac ;; af3:*/diffusion_driver_tu.cu|af3:*/trunk_driver_tu.cu|af3:*/pair_driver_tu.cu|af3:*/heads_driver_tu.cu|af3:*/ofold_driver_tu.cu) inc=(${gstub[@]+"${gstub[@]}"}) ;; esac
         cmd=($prio nvcc $opt -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --default-stream per-thread $fast
           ${cupti[@]+"${cupti[@]}"} ${target_defs[@]+"${target_defs[@]}"} ${defines[@]+"${defines[@]}"})
         if [ -n "$omit_h90_attn" ] && [ "${x##*/}" = flash90_4x4_8_tu.cu ]; then
           cmd+=(-DLF_BUILD_NO_FL90_TAILS=1)
         fi
         obj="$out.$(basename "$x" .cu).o"; how=compile_obj
-        if [ -n "$use_cut" ] && [ -n "$kcut" ] && [[ "$x" == */kshard[0-9]*_tu.cu ]] && grep -q LF_KSHARD_EXPLICIT "$x"; then
+        pnum="${x##*/kshard}"; pnum="${pnum%_tu.cu}"
+        if [ -n "$wide_af3" ] && [ -n "$use_cut" ] && [ -n "$port_kcut" ] && [[ "$x" == */kshard[1-6]_tu.cu ]] && grep -q LF_KSHARD_EXPLICIT "$x" && grep -q LF_KSHARD_HALF "$port_kcut/$port/src/kshard_forms/$pnum.inc" 2>/dev/null; then
+          full_mib=$unit_mib
+          start_build_job 2048 listed_shard_half "$obj" "${obj%.o}.h1.o" "$x" "${cmd[@]}" ${inc[@]+"${inc[@]}"} -DLF_KSHARD_HALF=1 >> "$log" 2>&1 || { wait; exit 1; }
+          subpids+=("$build_pid")
+          start_build_job 2048 listed_shard_half "$obj" "${obj%.o}.h2.o" "$x" "${cmd[@]}" ${inc[@]+"${inc[@]}"} -DLF_KSHARD_HALF=2 >> "$log" 2>&1 || { wait; exit 1; }
+          subpids+=("$build_pid")
+          continue
+        elif [ -n "$use_cut" ] && [ -n "$port_kcut" ] && [[ "$x" == */kshard[0-9]*_tu.cu ]] && grep -q LF_KSHARD_EXPLICIT "$x"; then
           how=listed_shard full_mib=$unit_mib unit_mib=2816
-        elif [ -n "$use_dcut" ] && [ -n "$dcut" ] && [[ "$port:${x##*/}" == af3:trunk_driver_tu.cu || "$port:${x##*/}" == af3:pair_driver_tu.cu || "$port:${x##*/}" == af3:diffusion_driver_tu.cu ]]; then
+        elif [ -n "$use_dcut" ] && [ -n "$dcut" ] && [[ "$port:${x##*/}" == af3:trunk_driver_tu.cu || "$port:${x##*/}" == af3:pair_driver_tu.cu || "$port:${x##*/}" == af3:heads_driver_tu.cu || "$port:${x##*/}" == af3:diffusion_driver_tu.cu ]]; then
           how=cut_driver
         fi
         if [ -n "$share_key" ] && [ "$share_key" = "$unit_key" ] && [[ $x == "$here"/af3/src/flash90*.cu ]]; then

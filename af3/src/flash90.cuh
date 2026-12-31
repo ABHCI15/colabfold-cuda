@@ -806,7 +806,7 @@ static inline bool shortTail(int sms) {
 #if defined(LF_FLASH90_TU)
 [[noreturn]] void failLong4xDomain(const char* name, int n, int rows, int heads);
 #elif defined(LF_FLASH90_LINKED)
-#if LF_OWN(0)
+#if LF_OWN(0) && LF_KSHARD_HALF1
 [[noreturn]] void failLong4xDomain(const char* name, int n, int rows, int heads) {
   const std::string msg = std::string("flash90: ") + name + " item-index domain overflow (n=" +
                           std::to_string(n) + ", rows=" + std::to_string(rows) + ", heads=" + std::to_string(heads) + ")";
@@ -825,7 +825,7 @@ static inline bool shortTail(int sms) {
 #if defined(LF_FLASH90_TU)
 [[noreturn]] void failSp128Launch(cudaError_t err, const char* stage);
 #elif defined(LF_FLASH90_LINKED)
-#if LF_OWN(0)
+#if LF_OWN(0) && LF_KSHARD_HALF1
 [[noreturn]] void failSp128Launch(cudaError_t err, const char* stage) {
   if (cudaPeekAtLastError() == err) (void)cudaGetLastError();
   lfFailJob(std::string("flash90 sp128: ") + (stage ? stage : "launch") + " failed: " + cudaGetErrorString(err));

@@ -2619,7 +2619,7 @@ inline void unparkFromHost(float*& dev, size_t bytes) {
 }
 #include <cuda_fp8.h>
 // The kernels below hold no code: the host reads their attributes. One of each per file, or one for a driver whose files share it (kshard.h).
-#if defined(LF_ZERO_PART) && LF_KSHARD == LF_ZERO_PART
+#if defined(LF_ZERO_PART) && LF_KSHARD == LF_ZERO_PART && (!defined(LF_KSHARD_HALF) || LF_KSHARD_HALF == 1)
 #define LF_PROBE_FN __global__
 #define LF_PROBE_BODY {}
 #elif defined(LF_ZERO_PART)

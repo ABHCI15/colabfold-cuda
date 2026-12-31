@@ -150,6 +150,44 @@ class CutTests(unittest.TestCase):
         )
         self.assertEqual(dev, self.cut(dev))
 
+    def test_half_guard_and_forms(self):
+        src = (
+            '__global__ void plainK(int n)\n#if LF_OWN(0)\n{ int x = n; }\n#else\n;\n#endif\n'
+            'template <int T> __global__ void tmplK(int n) { int x = T + n; }\n'
+            'static __global__ void touchK() {}\n'
+        )
+        out = host_cut.cut(src, {'__global__', '__device__'}, half_guard=True)
+        self.assertIn('#if !defined(LF_KSHARD_HALF) || LF_KSHARD_HALF == 1\n{ int x = n; }\n#else\n;\n#endif', out)
+        self.assertNotIn('LF_KSHARD_HALF == 1\n{ int x = T + n; }', out)
+        self.assertNotIn('LF_KSHARD_HALF == 1\n{}', out)
+        inc = '// header\n' + ''.join(f'template __global__ void k<{i}>();\n' for i in range(5))
+        s2 = host_cut.split_kshard_forms(inc, 2)
+        self.assertIn('#if !defined(LF_KSHARD_HALF)\n' + inc.rstrip('\n') + '\n#elif LF_KSHARD_HALF == 1', s2)
+        self.assertIn('#elif LF_KSHARD_HALF == 2', s2)
+        # Partition is disjoint and covers every form (1 in unhalved branch + 1 in h1/h2).
+        for i in range(5):
+            self.assertEqual(s2.count(f'void k<{i}>();'), 2)
+        # Guarded lists with #if directives must not be halved.
+        guarded = '// header\n#if FLAG\ntemplate __global__ void k<0>();\n#endif\ntemplate __global__ void k<1>();\n'
+        self.assertEqual(host_cut.split_kshard_forms(guarded, 2), guarded)
+
+    def test_cut_after_conditional_open_paren(self):
+        src = (
+            '__global__ void\n'
+            '#if OPT\n'
+            'kern(int a,\n'
+            '#else\n'
+            'kern(float a,\n'
+            '#endif\n'
+            '     int b) { int x = b; }\n'
+            'inline void hostAfter() {\n'
+            '  call(1);\n'
+            '}\n'
+        )
+        out = self.cut(src)
+        self.assertIn('int x = b;', out)
+        self.assertNotIn('call(1)', out)
+
 
 if __name__ == '__main__':
     unittest.main()

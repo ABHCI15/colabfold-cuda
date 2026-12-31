@@ -70,7 +70,12 @@
 #else
 #define LF_OWN_DIFF 1
 #endif
-#if LF_OWN(0)
+#if defined(LF_KSHARD_HALF) && LF_KSHARD_HALF == 2
+#define LF_KSHARD_HALF1 0
+#else
+#define LF_KSHARD_HALF1 1
+#endif
+#if LF_OWN(0) && LF_KSHARD_HALF1
 #define LF_PROBE {}   // (an empty kernel's body)
 #else
 #define LF_PROBE ;
@@ -94,11 +99,27 @@ inline void lfShardLoadAll() {
   lfShardLoad<1>(); lfShardLoad<2>(); lfShardLoad<3>(); lfShardLoad<4>(); lfShardLoad<5>();
 }
 #if LF_KSHARD > 0 && !(defined(LF_DIFF_OWNER) && LF_DIFF_OWNER)
+#if defined(LF_KSHARD_HALF) && LF_KSHARD_HALF == 2
+static __global__ void kshardTouchH2K() {}
+template <int N> void lfShardLoadH2();
+template <> void lfShardLoadH2<LF_KSHARD>() {
+  cudaFuncAttributes a;
+  if (cudaFuncGetAttributes(&a, kshardTouchH2K) != cudaSuccess) (void)cudaGetLastError();
+}
+#else
+#if defined(LF_KSHARD_HALF) && LF_KSHARD_HALF == 1
+template <int N> void lfShardLoadH2();
+template <> void lfShardLoadH2<LF_KSHARD>();
+#endif
 static __global__ void kshardTouchK() {}
 template <> void lfShardLoad<LF_KSHARD>() {
   cudaFuncAttributes a;
   if (cudaFuncGetAttributes(&a, kshardTouchK) != cudaSuccess) (void)cudaGetLastError();   // (the launch itself will report it)
+#if defined(LF_KSHARD_HALF) && LF_KSHARD_HALF == 1
+  lfShardLoadH2<LF_KSHARD>();
+#endif
 }
+#endif
 #endif
 #endif
 #ifdef LF_KSHARD   // defaults that stand inside a kernel's body and are read outside it too

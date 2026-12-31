@@ -60,7 +60,8 @@
 #include "affinity.cuh"
 #include "structural.cuh"
 #endif
-#if !LF_KSHARD_EXPLICIT || LF_KSHARD == 0
+#if !defined(LF_AF3_HEADS_TU) && (!LF_KSHARD_EXPLICIT || LF_KSHARD == 0)
+#include "heads_driver.h"
 #include "bundle_driver.h"   // the weight walk compiles in bundle_driver_tu.cu
 #include "profile.cuh"
 #include "ofold_driver.h"
@@ -1360,7 +1361,7 @@ static int foldMain(int argc, char** argv) {
     std::vector<float> seq(M.f(I + "seqMask"), M.f(I + "seqMask") + n), pm((size_t)n * n);
     for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) pm[(size_t)i * n + j] = seq[i] * seq[j];
     float* seqm = upload(seq.data(), n); float* pairm = upload(pm.data(), pm.size());
-    DdeConfidence c = ddeConfidence(pair, single, tf, coords, seqm, pairm, nullptr, n, dense, n);
+    DdeConfidence c = lfheads::ddeConfidence(pair, single, tf, coords, seqm, pairm, nullptr, n, dense, n);
     auto cmp = [&](const char* label, const std::vector<float>& mine, const std::string& o) {
       if (!M.has(o) || M.len(o) != mine.size()) { printf("  %-24s (no oracle)\n", label); return; }
       printf("  %-24s relRMS %.3e\n", label, relRms(mine.data(), M.f(o), mine.size()));
@@ -1385,7 +1386,7 @@ static int foldMain(int argc, char** argv) {
       aug.insert(aug.end(), M.f(I + "augmentTranslation"), M.f(I + "augmentTranslation") + 3);
       HF3_CONF_AUGMENT = aug.data();
     }
-    ConfidenceOut c = confidenceHead(pair, single, tf, beta, seqm, pairm, n);
+    ConfidenceOut c = lfheads::confidenceHead(pair, single, tf, beta, seqm, pairm, n);
     HF3_CONF_POSITIONS = nullptr; HF3_CONF_AUGMENT = nullptr;
     auto cmp = [&](const char* label, const std::vector<float>& mine, const std::string& o) {
       if (!M.has(o) || M.len(o) != mine.size()) { printf("  %-24s (no oracle)\n", label); return; }
@@ -1420,7 +1421,7 @@ static int foldMain(int argc, char** argv) {
     float* pair = upload(M.f(I + "pair"), M.len(I + "pair"));
     float* tf = upload(M.f(I + "targetFeat"), M.len(I + "targetFeat"));
     printf("structural stage on the oracle's inputs:\n");
-    Structural s = expandStructural(single, pair, tf, nRes, false);
+    Structural s = lfheads::expandStructural(single, pair, tf, nRes, false);
     for (float* p : {s.single, s.pair, s.targetFeat, s.bias, s.seqMask, s.pairMask, single, pair, tf}) CK(cudaFree(p));
   }
 
@@ -3057,7 +3058,7 @@ static int foldMain(int argc, char** argv) {
       for (auto& ev : structuralTime) CK(cudaEventCreate(&ev));
       if (STAGES) stage(nullptr);
       CK(cudaEventRecord(structuralTime[0], STREAM));
-      st = expandStructural(t.single, t.pair, t.targetFeat, t.n, fast, &t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4), structuralTime[1]);
+      st = lfheads::expandStructural(t.single, t.pair, t.targetFeat, t.n, fast, &t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4), structuralTime[1]);
       CK(cudaEventRecord(structuralTime[2], STREAM));
       if (STAGES) STAGE_MS.clear();     // keep the refiner's marks out of the diffusion breakdown
       swapBatch();
@@ -3352,7 +3353,7 @@ static int foldMain(int argc, char** argv) {
         float* dBeta = scratch<float>("conf.beta", beta.size());
         CK(cudaMemcpyAsync(dBeta, beta.data(), beta.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
         HF3_CONF_POSITIONS = xk; HF3_CONF_SEED = runs[c0 + k].first * 1000003ull + (uint64_t)runs[c0 + k].second;
-        ConfidenceOut ck = confidenceHead(const_cast<float*>(head), t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n,
+        ConfidenceOut ck = lfheads::confidenceHead(const_cast<float*>(head), t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n,
                                           false, {}, /*needPde=*/false);
         HF3_CONF_POSITIONS = nullptr;
 #if LF_PV_PHASE_TRACE
@@ -3451,7 +3452,7 @@ static int foldMain(int argc, char** argv) {
           beta[r * 3 + c3] = pbM[r] ? xk[(size_t)pbI[r] * 3 + c3] : 0.f;
         float* dBeta = scratch<float>("conf.beta", beta.size());
         CK(cudaMemcpyAsync(dBeta, beta.data(), beta.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
-        shardedConf.push_back(confidenceSharded(*t.zS, t.shardLo, t.shardRows, t.single, t.targetFeat, dBeta, t.seqMask,
+        shardedConf.push_back(lfheads::confidenceSharded(*t.zS, t.shardLo, t.shardRows, t.single, t.targetFeat, dBeta, t.seqMask,
                                                 t.pairMask, t.n, k + 1 == cn, /*needPde=*/false));
       }
       confMs += ms(sc0, clock()); s0 += clock() - sc0;   // (the confidence head's time its own, not the sampler's)
@@ -3755,7 +3756,7 @@ static int foldMain(int argc, char** argv) {
           fromBf16K<<<blocks(pc), 256, 0, STREAM>>>(reinterpret_cast<const P16*>(t.pair), widened, pc);
           resPair = widened;
         }
-        DdeConfidence dc = ddeConfidence(resPair, t.single, t.targetFeat, dRBeta, t.seqMask, t.pairMask, nullptr,
+        DdeConfidence dc = lfheads::ddeConfidence(resPair, t.single, t.targetFeat, dRBeta, t.seqMask, t.pairMask, nullptr,
                                          t.n, dense, t.n, false, true, /*needPde=*/false, ddeP16, ddeP16 && TRUNK_PAIR16);
         if (widened) { CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(widened)); }
         ck.plddt = std::move(dc.plddt);
@@ -3813,7 +3814,7 @@ static int foldMain(int argc, char** argv) {
           if (spConfGuard.hopper) fl90::SEER_READY = false;
 #endif
           CONF_DEFER = deferHere ? &confSlots[k % nSlots] : nullptr;
-          ck = confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, consumePair,
+          ck = lfheads::confidenceHead(t.pair, t.single, t.targetFeat, dBeta, t.seqMask, t.pairMask, t.n, consumePair,
                               (last || !shortHere) ? std::function<void()>{} : std::function<void()>([&] {
                                 // (only where what the head still makes - its triangle's b, a whole bf16 pair - would not fit
                                 // beside it: parked where it was not needed, 4,096 tokens on an A100 spent 4.8 s more in the head)
@@ -4029,7 +4030,7 @@ static int foldMain(int argc, char** argv) {
       affinityInputsK<<<blocks((size_t)n * t.F), 256, 0, STREAM>>>(sAff, Fdev("batch.profile"), Fdev("batch.deletionMean"),
         Fdev("batch.affinityProfile"), flagDev("batch.isDna"), W(TS + "msaProfile"),
         hasW(TS + "dnMsaProfile") ? W(TS + "dnMsaProfile") : nullptr, n, t.F);
-      affinityResult = affinityHead(t.pair, sAff, dev, dev + (size_t)n * 3, dev + (size_t)n * 4, n);
+      affinityResult = lfheads::affinityHead(t.pair, sAff, dev, dev + (size_t)n * 3, dev + (size_t)n * 4, n);
       CK(cudaStreamSynchronize(STREAM)); CK(cudaFree(dev)); CK(cudaFree(sAff));
       affBufs.a = affBufs.b = nullptr;
       affinityDone = true;

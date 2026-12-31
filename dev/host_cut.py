@@ -84,8 +84,8 @@ def skip(t, i):
     return 0
 
 
-def closing(t, i):
-    """The brace that closes the one at i, as the first branch of every #if has it (a brace may stand in one branch only)."""
+def closing(t, i, open_c='{', close_c='}'):
+    """The bracket that closes the one at i, as the first branch of every #if has it (a bracket may stand in one branch only)."""
     depth, open_ifs = 0, []
     while i < len(t):
         j = skip(t, i)
@@ -106,9 +106,9 @@ def closing(t, i):
                     depth = depth if first is None else first
             i = j
             continue
-        if t[i] == '{':
+        if t[i] == open_c:
             depth += 1
-        elif t[i] == '}':
+        elif t[i] == close_c:
             depth -= 1
             if depth == 0:
                 return i
@@ -176,8 +176,36 @@ def declaration(body):
     return '\n'.join(kept)
 
 
-def cut(t, device):
-    i = last = start = 0
+def is_nontemplate_global(head):
+    """Non-template, non-static __global__ definition that must live only in half 1 of a halved shard."""
+    words = set(re.findall(r'\w+', head))
+    return '__global__' in words and 'template' not in words and 'static' not in words
+
+
+def split_kshard_forms(t, part_num):
+    """Partition explicit template kernel forms between LF_KSHARD_HALF 1 and 2; keep exact text when unhalved or guarded."""
+    if re.search(r'^[ \t]*#', t, re.M):
+        return t
+    header, h1, h2 = [], [], []
+    idx = 0
+    for line in t.splitlines():
+        if line.lstrip().startswith('template __global__'):
+            # Part 6 half 1 also compiles ~300 non-template kernels; weight its template slice lighter.
+            take_h1 = (idx % 3 == 0) if part_num == 6 else (idx % 2 == 0)
+            (h1 if take_h1 else h2).append(line)
+            idx += 1
+        else:
+            header.append(line)
+    if not h1 or not h2:
+        return t
+    orig = t.rstrip('\n')
+    out = ['#if !defined(LF_KSHARD_HALF)', orig, '#elif LF_KSHARD_HALF == 1'] + header + h1
+    out += ['#elif LF_KSHARD_HALF == 2'] + header + h2 + ['#endif']
+    return '\n'.join(out) + '\n'
+
+
+def cut(t, device, half_guard=False):
+    i = last = start = stmt_start = 0
     out = []
     while i < len(t):
         j = skip(t, i)
@@ -188,19 +216,11 @@ def cut(t, device):
             continue
         c = t[i]
         if c == '(':                           # an argument list, with the braces of its defaults
-            depth = 0
-            while i < len(t):
-                j = skip(t, i)
-                if j:
-                    i = j
-                    continue
-                depth += (t[i] == '(') - (t[i] == ')')
-                i += 1
-                if depth == 0:
-                    break
+            e = closing(t, i, '(', ')')
+            i = len(t) if e < 0 else e + 1
             continue
         if c in ';}':
-            start = i + 1
+            start = stmt_start = i + 1
         if c != '{':
             i += 1
             continue
@@ -208,7 +228,7 @@ def cut(t, device):
                       re.sub(r'//[^\n]*|/\*.*?\*/', ' ', t[start:i], flags=re.S), flags=re.M).strip()
         if re.match(r'^(inline\s+)?namespace\b|^extern\s+"C"$', head):
             i += 1
-            start = i
+            start = stmt_start = i
             continue
         e = closing(t, i)
         if e < 0:
@@ -221,16 +241,26 @@ def cut(t, device):
             if d is not None:
                 out += [t[last:i], d]
                 last = e + 1
-        i = start = e + 1
+        elif half_guard:
+            ghead = re.sub(r'^[ \t]*#(?:[^\n\\]|\\.)*$', '',
+                           re.sub(r'//[^\n]*|/\*.*?\*/', ' ', t[stmt_start:i], flags=re.S), flags=re.M).strip()
+            if is_nontemplate_global(ghead):
+                out += [t[last:i], '\n#if !defined(LF_KSHARD_HALF) || LF_KSHARD_HALF == 1\n',
+                        body, '\n#else\n;\n#endif\n']
+                last = e + 1
+        i = start = stmt_start = e + 1
     return ''.join(out) + t[last:]
 
 
 def one(job):
-    src, dst, device = job
+    src, dst, device = job[:3]
+    mode = job[3] if len(job) > 3 else None
     with open(src, encoding='utf-8', errors='surrogateescape') as f:
         t = f.read()
-    if device is not None:
-        t = cut(t, device)
+    if isinstance(mode, tuple) and mode[0] == 'forms':
+        t = split_kshard_forms(t, mode[1])
+    elif device is not None:
+        t = cut(t, device, half_guard=(mode == 'half_guard'))
     try:
         with open(dst, encoding='utf-8', errors='surrogateescape') as f:
             if f.read() == t:
@@ -277,7 +307,7 @@ def prepare_copy(root, copy, jobs):
     os.replace(f.name, path)
 
 
-def main(root, copy):
+def main(root, copy, half_forms=False):
     jobs = {}
     for top in PORTS + tuple('cpp/' + p for p in PORTS) + ('cpp/featurise', 'cpp/rfd4p/featurise', 'cpp/relax', 'cpp', '.'):
         for d in ('', 'src', 'src/kshard_forms') if os.path.basename(top) in PORTS else ('',):
@@ -290,9 +320,17 @@ def main(root, copy):
             texts.append(h.read())
     device = device_macros(texts)
     prepare_copy(root, copy, jobs)
-    cutting = tuple(f'{c}{p}/src/' for p in PORTS for c in ('', 'cpp/'))
-    work = [(os.path.join(root, f), os.path.join(copy, f), device if f.startswith(cutting) and f.endswith(('.cuh', '.cu')) else None)
-            for f in jobs]
+    cutting = tuple(f'{c}{p}/src/' for p in PORTS for c in ('', 'cpp/')) + ('plm/',)
+    work = []
+    for f in jobs:
+        src, dst = os.path.join(root, f), os.path.join(copy, f)
+        if half_forms and re.match(r'^af3/src/kshard_forms/[1-6]\.inc$', f.replace(os.sep, '/')):
+            pnum = int(os.path.splitext(os.path.basename(f))[0])
+            work.append((src, dst, None, ('forms', pnum)))
+        elif f.startswith(cutting) and f.endswith(('.cuh', '.cu')):
+            work.append((src, dst, device, 'half_guard' if half_forms else None))
+        else:
+            work.append((src, dst, None, None))
     work.sort(key=lambda w: -os.path.getsize(w[0]))
     with Pool(min(16, os.cpu_count() or 1)) as pool:
         for _ in pool.imap_unordered(one, work):
@@ -301,4 +339,9 @@ def main(root, copy):
 
 
 if __name__ == '__main__':
-    main(sys.argv[1], sys.argv[2])
+    args = sys.argv[1:]
+    half_forms = False
+    if args and args[0] == '--half-forms':
+        half_forms = True
+        args = args[1:]
+    main(args[0], args[1], half_forms=half_forms)

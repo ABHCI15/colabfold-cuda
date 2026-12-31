@@ -16,6 +16,7 @@ from pathlib import Path
 DRIVERS = {f"{p}/src/{p}.cu" for p in ("af3", "af2", "ef2", "msap", "bioemu2", "rfd4p")}
 DRIVERS.add("af3/src/trunk_driver_tu.cu")
 DRIVERS.add("af3/src/pair_driver_tu.cu")
+DRIVERS.add("af3/src/heads_driver_tu.cu")
 DRIVERS.add("af3/src/diffusion_driver_tu.cu")
 # Blank literals before looking for markers or counting brackets. Keep digit separators in numbers.
 LITERAL = re.compile(r'//[^\n]*|/\*.*?\*/|R"([^\s()\\]{0,16})\(.*?\)\1"|'
