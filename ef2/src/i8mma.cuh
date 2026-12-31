@@ -22,10 +22,11 @@ __device__ __forceinline__ uint32_t s8x4(const half* p, float s) {
   auto rb = [](float v) { return __float_as_uint(v + 12582912.f) & 255u; };
   return rb(lo.x * s) | (rb(lo.y * s) << 8) | (rb(hi.x * s) << 16) | (rb(hi.y * s) << 24);
 }
-__device__ __forceinline__ float absMax4(const half* p) {
+// unsigned magnitude bits of four halves (0x7c00..0x7fff is Inf/NaN, strictly above every finite half <= 0x7bff)
+__device__ __forceinline__ uint32_t absMax4U(const half* p) {
   uint2 v = *reinterpret_cast<const uint2*>(p);
-  float2 lo = __half22float2(*reinterpret_cast<half2*>(&v.x)), hi = __half22float2(*reinterpret_cast<half2*>(&v.y));
-  return fmaxf(fmaxf(fabsf(lo.x), fabsf(lo.y)), fmaxf(fabsf(hi.x), fabsf(hi.y)));
+  uint32_t a = v.x & 0x7fff7fffu, b = v.y & 0x7fff7fffu;
+  return max(max(a & 0xffffu, a >> 16), max(b & 0xffffu, b >> 16));
 }
 
 // float(n) for |n| < 2^22 with no conversion instruction (the GH200 branch's)
