@@ -599,6 +599,23 @@ constexpr double MSA_FIT_BYTES = 480;
 // on a GH200 in the head, 4,224 under --memory=16 in the head and 5,504 under --memory=24 in cuBLAS's workspace
 // beside the trunk's triangle (2026-12-01)
 constexpr double CONF_FIT_TIMES = 1.19;
+// (af3.cu: a confidence call before the last, short of room, works in the pair as it comes back from the host and
+// holds no second pair. Off; build.sh --define=LF_CONF_VIA_HOST=1 turns it on. Measured on an H100 only)
+#ifndef LF_CONF_VIA_HOST
+#define LF_CONF_VIA_HOST 0
+#endif
+// ...and a Hopper card in 8 bits, whose blocked triangle holds b e4m3 in the trunk and the head (trib8Hopper): half of
+// b's bytes off both floors. Measured on an H100 80 GB, OpenBind-0, no alignment, one sample: with the other kernels
+// 16-bit, 13,739 tokens folded (0.777 of the f32 pair), 14,182 ran out in the DIFFUSION's dt.bhL0 beside the 16-bit
+// pair by 0.45 GB and 14,625 in b itself (faster @ 8a055246) - so the floor past this is the sampler's, not the
+// triangle's; at 6e9ecc08 under --fp8 13,532 (25 under this line) folded. Held to the families whose rule is the
+// plain one.
+// ...and a fold of several seeds or samples holds the scores of the samples before beside that (~21 bytes a pair
+// each run kept: 0.04 of the f32 pair at five). Its confidence calls before the last work in the pair as it comes back
+// from the host (af3.cu), so they hold no second pair: 13,143 tokens x 5 samples with an alignment's 1,024 rows folded
+// at 6e9ecc08, 25 under its line. Without LF_CONF_VIA_HOST several samples keep the old line
+constexpr double TRIB8_HOPPER_FIT_TIMES = 0.80, TRIB8_HOPPER_RUNS_FIT_TIMES = 0.85;
+inline LF_TLS bool FIT_ONE_RUN = false;      // (af3.cu, before the check: the fold is one seed x one sample)
 // 🔴 ...AND FOUR FAMILIES HOLD MORE THAN THAT RULE, EACH IN A MODULE OF ITS OWN: measured by folding each at fractions of
 // the line the rule above draws (whole 40 GB A100, OpenFold3's settings: 1,024 rows, 4 passes, 5 x 200), the line
 // moved to the largest that folded. AlphaFold 3, OpenBind-0, RoseTTAFold3 and IntelliFold-2 fold at 97% of it and take
@@ -673,6 +690,9 @@ inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false, int
   const double famTok = (protenix16 || mol116) ? 1.0 : famPair;
   double perPair = famPair * C * 4 * std::max(stays16 ? (fusedTri ? PAIR16_FUSED_FIT_TIMES : PAIR16_FIT_TIMES) : 1.8,
                                               M.has("confidence.pairChannels") ? CONF_FIT_TIMES : 0.0);
+  if (stays16 && famPair == 1.0 && blockedFused(n, C) && trib8Hopper(C) && M.has("confidence.pairChannels") &&
+      (int)M.meta("confidence.pairChannels") == C && (FIT_ONE_RUN || LF_CONF_VIA_HOST))
+    perPair = famPair * C * 4 * (FIT_ONE_RUN ? TRIB8_HOPPER_FIT_TIMES : TRIB8_HOPPER_RUNS_FIT_TIMES);
   // (batch.numMsa is a cap, boltz2's 16,384: past the 1,024 rows the factors were measured at, only the rows there are)
   const double msaRows = M.has("batch.numMsa") ? std::min<double>(M.meta("batch.numMsa"), std::max<double>(1024, M.meta("batch.sequences"))) : 1;
   const double perToken = famTok * MSA_FIT_BYTES * msaRows;
@@ -682,6 +702,9 @@ inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false, int
   const double fam = familyFitTimes();
   double perPair = fam * C * 4 * std::max(stays16 ? (fusedTri ? PAIR16_FUSED_FIT_TIMES : PAIR16_FIT_TIMES) : 1.8,
                                           M.has("confidence.pairChannels") ? CONF_FIT_TIMES : 0.0);
+  if (stays16 && fam == 1.0 && blockedFused(n, C) && trib8Hopper(C) && M.has("confidence.pairChannels") &&
+      (int)M.meta("confidence.pairChannels") == C && (FIT_ONE_RUN || LF_CONF_VIA_HOST))
+    perPair = fam * C * 4 * (FIT_ONE_RUN ? TRIB8_HOPPER_FIT_TIMES : TRIB8_HOPPER_RUNS_FIT_TIMES);
   // (batch.numMsa is a cap, boltz2's 16,384: past the 1,024 rows the factors were measured at, only the rows there are)
   const double msaRows = M.has("batch.numMsa") ? std::min<double>(M.meta("batch.numMsa"), std::max<double>(1024, M.meta("batch.sequences"))) : 1;
   const double perToken = fam * MSA_FIT_BYTES * msaRows;
