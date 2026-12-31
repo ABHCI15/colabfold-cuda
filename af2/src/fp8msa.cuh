@@ -206,14 +206,21 @@ inline void gemm(const F8* X, const W& w, void* Y, cudaDataType yt, size_t rows,
     CB(cublasLtMatrixLayoutCreate(&pl.ld, yt, out, (uint64_t)rows, out));
     cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
     cublasLtMatmulHeuristicResult_t res[4]; int got = 0;
+    cublasStatus_t query = CUBLAS_STATUS_SUCCESS;
+    bool found = false;
     for (size_t ws : { (size_t)0, (size_t)32 << 20 }) {
       CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
-      if (cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 4, res, &got) == CUBLAS_STATUS_SUCCESS && got) {
-        pl.algo = res[0].algo; pl.ws = res[0].workspaceSize; break;
+      got = 0;
+      query = cublasLtMatmulAlgoGetHeuristic(lt, pl.op, pl.la, pl.lb, pl.lc, pl.ld, pref, 4, res, &got);
+      if (query != CUBLAS_STATUS_SUCCESS) continue;
+      // A successful query can still return entries without a usable algorithm.
+      for (int i = 0; i < got; ++i) if (res[i].state == CUBLAS_STATUS_SUCCESS && res[i].workspaceSize <= ws) {
+        pl.algo = res[i].algo; pl.ws = res[i].workspaceSize; found = true; break;
       }
+      if (found) break;
     }
     CB(cublasLtMatmulPreferenceDestroy(pref));
-    if (!got) {
+    if (!found) {
       if (yt == CUDA_R_8F_E4M3) {      // (this cuBLASLt has no such form: bf16 out, converted - a pass more, said once)
         static LF_TLS bool said = false;
         if (!said) { fprintf(stderr, "af2: cuBLASLt has no FP8 GEMM with an e4m3 output here; its bf16 output converted\n"); said = true; }
@@ -224,8 +231,10 @@ inline void gemm(const F8* X, const W& w, void* Y, cudaDataType yt, size_t rows,
         cublasLtMatrixLayoutDestroy(pl.lc); cublasLtMatrixLayoutDestroy(pl.ld);
         return;
       }
-      fprintf(stderr, "no cuBLASLt FP8 algorithm for the MSA GEMM %zu x %d x %d (output type %d, epilogue %d, beta %g)\n",
-              rows, in, out, (int)yt, epi, beta);
+      fprintf(stderr, "no cuBLASLt FP8 algorithm for the MSA GEMM %zu x %d x %d "
+                      "(output type %d, epilogue %d, beta %g, cuBLASLt %zu, sm_%d, last query %d, offers %d)\n",
+              rows, in, out, (int)yt, epi, beta, cublasLtGetVersion(), ccOf(), (int)query,
+              query == CUBLAS_STATUS_SUCCESS ? got : 0);
       lfExit(1);
     }
     it = plans.emplace(key, pl).first;
