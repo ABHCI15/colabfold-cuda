@@ -94,14 +94,45 @@ inline uint32_t* spBufDev() {
 // (claude #1245: chains shorter than AF3_FL_SP_SHORT tokens - peptides, oligonucleotides, ligands - are averaged away in the selector's
 //  64-token tile means. Bit t = tile t holds a token of such a chain: AF3_FL_SP_SHORT_LVL=1 always keeps it as a key tile, =2 also computes
 //  every key for the rows and queries in it. No short chain: no bit, same masks)
+extern "C" __attribute__((weak)) void spSoftSetXcMasks(const uint32_t* crossMasks, int xcKeep);
+extern "C" __attribute__((weak)) void spSoftSetXcActive(int xcKeep);
+inline int spXcEnv()       { static const int v = getenv("AF3_FL_SP_XC") ? atoi(getenv("AF3_FL_SP_XC")) : 2; return v; }
 inline int spShortEnv()    { static const int v = getenv("AF3_FL_SP_SHORT") ? atoi(getenv("AF3_FL_SP_SHORT")) : 128; return v; }
 inline int spShortLvlEnv() { static const int v = getenv("AF3_FL_SP_SHORT_LVL") ? atoi(getenv("AF3_FL_SP_SHORT_LVL")) : 2; return v; }
 inline LF_TLS uint32_t SP_SHORT_TILES = 0u;
-inline void spShortTiles(const int* asym, int n) {
+inline int spLate8Env();
+inline int spLate8MinNEnv();
+inline void spShortTiles(const int* asym, int n, bool is8 = false) {
   SP_SHORT_TILES = 0u;
-  if (!asym || spShortEnv() <= 0 || n > 2048) return;
-  std::map<int, int> len; for (int i = 0; i < n; ++i) ++len[asym[i]];
-  for (int i = 0; i < n; ++i) if (len[asym[i]] < spShortEnv()) SP_SHORT_TILES |= 1u << (i >> 6);
+  uint32_t cross[32] = {};
+  const int xc = (is8 && spLate8Env() == 3 && n >= spLate8MinNEnv() && spXcEnv() > 0 && asym && n > 0 && n <= 2048) ? spXcEnv() : 0;
+  if (asym && n > 0 && n <= 2048) {
+    if (spShortEnv() > 0) {
+      std::map<int, int> len; for (int i = 0; i < n; ++i) ++len[asym[i]];
+      for (int i = 0; i < n; ++i) if (len[asym[i]] < spShortEnv()) SP_SHORT_TILES |= 1u << (i >> 6);
+    }
+    if (xc > 0) {
+      const int tiles = (n + 63) >> 6;
+      for (int t = 0; t < tiles; ++t) {
+        uint32_t m = 0u;
+        const int t0 = t * 64, t1 = (t0 + 64 < n) ? (t0 + 64) : n;
+        for (int k = 0; k < tiles; ++k) {
+          const int k0 = k * 64, k1 = (k0 + 64 < n) ? (k0 + 64) : n;
+          bool hasOther = false;
+          for (int j = k0; j < k1 && !hasOther; ++j) {
+            const int cj = asym[j];
+            bool inT = false;
+            for (int i = t0; i < t1; ++i) if (asym[i] == cj) { inT = true; break; }
+            if (!inT) hasOther = true;
+          }
+          if (hasOther) m |= (1u << k);
+        }
+        cross[t] = m;
+      }
+    }
+  }
+  if (spSoftSetXcMasks) spSoftSetXcMasks(cross, xc);
+  if (spSoftSetXcActive) spSoftSetXcActive(0);
 }
 // Block-adaptive & Reverse-2D (b,r) dynamic TriAttn sparsity for 16-bit Pairformer trunk slots 0..95 (default 3; requires --spatt; rollback AF3_FL_SP_LATE16=0;
 // fresh mask per block, strictly K>=3, exact non-negative integer interpolation, MIN_N=769 keeping 577..768 Gate-75 bit-exact).
@@ -125,6 +156,22 @@ inline int spLate16Et1Env()  { static const int v = getenv("AF3_FL_SP_LATE16_ET1
 inline int spLate16MinNEnv() { static const int v = getenv("AF3_FL_SP_LATE16_MINN") ? atoi(getenv("AF3_FL_SP_LATE16_MINN")) : 769; return v; }
 inline int spLate16P0Env()   { static const int v = getenv("AF3_FL_SP_LATE16_P0")   ? atoi(getenv("AF3_FL_SP_LATE16_P0"))   : 1;   return v; }
 inline int spLate16Nr2Env()  { static const int v = getenv("AF3_FL_SP_LATE16_NR2")  ? atoi(getenv("AF3_FL_SP_LATE16_NR2"))  : 1;   return v; }
+// (#1825, SanggeunParrk) Reverse-2D (b,r) dynamic TriAttn sparsity + soft cross-chain boost for 8-bit Pairformer trunk slots 0..95 (default LATE8=3, XC=2; rollback AF3_FL_SP_LATE8=0 / AF3_FL_SP_XC=0; requires --spatt)
+inline int spLate8Env()      { static const int v = getenv("AF3_FL_SP_LATE8")       ? atoi(getenv("AF3_FL_SP_LATE8"))       : 3;   return v; }
+inline int spLate8S0Env()    { static const int v = getenv("AF3_FL_SP_LATE8_S0")    ? atoi(getenv("AF3_FL_SP_LATE8_S0"))    : 8;   return v; }
+inline int spLate8S1Env()    { static const int v = getenv("AF3_FL_SP_LATE8_S1")    ? atoi(getenv("AF3_FL_SP_LATE8_S1"))    : 40;  return v; }
+inline int spLate8CapEnv()   { static const int v = getenv("AF3_FL_SP_LATE8_CAP")   ? atoi(getenv("AF3_FL_SP_LATE8_CAP"))   : 48;  return v; }
+inline int spLate8F0Env()    { static const int v = getenv("AF3_FL_SP_LATE8_F0")    ? atoi(getenv("AF3_FL_SP_LATE8_F0"))    : 65;  return v; }
+inline int spLate8T0Env()    { static const int v = getenv("AF3_FL_SP_LATE8_T0")    ? atoi(getenv("AF3_FL_SP_LATE8_T0"))    : 110; return v; }
+inline int spLate8F1Env()    { static const int v = getenv("AF3_FL_SP_LATE8_F1")    ? atoi(getenv("AF3_FL_SP_LATE8_F1"))    : 35;  return v; }
+inline int spLate8T1Env()    { static const int v = getenv("AF3_FL_SP_LATE8_T1")    ? atoi(getenv("AF3_FL_SP_LATE8_T1"))    : 320; return v; }
+inline int spLate8Ef0Env()   { static const int v = getenv("AF3_FL_SP_LATE8_EF0")   ? atoi(getenv("AF3_FL_SP_LATE8_EF0"))   : 65;  return v; }
+inline int spLate8Et0Env()   { static const int v = getenv("AF3_FL_SP_LATE8_ET0")   ? atoi(getenv("AF3_FL_SP_LATE8_ET0"))   : 95;  return v; }
+inline int spLate8Ef1Env()   { static const int v = getenv("AF3_FL_SP_LATE8_EF1")   ? atoi(getenv("AF3_FL_SP_LATE8_EF1"))   : 65;  return v; }
+inline int spLate8Et1Env()   { static const int v = getenv("AF3_FL_SP_LATE8_ET1")   ? atoi(getenv("AF3_FL_SP_LATE8_ET1"))   : 180; return v; }
+inline int spLate8MinNEnv()  { static const int v = getenv("AF3_FL_SP_LATE8_MINN")  ? atoi(getenv("AF3_FL_SP_LATE8_MINN"))  : 769; return v; }
+inline int spLate8P0Env()    { static const int v = getenv("AF3_FL_SP_LATE8_P0")    ? atoi(getenv("AF3_FL_SP_LATE8_P0"))    : 1;   return v; }
+inline int spLate8Nr2Env()   { static const int v = getenv("AF3_FL_SP_LATE8_NR2")   ? atoi(getenv("AF3_FL_SP_LATE8_NR2"))   : 0;   return v; }
 inline uint32_t spSelEnv(bool is8 = true, int n = -1) {
   static const bool set = getenv("AF3_FL_SP_SEL") != nullptr;
   static const uint32_t ev = []() -> uint32_t {
@@ -3011,8 +3058,9 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
   psSel.pv8Th = spTauEnv();
   psSel.scale = (float)spRowTilePctEnv() * 0.01f;
   // (#1269) two staggered rows in the last selection pass of the pairformer slots (and pass 1 rem==2 under 16-bit Reverse-2D)
-  const bool spEarlyNr2 = !is8 && spLate16Env() == 3 && spLate16Nr2Env() > 0 && spNrLastEnv(false) > 0 &&
-                          pIn.n >= spLate16MinNEnv() && spReuse() && SPARSE_SELECT_PASS && SP_REM_SEL == 2 &&
+  const bool spEarlyNr2 = ((!is8 && spLate16Env() == 3 && spLate16Nr2Env() > 0 && spNrLastEnv(false) > 0 && pIn.n >= spLate16MinNEnv()) ||
+                           (is8  && spLate8Env()  == 3 && spLate8Nr2Env()  > 0 && spNrLastEnv(true)  > 0 && pIn.n >= spLate8MinNEnv())) &&
+                          spReuse() && SPARSE_SELECT_PASS && SP_REM_SEL == 2 &&
                           GATE_OUT.spKey >= 0 && GATE_OUT.spKey < SP_CONF_SLOT_BASE &&
                           spSoftEnv() && psSel.tailE == 2 && spLm64Env() <= 0;
   const bool spLast2 = (spNrLastEnv(is8) > 0 && spReuse() && SPARSE_SELECT_PASS && SP_REM_SEL == 1 &&
@@ -3069,6 +3117,37 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
     }
     if (psSel.tailHA < 3) psSel.tailHA = 3;
   }
+  const int spLate8Mode = (is8 && spSoftEnv() && psSel.tailE == 2 && spLm64Env() <= 0 &&
+                           GATE_OUT.spKey >= 0 && GATE_OUT.spKey < SP_CONF_SLOT_BASE &&
+                           pIn.n >= spLate8MinNEnv()) ? spLate8Env() : 0;
+  if (spLate8Mode == 3) {
+    const int spBlk = (int)GATE_OUT.spKey >> 1;
+    const int s0 = spLate8S0Env(), s1 = spLate8S1Env(), sCap = spLate8CapEnv();
+    auto applyRamp8 = [&](int bF, int bT, int eF, int eT) {
+      const int fStart = (bF > 0 && bF < spFloorUse) ? bF : spFloorUse;
+      const int tStart = (bT > spThrUse) ? bT : spThrUse;
+      spFloorUse = fStart;
+      spThrUse = tStart;
+      if (spBlk >= s0 && spBlk < sCap && s1 > s0) {
+        const int den = (s1 - 1 > s0) ? (s1 - 1 - s0) : 1;
+        const int num = (spBlk >= s1 - 1) ? den : (spBlk - s0);
+        const int fEnd = (eF > 0 && eF < fStart) ? eF : fStart;
+        const int tEnd = (eT > tStart) ? eT : tStart;
+        const int thrL = (tStart * (den - num) + tEnd * num + den / 2) / den;
+        const int flrL = (fStart * (den - num) + fEnd * num + den / 2) / den;
+        if (thrL > spThrUse) spThrUse = thrL;
+        if (flrL > 0 && flrL < spFloorUse) spFloorUse = flrL;
+      }
+    };
+    if (SP_REM_SEL >= 2) {
+      if (SP_REM_SEL == 2 || spLate8P0Env() > 0) {
+        applyRamp8(spLate8Ef0Env(), spLate8Et0Env(), spLate8Ef1Env(), spLate8Et1Env());
+      }
+    } else {
+      applyRamp8(spLate8F0Env(), spLate8T0Env(), spLate8F1Env(), spLate8T1Env());
+    }
+    if (psSel.tailHA < 3) psSel.tailHA = 3;
+  }
   if (getenv("AF3_FL_SP_NR_SHOW")) fprintf(stderr, "[SP_NR] slot %d rem %d last2 %d stag %d thr %d flr %d k %d\n", (int)GATE_OUT.spKey, SP_REM_SEL, (int)spLast2, (int)spLastStag, spThrUse, spFloorUse, psSel.tailHA);
   auto runSelK = [&](auto btTag) {
     constexpr bool BTV = decltype(btTag)::value;
@@ -3089,13 +3168,17 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
     const float massTgt = (float)spMassPctEnv(is8) * 0.01f;
     const float qkSc = (float)spQkScalePctEnv() * 0.01f;
     if (spSoftEnv()) {
+      const int spXcUse = (is8 && spLate8Env() == 3 && pIn.n >= spLate8MinNEnv() && !isConfSlot && spXcEnv() > 0) ? spXcEnv() : 0;
+      if (spSoftSetXcActive) spSoftSetXcActive(spXcUse);
       if ((!spLast2 || spNrLastEnv(is8) == 2) && spSoftWgmmaSelect && spSoftWgmmaSelect(
               psSel.qBias, qPtr, kPtr, qLayout, kStrideInfo, kvRg4,
               reinterpret_cast<uint32_t*>(psSel.out), pIn.n, pIn.heads,
               psSel.tailHB, psSel.tailHA, (uint32_t)psSel.tailP, (uint32_t)psSel.tailTotS,
               spPoolEnv(), spThrUse, (float)spFloorUse * 0.01f, qkSc, is8, STREAM, spLast2 ? 2 : 1, spLastStag ? 1 : 0)) {
+        if (spSoftSetXcActive) spSoftSetXcActive(0);
         return;
       }
+      if (spSoftSetXcActive) spSoftSetXcActive(0);
       const SpwLay sl = spwLay(pIn.n);
       static LF_TLS bool wReady = false;
       if (!wReady) { CK(cudaFuncSetAttribute(streamRows_spSoftK, cudaFuncAttributeMaxDynamicSharedMemorySize, 215040)); wReady = true; }

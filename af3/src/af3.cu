@@ -1032,7 +1032,7 @@ static int foldMain(int argc, char** argv) {
     if ((fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && hopperKernels() && lfmath::allowApprox2() && spAllowedByMode) {
       (void)fl90::spBufDev();   // pre-capture deterministic scratch
       fl90::spFoldReset();
-      fl90::spShortTiles(M.has("batch.asymId") ? M.i("batch.asymId") : nullptr, t.n);
+      fl90::spShortTiles(M.has("batch.asymId") ? M.i("batch.asymId") : nullptr, t.n, fp8TriHopper());
       if (fl90::spLm64Env() > 0 && t.n <= 2048) {
         const int r4All = (t.n + 3) & ~3;
         const int bD0 = (t.n + 7) & ~7;
@@ -1484,6 +1484,7 @@ static int foldMain(int argc, char** argv) {
           (!activeGraph && wantSpReuse && wantSpSel && remSpSel <= 1) ||
           (fl90::spNrLastEnv(fp8TriHopper()) > 0 && wantSpReuse && wantSpSel && remSpSel <= 1) ||     // (#1269: its launch arguments are its own)
           (!fp8TriHopper() && fl90::spLate16Env() == 3 && t.n >= fl90::spLate16MinNEnv() && wantSpReuse && wantSpSel) ||
+          (fp8TriHopper() && fl90::spLate8Env() == 3 && t.n >= fl90::spLate8MinNEnv() && wantSpReuse && wantSpSel) ||
           (!activeGraph && wantSpReuse && !wantSpSel && pass + 1 >= spHi) ||
           (!activeGraph && pass == 1 && pass + 1 <= lastPass && msaLate::wantPass(t, pass + 1, msaLateNormal) != msaLateNow) ||
           (!activeGraph && pass == lastPass && (fl90::spModeEnv() == 1 || fl90::spModeEnv() == 2 || fl90::spModeEnv() == 9) && fast && hopperKernels() && lfmath::allowApprox2() && spAllowedByMode && fl90::spLenOk(t.n, fp8TriHopper()) && recycleTolerance <= 0) ||
