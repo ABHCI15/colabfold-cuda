@@ -5626,7 +5626,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         if (!tr && !whole) gout90::ROWCOL16 = {};
 #endif
 #if LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16
-        if (GRID_Q8.qs == 0.f && whole && f8 && PAIR16 && ccOf() == 120 && gemm16Sms() >= 170 &&
+#ifndef LF_GRID_LINES_CHUNK_SM12
+#define LF_GRID_LINES_CHUNK_SM12 0  // 1: allow high-SM sm_120 GRID_Q8/flash8L128Sm12K on chunked R<n (0-BYTE, 0 extra VRAM)
+#endif
+#if LF_GRID_LINES_CHUNK_SM12 != 0 && LF_GRID_LINES_CHUNK_SM12 != 1
+#error "LF_GRID_LINES_CHUNK_SM12 must be 0 or 1"
+#endif
+        if (GRID_Q8.qs == 0.f && (LF_GRID_LINES_CHUNK_SM12 ? (C == 128 && Wd == 128) : whole) && f8 && PAIR16 && ccOf() == 120 && gemm16Sms() >= 170 &&
             !tc5a::ready() && !approxGrid && gridQ8Built() &&
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
             !useMla8 &&
