@@ -115,13 +115,14 @@ struct Prolate {
         } else {
             double sBuf[6 * 64];
             std::vector<double> hBuf;
-            double* buf = M <= 64 ? sBuf : (hBuf.resize(6 * (size_t)M), hBuf.data());
+            const size_t stride = (size_t)M;
+            double* buf = M <= 64 ? sBuf : (hBuf.resize(6 * stride), hBuf.data());
             double* d = buf;
-            double* e = buf + M;
-            double* cp = buf + 2 * M;
-            double* denom = buf + 3 * M;
-            double* dp = buf + 4 * M;
-            double* y = buf + 5 * M;
+            double* e = buf + stride;
+            double* cp = buf + 2 * stride;
+            double* denom = buf + 3 * stride;
+            double* dp = buf + 4 * stride;
+            double* y = buf + 5 * stride;
             for (int k = 0; k < M; k++) {
                 double n = 2.0 * k;
                 d[k] = n * (n + 1) + c2 * ((2 * n * n + 2 * n - 1) / ((2 * n + 3) * (2 * n - 1)));
