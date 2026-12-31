@@ -270,7 +270,7 @@ constexpr size_t SEGMENT = (size_t)1 << 30, SEGMENT_ALIGN = 4096;
 // The driver can report peer-to-peer access where a kernel's writes into the other card's memory are lost without an error,
 // in one allocation and not in the next, while copies between the cards are right (two RTX 6000 Ada on PCIe, #2065). A
 // fold would then wait at a fence for ever, or read what was never written. So each rank writes a value of its own into up
-// to 1,024 pages of every rank's new segment, its first and last among them, and each counts what did not arrive.
+// to 1,024 pages of every rank's new segment, its first and its very last words among them, and each counts what did not arrive.
 struct PeerProbe { int* at[MAX_RANKS]; int* lost; size_t step, last; int pages, world, rank, segment;
   __device__ size_t word(int page) const { return page == pages - 1 ? last : page * step; }
   __device__ int value(int page, int from, int to) const { return 1 + ((segment * 1024 + page) * MAX_RANKS + from) * MAX_RANKS + to; } };
@@ -309,7 +309,7 @@ inline void probeSegment(const Segment& g, int segment) {
   const size_t all = g.size / PAGE;
   PeerProbe p{};
   p.pages = (int)std::min<size_t>(all, 1024); p.world = WORLD; p.rank = RANK; p.segment = segment;
-  p.step = all / p.pages * (PAGE / sizeof(int)); p.last = (all - 1) * (PAGE / sizeof(int));
+  p.step = all / p.pages * (PAGE / sizeof(int)); p.last = g.size / sizeof(int) - MAX_RANKS;
   for (int r = 0; r < WORLD; ++r) p.at[r] = (int*)g.peer[r];
   p.lost = p.at[RANK] + MAX_RANKS;       // (in the first page, past the values)
   cudaStream_t s; CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
