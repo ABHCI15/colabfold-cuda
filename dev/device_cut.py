@@ -12,29 +12,23 @@ dependency tracking stays exact.
 
     dev/device_cut.py <repository> <copy>      start with a new or empty output directory
 """
-import glob, json, os, re, sys, tempfile
+import hashlib, json, os, re, sys, tempfile
 from multiprocessing import Pool
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from host_cut import PORTS, bare, closing, declaration, device_macros, skip
+import host_cut
+from host_cut import (
+    PORTS, bare, closing, collect_files, declaration, file_sha256,
+    load_cache, macro_users, resolve_macros, save_cache, skip, strip_head,
+)
+
+_DCUT_RE = re.compile(r'[/"\'#();{}]')
+_PRELOADED = {}
 
 
 def host_macros(texts):
     """The macros that stand for __host__ (AF2SP_HD, LF_SP128_HD and the like)."""
-    names = {'__host__'}
-    define = re.compile(r'^[ \t]*#[ \t]*define[ \t]+(\w+)(?:\([^)]*\))?[ \t]+(.*)$', re.M)
-    users = {}
-    for text in texts:
-        for name, body in define.findall(text.replace('\\\n', ' ')):
-            for token in re.findall(r'\w+', body):
-                users.setdefault(token, set()).add(name)
-    todo = list(names)
-    while todo:
-        for name in users.get(todo.pop(), ()):
-            if name not in names:
-                names.add(name)
-                todo.append(name)
-    return names
+    return resolve_macros(macro_users(texts), ('__host__',))
 
 
 def device_function(head, device, host):
@@ -70,15 +64,21 @@ def cut_device(t, device, host):
     Handles both direct `head { ... }` and guarded `head \\n #if ... \\n { ... } \\n #else \\n ; \\n #endif`.
     """
     i = last = start = 0
+    n = len(t)
     pending_dev_head = False
     out = []
-    while i < len(t):
+    search = _DCUT_RE.search
+    while i < n:
+        m = search(t, i)
+        if m is None:
+            break
+        i = m.start()
         j = skip(t, i)
         if j:
             if t[i] == '#':
                 w = re.match(r'#[ \t]*(\w*)', t[i:j])[1]
                 if w in ('if', 'ifdef', 'ifndef'):
-                    pre = re.sub(r'//[^\n]*|/\*.*?\*/', ' ', t[start:i], flags=re.S).strip()
+                    pre = strip_head(t[start:i])
                     if pre:
                         pending_dev_head = device_function(pre, device, host)
                 elif w in ('else', 'elif', 'endif'):
@@ -88,16 +88,8 @@ def cut_device(t, device, host):
             continue
         c = t[i]
         if c == '(':                           # an argument list, with the braces of its defaults
-            depth = 0
-            while i < len(t):
-                j = skip(t, i)
-                if j:
-                    i = j
-                    continue
-                depth += (t[i] == '(') - (t[i] == ')')
-                i += 1
-                if depth == 0:
-                    break
+            e = closing(t, i, '(', ')')
+            i = n if e < 0 else e + 1
             continue
         if c in ';}':
             start = i + 1
@@ -105,7 +97,7 @@ def cut_device(t, device, host):
         if c != '{':
             i += 1
             continue
-        head = re.sub(r'//[^\n]*|/\*.*?\*/', ' ', t[start:i], flags=re.S).strip()
+        head = strip_head(t[start:i])
         if re.match(r'^(inline\s+)?namespace\b|^extern\s+"C"$', head):
             i += 1
             start = i
@@ -128,8 +120,10 @@ def cut_device(t, device, host):
 
 def one(job):
     src, dst, device, host = job
-    with open(src, encoding='utf-8', errors='surrogateescape') as f:
-        t = f.read()
+    t = _PRELOADED.get(src)
+    if t is None:
+        with open(src, encoding='utf-8', errors='surrogateescape') as f:
+            t = f.read()
     if device is not None:
         t = cut_device(t, device, host)
     try:
@@ -179,30 +173,63 @@ def prepare_copy(root, copy, jobs):
 
 
 def main(root, copy):
-    jobs = {}
-    for top in PORTS + tuple('cpp/' + p for p in PORTS) + ('cpp/featurise', 'cpp/rfd4p/featurise', 'cpp/relax', 'cpp', '.'):
-        for d in ('', 'src', 'src/kshard_forms') if os.path.basename(top) in PORTS else ('',):
-            for f in glob.glob(os.path.join(root, top, d, '*')):
-                if f.endswith(('.cuh', '.h', '.hpp', '.cu', '.inc')) and os.path.isfile(f):
-                    jobs[os.path.normpath(os.path.relpath(f, root))] = None
-    texts = []
+    jobs = collect_files(root)
+    script_key = file_sha256(os.path.abspath(host_cut.__file__), os.path.abspath(__file__))
+    raw, shas = {}, {}
     for f in jobs:
-        with open(os.path.join(root, f), encoding='utf-8', errors='surrogateescape') as h:
-            texts.append(h.read())
-    device = device_macros(texts)
-    host = host_macros(texts)
+        src = os.path.join(root, f)
+        with open(src, 'rb') as h:
+            data = h.read()
+        raw[f] = data
+        shas[f] = hashlib.sha256(data).hexdigest()
+
+    cache_path = os.path.join(copy, '.device-cut-cache.json')
+    cache = load_cache(cache_path)
+    if (cache.get('script_key') == script_key and cache.get('files') == shas
+            and os.path.isfile(os.path.join(copy, '.device-cut-files.json'))
+            and all(os.path.isfile(os.path.join(copy, f)) for f in jobs)):
+        print(f'{len(jobs)} files, {cache.get("n_device", 0)} device macros, {cache.get("n_host", 0)} host macros (cached)')
+        return
+
+    texts = {f: raw[f].decode('utf-8', errors='surrogateescape') for f in jobs}
+    users = macro_users(texts.values())
+    device = resolve_macros(users, ('__device__', '__global__'))
+    host = resolve_macros(users, ('__host__',))
+    full_key = hashlib.sha256(
+        (script_key + '\0' + ','.join(sorted(device)) + '\0' + ','.join(sorted(host))).encode('utf-8')
+    ).hexdigest()
     prepare_copy(root, copy, jobs)
-    cutting = tuple(f'{c}{p}/src/' for p in PORTS for c in ('', 'cpp/'))
+    prev_files = cache.get('files', {}) if cache.get('full_key') == full_key else {}
+
+    cutting = tuple(f'{c}{p}/src/' for p in PORTS for c in ('', 'cpp/')) + ('plm/',)
     work = []
-    for f in jobs:
-        cut_it = f.startswith(cutting) and f.endswith(('.cuh', '.cu'))
-        work.append((os.path.join(root, f), os.path.join(copy, f),
-                     device if cut_it else None, host if cut_it else None))
-    work.sort(key=lambda w: -os.path.getsize(w[0]))
-    with Pool(min(16, os.cpu_count() or 1)) as pool:
-        for _ in pool.imap_unordered(one, work):
-            pass
-    print(f'{len(work)} files, {len(device) - 2} device macros, {len(host) - 1} host macros')
+    _PRELOADED.clear()
+    try:
+        for f in jobs:
+            src, dst = os.path.join(root, f), os.path.join(copy, f)
+            if prev_files.get(f) == shas[f] and os.path.isfile(dst):
+                continue
+            _PRELOADED[src] = texts[f]
+            cut_it = f.startswith(cutting) and f.endswith(('.cuh', '.cu'))
+            work.append((src, dst, device if cut_it else None, host if cut_it else None))
+        work.sort(key=lambda w: -len(_PRELOADED[w[0]]))
+        if len(work) <= 8:
+            for w in work:
+                one(w)
+        else:
+            with Pool(min(16, os.cpu_count() or 1, len(work))) as pool:
+                for _ in pool.imap_unordered(one, work):
+                    pass
+    finally:
+        _PRELOADED.clear()
+    save_cache(copy, '.device-cut-cache.json', {
+        'script_key': script_key,
+        'full_key': full_key,
+        'n_device': len(device) - 2,
+        'n_host': len(host) - 1,
+        'files': shas,
+    })
+    print(f'{len(jobs)} files, {len(device) - 2} device macros, {len(host) - 1} host macros')
 
 
 if __name__ == '__main__':

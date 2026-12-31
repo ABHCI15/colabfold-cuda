@@ -10,24 +10,53 @@ one-line bodies that call nothing, and host templates under 40 lines (what stays
 
     dev/host_cut.py <repository> <copy>      start with a new or empty output directory
 """
-import glob, json, os, re, sys, tempfile
+import glob, hashlib, json, os, re, sys, tempfile
 from multiprocessing import Pool
 
 PORTS = ('af3', 'ef2', 'af2', 'bioemu2', 'rfd4p', 'plm', 'msap', 'mfold')
 SHORT = 40
 
+_DEFINE = re.compile(r'#[ \t]*define[ \t]+(\w+)(?:\([^)]*\))?[ \t]+((?:[^\n\\]|\\\n|\\.)*)')
+_WORD = re.compile(r'\w+')
+_COMMENTS = re.compile(r'//[^\n]*|/\*.*?\*/', re.S)
+_HEAD_COND = re.compile(r'^[ \t]*#[ \t]*(?:if|ifdef|ifndef|elif|else|endif)\b(?:[^\n\\]|\\\n|\\.)*$', re.M)
+_GHEAD_DIR = re.compile(r'^[ \t]*#(?:[^\n\\]|\\.)*$', re.M)
+_CLOSE_RE = {
+    ('{', '}'): re.compile(r'[/"\'#(){}]'),
+    ('(', ')'): re.compile(r'[/"\'#()]'),
+}
+_CUT_RE = re.compile(r'[/"\'#();{}]')
+_KEEP_TU = re.compile(r'^(?:kshard\d+_tu\.cu|.*_driver_tu\.cu)$')
+_PRELOADED = {}
 
-def device_macros(texts):
-    """The macros that stand for __device__ or __global__ (FL90_DEVI and the like)."""
-    names = {'__device__', '__global__'}
-    define = re.compile(r'^[ \t]*#[ \t]*define[ \t]+(\w+)(?:\([^)]*\))?[ \t]+(.*)$', re.M)
-    # Aliases can have no underscores, e.g. #define ATTR DEV. Follow
-    # all reverse edges, including cross-header chains, only once.
+
+def strip_head(s):
+    """Strip comments and conditional preprocessor lines from a function head for classification."""
+    return _HEAD_COND.sub('', _COMMENTS.sub(' ', s)).strip()
+
+
+def macro_users(texts):
+    """Reverse dependency map token -> {macro names whose #define body mentions token}."""
     users = {}
+    find_def = _DEFINE.finditer
+    find_w = _WORD.findall
     for text in texts:
-        for name, body in define.findall(text.replace('\\\n', ' ')):
-            for token in re.findall(r'\w+', body):
+        if '#' not in text or 'define' not in text:
+            continue
+        for m in find_def(text):
+            s = m.start()
+            nl = text.rfind('\n', 0, s)
+            if nl + 1 < s and text[nl + 1:s].strip():
+                continue
+            name = m.group(1)
+            for token in find_w(m.group(2)):
                 users.setdefault(token, set()).add(name)
+    return users
+
+
+def resolve_macros(users, seeds):
+    """All macro names transitively expanding to any name in seeds."""
+    names = set(seeds)
     todo = list(names)
     while todo:
         for name in users.get(todo.pop(), ()):
@@ -35,6 +64,11 @@ def device_macros(texts):
                 names.add(name)
                 todo.append(name)
     return names
+
+
+def device_macros(texts):
+    """The macros that stand for __device__ or __global__ (FL90_DEVI and the like)."""
+    return resolve_macros(macro_users(texts), ('__device__', '__global__'))
 
 
 _RAW_STRING_OPEN = re.compile(r'"([^()\\\s]{0,16})\(')
@@ -87,7 +121,16 @@ def skip(t, i):
 def closing(t, i, open_c='{', close_c='}'):
     """The bracket that closes the one at i, as the first branch of every #if has it (a bracket may stand in one branch only)."""
     depth, open_ifs = 0, []
-    while i < len(t):
+    n = len(t)
+    pat = _CLOSE_RE.get((open_c, close_c))
+    if pat is None:
+        pat = re.compile('[' + re.escape('/"\'#' + open_c + close_c) + ']')
+    search = pat.search
+    while i < n:
+        m = search(t, i)
+        if m is None:
+            return -1
+        i = m.start()
         j = skip(t, i)
         if j:
             if t[i] == '#':
@@ -106,15 +149,16 @@ def closing(t, i, open_c='{', close_c='}'):
                     depth = depth if first is None else first
             i = j
             continue
-        if depth == 0 and open_c == '{' and t[i] == '(':     # the head again, in another branch: a default's {} is no body
+        c = t[i]
+        if depth == 0 and open_c == '{' and c == '(':     # the head again, in another branch: a default's {} is no body
             e = closing(t, i, '(', ')')
             if e < 0:
                 return -1
             i = e + 1
             continue
-        if t[i] == open_c:
+        if c == open_c:
             depth += 1
-        elif t[i] == close_c:
+        elif c == close_c:
             depth -= 1
             if depth == 0:
                 return i
@@ -212,8 +256,14 @@ def split_kshard_forms(t, part_num):
 
 def cut(t, device, half_guard=False):
     i = last = start = stmt_start = 0
+    n = len(t)
     out = []
-    while i < len(t):
+    search = _CUT_RE.search
+    while i < n:
+        m = search(t, i)
+        if m is None:
+            break
+        i = m.start()
         j = skip(t, i)
         if j:
             if t[i] == '#':
@@ -223,15 +273,14 @@ def cut(t, device, half_guard=False):
         c = t[i]
         if c == '(':                           # an argument list, with the braces of its defaults
             e = closing(t, i, '(', ')')
-            i = len(t) if e < 0 else e + 1
+            i = n if e < 0 else e + 1
             continue
         if c in ';}':
             start = stmt_start = i + 1
         if c != '{':
             i += 1
             continue
-        head = re.sub(r'^[ \t]*#[ \t]*(?:if|ifdef|ifndef|elif|else|endif)\b(?:[^\n\\]|\\\n|\\.)*$', '',
-                      re.sub(r'//[^\n]*|/\*.*?\*/', ' ', t[start:i], flags=re.S), flags=re.M).strip()
+        head = strip_head(t[start:i])
         if re.match(r'^(inline\s+)?namespace\b|^extern\s+"C"$', head):
             i += 1
             start = stmt_start = i
@@ -248,8 +297,7 @@ def cut(t, device, half_guard=False):
                 out += [t[last:i], d]
                 last = e + 1
         elif half_guard:
-            ghead = re.sub(r'^[ \t]*#(?:[^\n\\]|\\.)*$', '',
-                           re.sub(r'//[^\n]*|/\*.*?\*/', ' ', t[stmt_start:i], flags=re.S), flags=re.M).strip()
+            ghead = _GHEAD_DIR.sub('', _COMMENTS.sub(' ', t[stmt_start:i])).strip()
             if is_nontemplate_global(ghead):
                 out += [t[last:i], '\n#if !defined(LF_KSHARD_HALF) || LF_KSHARD_HALF == 1\n',
                         body, '\n#else\n;\n#endif\n']
@@ -261,8 +309,10 @@ def cut(t, device, half_guard=False):
 def one(job):
     src, dst, device = job[:3]
     mode = job[3] if len(job) > 3 else None
-    with open(src, encoding='utf-8', errors='surrogateescape') as f:
-        t = f.read()
+    t = _PRELOADED.get(src)
+    if t is None:
+        with open(src, encoding='utf-8', errors='surrogateescape') as f:
+            t = f.read()
     if isinstance(mode, tuple) and mode[0] == 'forms':
         t = split_kshard_forms(t, mode[1])
     elif device is not None:
@@ -278,6 +328,53 @@ def one(job):
     with open(tmp, 'w', encoding='utf-8', errors='surrogateescape') as f:
         f.write(t)
     os.replace(tmp, dst)
+
+
+def collect_files(root):
+    """Collect headers, inc files, drivers and kernel shards (skip standalone *_tu.cu and non-src tests)."""
+    jobs = {}
+    for top in PORTS + tuple('cpp/' + p for p in PORTS) + ('cpp/featurise', 'cpp/rfd4p/featurise', 'cpp/relax', 'cpp', '.'):
+        for d in ('', 'src', 'src/kshard_forms') if os.path.basename(top) in PORTS else ('',):
+            for f in glob.glob(os.path.join(root, top, d, '*')):
+                if not (f.endswith(('.cuh', '.h', '.hpp', '.cu', '.inc')) and os.path.isfile(f)):
+                    continue
+                rel = os.path.normpath(os.path.relpath(f, root))
+                p = rel.replace(os.sep, '/')
+                if p.endswith('.cu'):
+                    if '/src/' not in p:
+                        continue
+                    bn = os.path.basename(p)
+                    if bn.endswith('_tu.cu') and not _KEEP_TU.match(bn):
+                        continue
+                jobs[rel] = None
+    return jobs
+
+
+def file_sha256(*paths, extra=''):
+    h = hashlib.sha256()
+    for p in paths:
+        with open(p, 'rb') as f:
+            h.update(f.read())
+        h.update(b'\0')
+    if extra:
+        h.update(extra.encode('utf-8'))
+    return h.hexdigest()
+
+
+def load_cache(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_cache(copy, filename, data):
+    path = os.path.join(copy, filename)
+    with tempfile.NamedTemporaryFile(mode='w', dir=copy, delete=False) as f:
+        json.dump(data, f)
+    os.replace(f.name, path)
 
 
 def prepare_copy(root, copy, jobs):
@@ -314,34 +411,63 @@ def prepare_copy(root, copy, jobs):
 
 
 def main(root, copy, half_forms=False):
-    jobs = {}
-    for top in PORTS + tuple('cpp/' + p for p in PORTS) + ('cpp/featurise', 'cpp/rfd4p/featurise', 'cpp/relax', 'cpp', '.'):
-        for d in ('', 'src', 'src/kshard_forms') if os.path.basename(top) in PORTS else ('',):
-            for f in glob.glob(os.path.join(root, top, d, '*')):
-                if f.endswith(('.cuh', '.h', '.hpp', '.cu', '.inc')) and os.path.isfile(f):
-                    jobs[os.path.normpath(os.path.relpath(f, root))] = None
-    texts = []
+    jobs = collect_files(root)
+    script_key = file_sha256(os.path.abspath(__file__), extra=f'half={int(half_forms)}')
+    raw, shas = {}, {}
     for f in jobs:
-        with open(os.path.join(root, f), encoding='utf-8', errors='surrogateescape') as h:
-            texts.append(h.read())
-    device = device_macros(texts)
+        src = os.path.join(root, f)
+        with open(src, 'rb') as h:
+            data = h.read()
+        raw[f] = data
+        shas[f] = hashlib.sha256(data).hexdigest()
+
+    cache_path = os.path.join(copy, '.host-cut-cache.json')
+    cache = load_cache(cache_path)
+    if (cache.get('script_key') == script_key and cache.get('files') == shas
+            and os.path.isfile(os.path.join(copy, '.host-cut-files.json'))
+            and all(os.path.isfile(os.path.join(copy, f)) for f in jobs)):
+        print(f'{len(jobs)} files, {cache.get("n_device", 0)} device macros (cached)')
+        return
+
+    texts = {f: raw[f].decode('utf-8', errors='surrogateescape') for f in jobs}
+    device = device_macros(texts.values())
+    full_key = hashlib.sha256((script_key + '\0' + ','.join(sorted(device))).encode('utf-8')).hexdigest()
     prepare_copy(root, copy, jobs)
+    prev_files = cache.get('files', {}) if cache.get('full_key') == full_key else {}
+
     cutting = tuple(f'{c}{p}/src/' for p in PORTS for c in ('', 'cpp/')) + ('plm/',)
     work = []
-    for f in jobs:
-        src, dst = os.path.join(root, f), os.path.join(copy, f)
-        if half_forms and re.match(r'^af3/src/kshard_forms/[1-6]\.inc$', f.replace(os.sep, '/')):
-            pnum = int(os.path.splitext(os.path.basename(f))[0])
-            work.append((src, dst, None, ('forms', pnum)))
-        elif f.startswith(cutting) and f.endswith(('.cuh', '.cu')):
-            work.append((src, dst, device, 'half_guard' if half_forms else None))
+    _PRELOADED.clear()
+    try:
+        for f in jobs:
+            src, dst = os.path.join(root, f), os.path.join(copy, f)
+            if prev_files.get(f) == shas[f] and os.path.isfile(dst):
+                continue
+            _PRELOADED[src] = texts[f]
+            if half_forms and re.match(r'^af3/src/kshard_forms/[1-6]\.inc$', f.replace(os.sep, '/')):
+                pnum = int(os.path.splitext(os.path.basename(f))[0])
+                work.append((src, dst, None, ('forms', pnum)))
+            elif f.startswith(cutting) and f.endswith(('.cuh', '.cu')):
+                work.append((src, dst, device, 'half_guard' if half_forms else None))
+            else:
+                work.append((src, dst, None, None))
+        work.sort(key=lambda w: -len(_PRELOADED[w[0]]))
+        if len(work) <= 8:
+            for w in work:
+                one(w)
         else:
-            work.append((src, dst, None, None))
-    work.sort(key=lambda w: -os.path.getsize(w[0]))
-    with Pool(min(16, os.cpu_count() or 1)) as pool:
-        for _ in pool.imap_unordered(one, work):
-            pass
-    print(f'{len(work)} files, {len(device) - 2} device macros')
+            with Pool(min(16, os.cpu_count() or 1, len(work))) as pool:
+                for _ in pool.imap_unordered(one, work):
+                    pass
+    finally:
+        _PRELOADED.clear()
+    save_cache(copy, '.host-cut-cache.json', {
+        'script_key': script_key,
+        'full_key': full_key,
+        'n_device': len(device) - 2,
+        'files': shas,
+    })
+    print(f'{len(jobs)} files, {len(device) - 2} device macros')
 
 
 if __name__ == '__main__':

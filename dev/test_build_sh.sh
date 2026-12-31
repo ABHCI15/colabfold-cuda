@@ -880,7 +880,8 @@ printf '#include "../right side/leaf.h"\n#include "link.h"\n' > "$SB4/left/sibli
 # The compiler looks up leaf.h beside left/link.h, not beside its target.
 printf '#include "leaf.h"\n#include "../left/first.h"\n' > "$SB4/right side/start.h"
 touch "$SB4/left/leaf.h" "$SB4/right side/leaf.h" "$SB4/left/unused.h"
-# Count just the sibling scans. A time threshold would depend on host load.
+# Count just the sibling scans. With python3 on PATH, includes() walks in one process (zero sed forks);
+# also test the bash/sed fallback without python3 to keep its 64-file batch bound covered.
 cat > "$SB4/bin/sed" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in */left/sibling*.h*) echo "$(( $# - 2 ))" >> "$SCANS" ;; esac
@@ -888,10 +889,22 @@ exec "$REAL_SED" "$@"
 EOF
 chmod +x "$SB4/bin/sed"
 REAL_SED="$(command -v sed)" SCANS="$SB4/scans" run4
-rm "$SB4/bin/sed"
 want4 "new include graph" 1 1 1
+if command -v python3 >/dev/null 2>&1; then
+  [ ! -s "$SB4/scans" ] || { echo "FAIL: python3 includes() unexpectedly forked sed" >&2; exit 1; }
+  cat > "$SB4/bin/python3" <<'EOF'
+#!/usr/bin/env bash
+exit 127
+EOF
+  chmod +x "$SB4/bin/python3"
+  # Temporarily shadow python3 so includes() exercises the bash/sed fallback directly.
+  rm -f "$SB4/cf-af3" "$SB4/cf-af3.arch" "$SB4/scans"
+  REAL_SED="$(command -v sed)" SCANS="$SB4/scans" run4
+  rm "$SB4/bin/python3"
+fi
+rm "$SB4/bin/sed"
 awk '$1 > 64 { bad=1 } { n+=$1 } END { exit (bad || n != 70 || NR != 2) }' "$SB4/scans" ||
-  { echo "FAIL: expected two bounded scans of 70 siblings, got $(wc -l < "$SB4/scans")" >&2; exit 1; }
+  { echo "FAIL: expected two bounded scans of 70 siblings, got $(wc -l < "$SB4/scans" 2>/dev/null || echo 0)" >&2; exit 1; }
 echo change > "$SB4/left/unused.h"
 run4
 want4 "unreferenced sibling" 0 0 0

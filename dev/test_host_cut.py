@@ -195,6 +195,25 @@ class CutTests(unittest.TestCase):
         self.assertTrue(out.startswith(src[:src.index('inline void after')]))      # left whole, both heads
         self.assertNotIn('other()', out)
 
+    def test_warm_cache_skips_unchanged_and_rebuilds_edited(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'repo'
+            out = Path(tmp) / 'cut'
+            (root / 'af3' / 'src').mkdir(parents=True)
+            hdr = root / 'af3' / 'src' / 'h.cuh'
+            hdr.write_text('inline void h() {\n  f(1);\n}\n')
+            host_cut.main(str(root), str(out))
+            cut_hdr = out / 'af3' / 'src' / 'h.cuh'
+            self.assertTrue((out / '.host-cut-cache.json').is_file())
+            self.assertNotIn('f(1)', cut_hdr.read_text())
+            before = cut_hdr.stat()
+            host_cut.main(str(root), str(out))
+            self.assertEqual((before.st_ino, before.st_mtime_ns),
+                             (cut_hdr.stat().st_ino, cut_hdr.stat().st_mtime_ns))
+            hdr.write_text('__global__ void k() {\n  g(2);\n}\n')
+            host_cut.main(str(root), str(out))
+            self.assertIn('g(2)', cut_hdr.read_text())
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -14,7 +14,9 @@ SYSTEM = {"#include <" + h + ">" for h in
 
 def lines(path):
     text = path.read_text().replace("\\\n", "")
-    if any(mark in text for mark in ('/*', '%:', '??')) or re.search(r'\b(?:u8|[LuU])?R"|\\[ \t]+\n', text):
+    if (any(mark in text for mark in ('/*', '%:', '??'))
+            or ('R"' in text and re.search(r'\b(?:u8|[LuU])?R"', text))
+            or ('\\' in text and re.search(r'\\[ \t]+\n', text))):
         return []
     return [s for s in (line.partition("//")[0].strip() for line in text.split("\n")) if s]
 

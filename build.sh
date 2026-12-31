@@ -341,6 +341,42 @@ pids=()
 # the stamps below hash these too, so a header another port's kernel pulls in (af3 including one of ef2/src's, say)
 # rebuilds that port without being named in the lists below by hand
 includes() {
+  if command -v python3 >/dev/null 2>&1 && python3 - "$@" <<'PY'
+import os, re, sys
+inc_re = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]*)"', re.M)
+seen, todo, real_dirs = set(), [], {}
+for f in sys.argv[1:]:
+    if os.path.isfile(f):
+        todo.append(f)
+while todo:
+    f = todo.pop()
+    d, bn = os.path.split(f)
+    base = real_dirs.get(d)
+    if base is None:
+        base = os.path.realpath(d or '.')
+        real_dirs[d] = base
+    p = os.path.join(base, bn)
+    if p in seen:
+        continue
+    seen.add(p)
+    try:
+        with open(p, 'rb') as h:
+            raw = h.read()
+    except OSError:
+        continue
+    if raw.startswith(b'\xef\xbb\xbf'):
+        raw = raw[3:]
+    text = raw.decode('utf-8', errors='surrogateescape')
+    for m in inc_re.finditer(text):
+        np = os.path.join(base, m.group(1))
+        if os.path.isfile(np):
+            todo.append(np)
+if seen:
+    sys.stdout.write('\n'.join(sorted(seen)) + '\n')
+PY
+  then
+    return
+  fi
   local -A seen=(); local todo=() batch=() dir base f inc p
   for f in "$@"; do [ -f "$f" ] && todo+=("$f"); done
   while [ ${#todo[@]} -gt 0 ]; do
@@ -404,7 +440,8 @@ build_standalone() {
     [ "$x" != "$standalone_src" ] || cc+=(-DLF_FEAT_PART=0)
     # (parts 5 to 8 need 0.5 to 1.2 GB, the others 2.0 to 2.6)
     case "$x" in *_part[5-8].cpp) part_mib=1280 ;; *) part_mib=2816 ;; esac
-    start_build_job $part_mib "${cc[@]}" -c "$x" -o "$part_dir/$(basename "$x" .cpp).o" || { ok=1; break; }
+    x_base="${x##*/}"
+    start_build_job $part_mib "${cc[@]}" -c "$x" -o "$part_dir/${x_base%.cpp}.o" || { ok=1; break; }
     [ "$x" != "$standalone_src" ] || unset 'cc[-1]'
     part_pids+=("$build_pid")
   done
@@ -1010,20 +1047,57 @@ for port in "${ports[@]}"; do
   # (compiled to an object while standalone.o builds, then linked once it has)
   # (a port's other src/*.cu - af2's fp8pair.cu - compiled as units of their own and linked: a kernel's code depends on the
   # size of the unit it is compiled in, af2/src/fp8pair.cuh)
-  others=(); for x in "$here/$port"/src/*.cu; do [ "$(basename "$x")" = "$port.cu" ] || others+=("$x"); done
+  others=(); for x in "$here/$port"/src/*.cu; do [ "${x##*/}" = "$port.cu" ] || others+=("$x"); done
   # (msap and bioemu2 run ef2's trunk, whose e4m3 triangle kernels are a unit of ef2's own - fp8tri.cu - linked in too)
   case "$port" in msap|bioemu2) others+=("$here/ef2/src/fp8tri.cu") ;; esac
   [ "$port" != ef2 ] || others+=("$here/af3/src/glu256_80_tu.cu")
   # (af2 links omm's relax - AlphaFold2's amber relax, cf-af2 --relax - as a unit of its own: the CUDA backend in
   # omm/relax, the shared code in cpp/relax, both on its include path)
   [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu" "${af2_hopper[@]}")
+  # Overlap source-tree preparation (host_cut, device_cut, optin_units) before launching compiles.
+  port_kcut=""; kcut_pid=""; dcut_pid=""; optin_pid=""; optin_out="$job_dir/dormant.$port"
+  if [ -n "$use_cut" ]; then
+    case " $archflags ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in *sm_7[0-9]*|*"LF_KSHARD_EXPLICIT=0 "*) port_kcut="" ;; *)
+      if [ -n "$wide_af3" ]; then
+        if [ -z "$kcut_w_done" ]; then
+          kcut_w_done=1
+          kcut_w="$job_dir/cut_w"; [ -z "$incremental" ] || kcut_w="$here/.kcut/v1w"
+          python3 "$here/dev/host_cut.py" --half-forms "$here" "$kcut_w" >> "$log" 2>&1 &
+          kcut_pid=$!
+        fi
+        port_kcut="$kcut_w"
+      else
+        if [ -z "$kcut_done" ]; then
+          kcut_done=1
+          kcut="$job_dir/cut"; [ -z "$incremental" ] || kcut="$here/.kcut/v1"      # (its paths stand in the kept objects' lists of dependencies)
+          python3 "$here/dev/host_cut.py" "$here" "$kcut" >> "$log" 2>&1 &
+          kcut_pid=$!
+        fi
+        port_kcut="$kcut"
+      fi ;;
+    esac
+  fi
+  if [ -n "$use_dcut" ] && [ -z "$dcut_done" ]; then
+    dcut_done=1
+    case " $archflags ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in
+      *sm_7[0-9]*|*"LF_DEVICE_CUT=0 "*|*" -g "*|*" -G "*|*" -lineinfo "*|*" --generate-line-info "*|*" --debug "*|*" --device-debug "*) ;;
+      *)
+        dcut="$job_dir/dcut"; [ -z "$incremental" ] || dcut="$here/.dcut/v1"
+        python3 "$here/dev/device_cut.py" "$here" "$dcut" >> "$log" 2>&1 &
+        dcut_pid=$! ;;
+    esac
+  fi
+  if [ ${#others[@]} -gt 1 ] && [ -n "$optin_filter" ] && [ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" ] && command -v python3 >/dev/null; then
+    python3 "$optin_filter" "$here/$port/src" ${defines[@]+"${defines[@]}"} > "$optin_out" 2>>"$log" &
+    optin_pid=$!
+  fi
   # Start a driver's shards first, then OFold and the heavy Hopper units, so they overlap with the driver.
   if [ ${#others[@]} -gt 1 ]; then
     # Some opt-in units contain neither device code nor a host fallback until
     # their flag is set. Compile as usual for extra nvcc options or unknown layouts.
     dormant=""
-    if [ -n "$optin_filter" ] && [ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" ] && command -v python3 >/dev/null; then
-      dormant="$(python3 "$optin_filter" "$here/$port/src" ${defines[@]+"${defines[@]}"} 2>>"$log")" || dormant=""
+    if [ -n "$optin_pid" ]; then
+      if wait "$optin_pid"; then dormant="$(cat "$optin_out" 2>/dev/null || true)"; fi
     fi
     heavy=(); med=(); rest=(); shards=()
     for x in "${others[@]}"; do
@@ -1093,7 +1167,7 @@ for port in "${ports[@]}"; do
         rfd4p:tc5pairtr_tu.cu|rfd4p:tc5triin_tu.cu|rfd4p:tc5triout_tu.cu)
           [ -z "$omit_sm100" ] || continue ;;
       esac
-      case "$port:$(basename "$x")" in
+      case "$port:${x##*/}" in
         af3:kshard[789]_tu.cu) heavy+=("$x") ;;
         *:kshard*_tu.cu) shards+=("$x") ;;
         *:trunk_driver_tu.cu|*:pair_driver_tu.cu|*:heads_driver_tu.cu) heavy=("$x" ${heavy[@]+"${heavy[@]}"}) ;;
@@ -1108,38 +1182,18 @@ for port in "${ports[@]}"; do
     done
     others=(${shards[@]+"${shards[@]}"} ${heavy[@]+"${heavy[@]}"} ${med[@]+"${med[@]}"} ${rest[@]+"${rest[@]}"})
   fi
-  # The parts of a driver (af3/src/kshard.h) name their kernels in src/kshard_forms, so they need none of the host code of their headers:
-  # one copy of the sources without it for all ports. Without python3, and before sm_80 (whose device pass skips launches the host pass
-  # compiles), a part is compiled the full way.
-  if [ -n "$use_cut" ]; then
-    case " $archflags ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in *sm_7[0-9]*|*"LF_KSHARD_EXPLICIT=0 "*) port_kcut="" ;; *)
-      if [ -n "$wide_af3" ]; then
-        if [ -z "$kcut_w_done" ]; then
-          kcut_w_done=1
-          kcut_w="$job_dir/cut_w"; [ -z "$incremental" ] || kcut_w="$here/.kcut/v1w"
-          python3 "$here/dev/host_cut.py" --half-forms "$here" "$kcut_w" >> "$log" 2>&1 || { echo "no short kernel parts (dev/host_cut.py)" >> "$log"; kcut_w=""; }
-        fi
-        port_kcut="$kcut_w"
-      else
-        if [ -z "$kcut_done" ]; then
-          kcut_done=1
-          kcut="$job_dir/cut"; [ -z "$incremental" ] || kcut="$here/.kcut/v1"      # (its paths stand in the kept objects' lists of dependencies)
-          python3 "$here/dev/host_cut.py" "$here" "$kcut" >> "$log" 2>&1 || { echo "no short kernel parts (dev/host_cut.py)" >> "$log"; kcut=""; }
-        fi
-        port_kcut="$kcut"
-      fi ;;
-    esac
-  else
-    port_kcut=""
+  if [ -n "$kcut_pid" ]; then
+    if ! wait "$kcut_pid"; then
+      echo "no short kernel parts (dev/host_cut.py)" >> "$log"
+      if [ -n "$wide_af3" ]; then kcut_w=""; else kcut=""; fi
+      port_kcut=""
+    fi
   fi
-  if [ -n "$use_dcut" ] && [ -z "$dcut_done" ]; then
-    dcut_done=1
-    case " $archflags ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in
-      *sm_7[0-9]*|*"LF_DEVICE_CUT=0 "*|*" -g "*|*" -G "*|*" -lineinfo "*|*" --generate-line-info "*|*" --debug "*|*" --device-debug "*) ;;
-      *)
-        dcut="$job_dir/dcut"; [ -z "$incremental" ] || dcut="$here/.dcut/v1"
-        python3 "$here/dev/device_cut.py" "$here" "$dcut" >> "$log" 2>&1 || { echo "no device-cut drivers (dev/device_cut.py)" >> "$log"; dcut=""; } ;;
-    esac
+  if [ -n "$dcut_pid" ]; then
+    if ! wait "$dcut_pid"; then
+      echo "no device-cut drivers (dev/device_cut.py)" >> "$log"
+      dcut=""
+    fi
   fi
   # Queue each port independently but account for all compilers, including the C++ jobs, together.
   # (MiB: the peaks of sm_89 and sm_90 builds with CUDA 12.8, rounded up)
@@ -1149,10 +1203,11 @@ for port in "${ports[@]}"; do
     # Cards before sm_80 stay at -O0: their device pass skips launches the host pass compiles, LF_REG_STAGES in af3/src/flash.cuh, and the driver
     # then asks for launchers of kernels that have no code there, which -O1 drops.)
     pnum="${x##*/kshard}"; pnum="${pnum%_tu.cu}"
+    x_stem="${x##*/}"; x_stem="${x_stem%.cu}"
     if [ -n "$wide_af3" ] && [ -n "$use_cut" ] && [ -n "$port_kcut" ] && [[ "$x" == */kshard[1-6]_tu.cu ]] && grep -q LF_KSHARD_EXPLICIT "$x" && grep -q LF_KSHARD_HALF "$port_kcut/$port/src/kshard_forms/$pnum.inc" 2>/dev/null; then
-      shard_objs+=("$out.$(basename "$x" .cu).h1.o" "$out.$(basename "$x" .cu).h2.o")
+      shard_objs+=("$out.$x_stem.h1.o" "$out.$x_stem.h2.o")
     else
-      case "$x" in */kshard*_tu.cu) shard_objs+=("$out.$(basename "$x" .cu).o") ;; *) objs+=("$out.$(basename "$x" .cu).o") ;; esac
+      case "$x" in */kshard*_tu.cu) shard_objs+=("$out.$x_stem.o") ;; *) objs+=("$out.$x_stem.o") ;; esac
     fi
   done
   objs+=(${shard_objs[@]+"${shard_objs[@]}"})
@@ -1219,7 +1274,7 @@ for port in "${ports[@]}"; do
           flash90_4x4*|flash90_long*) unit_mib=2560 ;;
           *) unit_mib=1024 ;;
         esac
-        inc=(); [ "$(basename "$x")" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax")
+        inc=(); [ "${x##*/}" != relax_lib.cu ] || inc=(-I"$here/omm/relax" -I"$here/cpp/relax")
         # (their shared state a thread's own, as cf-af2 has it for --multi: af2.cu's LF_TLS)
         opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local ${af2_only_flag[@]+"${af2_only_flag[@]}"}) ;; *:*/kshard*_tu.cu) inc=(${gstub[@]+"${gstub[@]}"} ${af2_only_flag[@]+"${af2_only_flag[@]}"}); case "$archflags" in *sm_7[0-9]*) opt=-O0 ;; esac ;; af3:*/diffusion_driver_tu.cu|af3:*/trunk_driver_tu.cu|af3:*/pair_driver_tu.cu|af3:*/heads_driver_tu.cu|af3:*/ofold_driver_tu.cu) inc=(${gstub[@]+"${gstub[@]}"}) ;; esac
         # The same sources have separate objects in the two ports. LF_AF2_ONLY is unset in joint builds.
@@ -1231,7 +1286,7 @@ for port in "${ports[@]}"; do
         if [ -n "$omit_h90_attn" ] && [ "${x##*/}" = flash90_4x4_8_tu.cu ]; then
           cmd+=(-DLF_BUILD_NO_FL90_TAILS=1)
         fi
-        obj="$out.$(basename "$x" .cu).o"; how=compile_obj
+        x_stem="${x##*/}"; obj="$out.${x_stem%.cu}.o"; how=compile_obj
         pnum="${x##*/kshard}"; pnum="${pnum%_tu.cu}"
         if [ -n "$wide_af3" ] && [ -n "$use_cut" ] && [ -n "$port_kcut" ] && [[ "$x" == */kshard[1-6]_tu.cu ]] && grep -q LF_KSHARD_EXPLICIT "$x" && grep -q LF_KSHARD_HALF "$port_kcut/$port/src/kshard_forms/$pnum.inc" 2>/dev/null; then
           full_mib=$unit_mib

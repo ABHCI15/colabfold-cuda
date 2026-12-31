@@ -121,6 +121,65 @@ class DeviceCutTest(unittest.TestCase):
             device_cut.main(repo, out)
             self.assertEqual(int(os.path.getmtime(cut_hdr)), 1_000_000)
 
+    def test_conditional_params_and_dual_head_brace_default(self):
+        src = (
+            '__global__ void condParamK(int a\n'
+            '#if FLAG_A && \\\n'
+            '    FLAG_B\n'
+            ', int b = 0\n'
+            '#endif\n'
+            ') {\n'
+            '  int x = a + 1;\n'
+            '  (void)x;\n'
+            '}\n'
+            '__global__ void\n'
+            '#if OPT\n'
+            'splitParenK(int a,\n'
+            '#else\n'
+            'splitParenK(float a,\n'
+            '#endif\n'
+            '            int b) {\n'
+            '  int y = b + 2;\n'
+            '  (void)y;\n'
+            '}\n'
+            '#if FLAG\n'
+            'inline void dualHost(int a, const F& f = {}, int b = 0) {\n'
+            '#else\n'
+            'inline void dualHost(int a, const F& f = {}) {\n'
+            '#endif\n'
+            '  call(a);\n'
+            '}\n'
+            '__device__ int afterDual(int z) {\n'
+            '  return z * 7;\n'
+            '}\n'
+        )
+        out = device_cut.cut_device(src, {'__device__', '__global__'}, {'__host__'})
+        self.assertEqual(out.count('\n'), src.count('\n'))
+        self.assertNotIn('int x = a + 1;', out)
+        self.assertIn('int y = b + 2;', out)
+        self.assertIn('call(a);', out)
+        self.assertNotIn('return z * 7;', out)
+
+    def test_warm_cache_skips_unchanged_and_rebuilds_edited(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = os.path.join(td, 'repo')
+            out = os.path.join(td, 'dcut')
+            os.makedirs(os.path.join(repo, 'af3', 'src'))
+            hdr = os.path.join(repo, 'af3', 'src', 'k.cuh')
+            with open(hdr, 'w') as f:
+                f.write('__global__ void k() {\n  int a = 1;\n}\n')
+            device_cut.main(repo, out)
+            cut_hdr = os.path.join(out, 'af3', 'src', 'k.cuh')
+            self.assertTrue(os.path.isfile(os.path.join(out, '.device-cut-cache.json')))
+            os.utime(cut_hdr, (2_000_000, 2_000_000))
+            device_cut.main(repo, out)
+            self.assertEqual(int(os.path.getmtime(cut_hdr)), 2_000_000)
+            with open(hdr, 'w') as f:
+                f.write('inline void h() { f(); }\n')
+            device_cut.main(repo, out)
+            with open(cut_hdr) as f:
+                self.assertIn('inline void h()', f.read())
+
 
 if __name__ == '__main__':
     unittest.main()
