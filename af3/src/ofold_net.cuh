@@ -1047,7 +1047,81 @@ inline void trunkInit(const Ctx& c, Trunk& t) {
   zero(t.s, (size_t)c.T * t.Cs * 4); zero(t.z, P * t.Cz * pb);
 }
 
+#ifndef LF_OFOLD_TEMPL_INIT_OPT
+#define LF_OFOLD_TEMPL_INIT_OPT 0
+#endif
+#if LF_OFOLD_TEMPL_INIT_OPT < 0 || LF_OFOLD_TEMPL_INIT_OPT > 1
+#error "LF_OFOLD_TEMPL_INIT_OPT must be 0 or 1"
+#endif
+
 // ---------------------------------------------------------------- template embedder
+#if LF_OFOLD_TEMPL_INIT_OPT
+// Exact FP32 C=64 vectorized kernel (maxDiff <= 1e-6): caches wtp[0..39,184..187] and
+// 64 pairs of dist/uv/scalars/rt in SMEM, uses coalesced float4 LDG.128/STG.128 on proj/tp.
+template <int PAIRS_PER_CTA>
+__global__ void __launch_bounds__(256)
+templInitVec4K(float* __restrict__ tp, const float* __restrict__ proj,
+               const float* __restrict__ wtp, const float* __restrict__ dist, const float* __restrict__ pb,
+               const float* __restrict__ uv, const float* __restrict__ fr_, const int* __restrict__ rt,
+               const float* __restrict__ gmask, const float* __restrict__ pm, int T) {
+  constexpr int C = 64, C4 = 16;
+  __shared__ float sW[44][C + 1];
+  __shared__ float sD[PAIRS_PER_CTA][39];
+  __shared__ float sU[PAIRS_PER_CTA][3];
+  __shared__ float sSc[PAIRS_PER_CTA][4];
+  __shared__ int sRi[PAIRS_PER_CTA], sRj[PAIRS_PER_CTA];
+  const int tid = (int)threadIdx.x;
+  for (int idx = tid; idx < C * 44; idx += 256) {
+    const int c = idx / 44, k = idx % 44;
+    sW[k][c] = wtp[(size_t)c * 188 + ((k < 40) ? k : (144 + k))];
+  }
+  const size_t P = (size_t)T * (size_t)T;
+  const size_t q0 = (size_t)blockIdx.x * PAIRS_PER_CTA;
+  const int rem = (q0 + PAIRS_PER_CTA <= P) ? PAIRS_PER_CTA : (int)(P - q0);
+  for (int idx = tid; idx < rem * 39; idx += 256) sD[idx / 39][idx % 39] = __ldg(&dist[q0 * 39 + idx]);
+  if (tid < rem * 3) sU[tid / 3][tid % 3] = __ldg(&uv[q0 * 3 + tid]);
+  if (tid < rem) {
+    const size_t q = q0 + (size_t)tid;
+    sSc[tid][0] = __ldg(&gmask[q]); sSc[tid][1] = __ldg(&pb[q]); sSc[tid][2] = __ldg(&fr_[q]); sSc[tid][3] = __ldg(&pm[q]);
+    const int i = (int)(q / (size_t)T), j = (int)(q - (size_t)i * (size_t)T);
+    sRi[tid] = __ldg(&rt[i]); sRj[tid] = __ldg(&rt[j]);
+  }
+  __syncthreads();
+  const int c4 = tid & (C4 - 1), c0 = c4 * 4, laneQ = tid >> 4;
+  const float* w0 = wtp + (size_t)(c0 + 0) * 188;
+  const float* w1 = wtp + (size_t)(c0 + 1) * 188;
+  const float* w2 = wtp + (size_t)(c0 + 2) * 188;
+  const float* w3 = wtp + (size_t)(c0 + 3) * 188;
+  for (int pq = laneQ; pq < rem; pq += 16) {
+    const float g = sSc[pq][0], pbm = sSc[pq][1], frm = sSc[pq][2], pmq = sSc[pq][3];
+    const float dm = pbm * pmq, um = frm * pmq;
+    float vd0 = 0.f, vd1 = 0.f, vd2 = 0.f, vd3 = 0.f;
+#pragma unroll 4
+    for (int k = 0; k < 39; ++k) {
+      const float d = sD[pq][k];
+      vd0 = fmaf(sW[k][c0 + 0], d, vd0);
+      vd1 = fmaf(sW[k][c0 + 1], d, vd1);
+      vd2 = fmaf(sW[k][c0 + 2], d, vd2);
+      vd3 = fmaf(sW[k][c0 + 3], d, vd3);
+    }
+    const float u0 = sU[pq][0], u1 = sU[pq][1], u2 = sU[pq][2];
+    const float vu0 = fmaf(sW[40][c0 + 0], u0, fmaf(sW[41][c0 + 0], u1, sW[42][c0 + 0] * u2));
+    const float vu1 = fmaf(sW[40][c0 + 1], u0, fmaf(sW[41][c0 + 1], u1, sW[42][c0 + 1] * u2));
+    const float vu2 = fmaf(sW[40][c0 + 2], u0, fmaf(sW[41][c0 + 2], u1, sW[42][c0 + 2] * u2));
+    const float vu3 = fmaf(sW[40][c0 + 3], u0, fmaf(sW[41][c0 + 3], u1, sW[42][c0 + 3] * u2));
+    const int ri = sRi[pq], rj = sRj[pq];
+    const size_t t4 = (q0 + (size_t)pq) * C4 + (size_t)c4;
+    const float4 pr = reinterpret_cast<const float4*>(proj)[t4];
+    float4 o;
+    o.x = pr.x + g * (vd0 * dm + sW[39][c0 + 0] * pbm + vu0 * um + sW[43][c0 + 0] * frm) + __ldg(&w0[40 + ri]) + __ldg(&w0[112 + rj]);
+    o.y = pr.y + g * (vd1 * dm + sW[39][c0 + 1] * pbm + vu1 * um + sW[43][c0 + 1] * frm) + __ldg(&w1[40 + ri]) + __ldg(&w1[112 + rj]);
+    o.z = pr.z + g * (vd2 * dm + sW[39][c0 + 2] * pbm + vu2 * um + sW[43][c0 + 2] * frm) + __ldg(&w2[40 + ri]) + __ldg(&w2[112 + rj]);
+    o.w = pr.w + g * (vd3 * dm + sW[39][c0 + 3] * pbm + vu3 * um + sW[43][c0 + 3] * frm) + __ldg(&w3[40 + ri]) + __ldg(&w3[112 + rj]);
+    reinterpret_cast<float4*>(tp)[t4] = o;
+  }
+}
+#endif
+
 __global__ void templInitK(float* tp, const float* proj, const float* wtp, const float* dist, const float* pb,
                            const float* uv, const float* fr_, const int* rt, const float* gmask, const float* pm, int T, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1078,6 +1152,14 @@ inline void templateEmbedder(const Ctx& c, PT* z, int Cz, const float* mask2T) {
   zero(upd, P * Ct * 4);
   const int nb = dimP("template_embedder/pair_update_stack/blocks/transition/input_norm/weight", 0);
   for (int i = 0; i < c.NT; ++i) {
+#if LF_OFOLD_TEMPL_INIT_OPT
+    if (!EXACT && Ct == 64 && P > 0 && c.T > 0 &&
+        ((((uintptr_t)tp | (uintptr_t)proj) & 15u) == 0)) {
+      templInitVec4K<64><<<blocks(P, 64), 256, 0, STREAM>>>(tp, proj, p("template_projection/weight"), c.tDist + i * P * 39, c.tPb + i * P,
+                                                            c.tUv + i * P * 3, c.tFr + i * P, c.tRt + (size_t)i * c.T, c.sameChainMask,
+                                                            c.pairMask, c.T);
+    } else
+#endif
     templInitK<<<blocks(P * Ct), 256, 0, STREAM>>>(tp, proj, p("template_projection/weight"), c.tDist + i * P * 39, c.tPb + i * P,
                                                    c.tUv + i * P * 3, c.tFr + i * P, c.tRt + (size_t)i * c.T, c.sameChainMask,
                                                    c.pairMask, c.T, Ct);
