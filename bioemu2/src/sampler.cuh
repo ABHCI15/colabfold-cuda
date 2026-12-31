@@ -152,7 +152,8 @@ be2AugmentK(float* __restrict__ xAll, const float* __restrict__ mask,
 //   x_next    = x_aligned + f * (x_aligned - d)
 __global__ void __launch_bounds__(256)
 be2RigidAlignEulerK(float* __restrict__ xAll, const float* __restrict__ targetAll,
-                    const float* __restrict__ w, int n, double f)
+                    const float* __restrict__ w, int n, double f,
+                    const StepParamsDev* __restrict__ stepP = nullptr)
 #if LF_OWN(0)
 {
   __shared__ double sRed[8][9];
@@ -319,6 +320,11 @@ be2RigidAlignEulerK(float* __restrict__ xAll, const float* __restrict__ targetAl
     for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) { double s = 0; for (int k = 0; k < 3; ++k) s += uu[i * 3 + k] * (k == 2 ? sign : 1) * vv[j * 3 + k]; sR[i * 3 + j] = s; }
   }
   __syncthreads();
+#if LF_BE2_SAMPLER_GRAPH
+  if (stepP) f = stepP->f;
+#else
+  (void)stepP;
+#endif
   const double r00 = sR[0], r01 = sR[1], r02 = sR[2];
   const double r10 = sR[3], r11 = sR[4], r12 = sR[5];
   const double r20 = sR[6], r21 = sR[7], r22 = sR[8];
@@ -384,6 +390,7 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
   SamplerCondCache& cached = SAMPLER_COND;
   const bool sameCond = (steps > 0 && cached.sc0 == d.sc0 && cached.T == d.T &&
                          cached.layers == d.layers && cached.dynGate == d.dynGate && cached.tEmb == hTEmb);
+  if (!sameCond) cached.forget();
   float* cndAll = sameCond ? scratch<float>("be2.sc.cndAll", (size_t)steps * (d.T + 1) * 768)
                            : precomputeAllSingleCond(d, hTEmb);
   const int Ca = 128, Dt = 768, Dc = Dt + Ca;
@@ -405,10 +412,13 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
   int curCondBase = reuseAllCond ? 0 : -1;
   int curCondB = reuseAllCond ? steps : 0;
   if (steps > 0 && !reuseAllCond) {
+    // Invalidate before overwriting shared cond buffers so a partial batch (e.g. 4 -> 2 -> 4
+    // in a propagation chain) or mid-computation OOM can never leave a stale full-batch key.
+    cached.forget();
     curCondBase = 0;
     curCondB = std::min(condBatch, steps);
     computeStepCondBatch(d, cndAll, curCondB, condAAll, condTAll, cqcAll, cscAll);
-    if (condBatch == steps) {
+    if (curCondB == steps) {
       cached.sc0 = d.sc0;
       cached.T = d.T;
       cached.layers = d.layers;
@@ -445,7 +455,12 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
     constexpr int RNG_RING = 8;
     const size_t rshBytes = (size_t)n * 12 * sizeof(double);
     const size_t noiseBytes = per * (size_t)n * sizeof(float);
+#if LF_BE2_SAMPLER_GRAPH
+    const size_t stepOff = (rshBytes + noiseBytes + 15) & ~size_t(15);
+    const size_t slotBytes = (stepOff + sizeof(StepParamsDev) + 63) & ~size_t(63);
+#else
     const size_t slotBytes = (rshBytes + noiseBytes + 63) & ~size_t(63);
+#endif
     static char* pinnedRing = nullptr;
     static size_t pinnedRingCap = 0;
     static cudaEvent_t slotEv[RNG_RING] = {};
@@ -461,6 +476,9 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
     }
     auto slotRsh = [&](int sl) { return (double*)(pinnedRing + sl * slotBytes); };
     auto slotNoise = [&](int sl) { return (float*)(pinnedRing + sl * slotBytes + rshBytes); };
+#if LF_BE2_SAMPLER_GRAPH
+    auto slotStepP = [&](int sl) { return (StepParamsDev*)(pinnedRing + sl * slotBytes + stepOff); };
+#endif
     auto fillSlot = [&](int stepIdx, int sl) {
       const double sigma = levels[stepIdx], next = levels[stepIdx + 1];
       const double gamma = next > s.gammaMin ? s.gamma0 : 0;
@@ -477,6 +495,9 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
     double* dRsh = scratch<double>("be2.smp.rsh", (size_t)n * 12);
     float* dNoise = scratch<float>("be2.smp.noise", per * (size_t)n);
     float* dMask = scratch<float>("be2.smp.mask", N);
+#if LF_BE2_SAMPLER_GRAPH
+    StepParamsDev* dStepP = scratch<StepParamsDev>("be2.smp.stepP", 1);
+#endif
     CK(cudaMemcpyAsync(dMask, mask.data(), (size_t)N * sizeof(float), cudaMemcpyHostToDevice, STREAM));
     for (int p = 0; p < n; ++p) {
       std::copy(x[p].begin(), x[p].end(), hx + per * p);
@@ -485,12 +506,61 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
     CK(cudaMemcpyAsync(dx, hx, per * (size_t)n * sizeof(float), cudaMemcpyHostToDevice, STREAM));
     if (comp) CK(cudaMemcpyAsync(dc, hc, per * (size_t)n * sizeof(float), cudaMemcpyHostToDevice, STREAM));
 
+#if LF_BE2_SAMPLER_GRAPH
+    // Drain pending async copies, destroy any captured graph, and restore SLOT_CAPTURED on both
+    // normal exit and job-level exception/OOM unwind so --serve never leaks a graph or stale slots.
+    struct SamplerGraphGuard {
+      cudaGraphExec_t& graph;
+      cudaStream_t stream;
+      std::set<int> prevCaptured{};
+      bool active = false;
+      bool finished = false;
+      SamplerGraphGuard(cudaGraphExec_t& g, cudaStream_t s) : graph(g), stream(s) {}
+      void drop() {
+        if (graph) {
+          CK(cudaGraphExecDestroy(graph));
+          graph = nullptr;
+        }
+        if (active) {
+          SLOT_CAPTURED = prevCaptured;
+          active = false;
+        }
+      }
+      void finish() {
+        drop();
+        finished = true;
+      }
+      ~SamplerGraphGuard() noexcept {
+        if (!finished) {
+          (void)cudaStreamSynchronize(stream);
+          if (graph) {
+            (void)cudaGraphExecDestroy(graph);
+            graph = nullptr;
+          }
+          if (active) {
+            SLOT_CAPTURED = prevCaptured;
+            active = false;
+          }
+        }
+      }
+    };
+    cudaGraphExec_t stepGraph = nullptr;
+    SamplerGraphGuard graphGuard{stepGraph, STREAM};
+    bool graphBatchIs1 = false;
+    bool tryGraph = GEMM_HALF && d.tbias != nullptr && n > 0 && steps >= 3 &&
+                    dimP(SM + "readout/q_to_hidden/weight", 0) == 384;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+    const char* graphEndsIn = nullptr;
+#endif
+#endif
+
     fillSlot(0, 0);
     for (int i = 0; i < steps; ++i) {
       const double sigma = levels[i], next = levels[i + 1];
       const double gamma = next > s.gammaMin ? s.gamma0 : 0;
       const double t = sigma * (1 + gamma);
       if (i < curCondBase || i >= curCondBase + curCondB) {
+        cached.forget();
         curCondBase = i;
         curCondB = std::min(condBatch, steps - i);
         computeStepCondBatch(d, cndAll + (size_t)i * (d.T + 1) * Dt, curCondB,
@@ -500,12 +570,72 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
       const int sl = i % RNG_RING;
       CK(cudaMemcpyAsync(dRsh, slotRsh(sl), rshBytes, cudaMemcpyHostToDevice, STREAM));
       CK(cudaMemcpyAsync(dNoise, slotNoise(sl), noiseBytes, cudaMemcpyHostToDevice, STREAM));
+#if LF_BE2_SAMPLER_GRAPH
+      const double f = s.stepScale * (next - t) / t;
+      const float tf = (float)t, s2 = tf * tf, sd2 = SIGMA_DATA * SIGMA_DATA;
+      const StepParamsDev hSp{f, 1.f / sqrtf(s2 + sd2), sd2 / (s2 + sd2),
+                              tf * SIGMA_DATA / sqrtf(sd2 + s2), i - curCondBase, curCondB};
+      *slotStepP(sl) = hSp;
+      const bool curBatchIs1 = (curCondB == 1);
+      // Step 0 runs eagerly to prime every weight mirror, cuBLASLt plan, smemAttr, and scratch buffer.
+      // Step 1 captures the step body into a reusable CUDA graph for steps 1..steps-1.
+      if (i == 1 && tryGraph && !stepGraph && (curCondB > 1 || condBatch == 1)) {
+        graphGuard.prevCaptured = SLOT_CAPTURED;
+        graphGuard.active = true;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+        const char* const prevScribble = SCRIBBLE_LAST;
+        const char* capEndsIn = nullptr;
+#endif
+        cudaGraph_t g = nullptr;
+        {
+          std::lock_guard<std::recursive_mutex> held(CAPTURE_MU);
+          g = lfCaptureJobGraph(STREAM, [&] {
+            be2AugmentK<<<n, 256, 0, STREAM>>>(dx, dMask, dRsh, dNoise, N);
+            if (comp) be2AugmentK<<<n, 256, 0, STREAM>>>(dc, dMask, dRsh, nullptr, N);
+            denoise(d, dx, tf, dd, dc, n, &stepCond, dStepP);
+            be2RigidAlignEulerK<<<n, 256, 0, STREAM>>>(dx, dd, dMask, N, f, dStepP);
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+            capEndsIn = SCRIBBLE_LAST;
+#endif
+          });
+        }
+        if (lfInstantiateGraphOrRefuse(&stepGraph, g, STREAM, true)) {
+          graphBatchIs1 = curBatchIs1;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+          graphEndsIn = capEndsIn;
+#endif
+        } else {
+          tryGraph = false;
+          SLOT_CAPTURED = graphGuard.prevCaptured;
+          graphGuard.active = false;
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+          SCRIBBLE_LAST = prevScribble;
+#endif
+          ++SCRATCH_RELEASES;
+        }
+      }
+      if (stepGraph && curBatchIs1 == graphBatchIs1) {
+        CK(cudaMemcpyAsync(dStepP, slotStepP(sl), sizeof(StepParamsDev), cudaMemcpyHostToDevice, STREAM));
+        CK(cudaEventRecord(slotEv[sl], STREAM));
+        CK(cudaGraphLaunch(stepGraph, STREAM));
+#if defined(LF_SCRATCH_PROOF) && LF_SCRATCH_PROOF >= 1
+        if (graphEndsIn) SCRIBBLE_LAST = graphEndsIn;
+#endif
+      } else {
+        CK(cudaEventRecord(slotEv[sl], STREAM));
+        be2AugmentK<<<n, 256, 0, STREAM>>>(dx, dMask, dRsh, dNoise, N);
+        if (comp) be2AugmentK<<<n, 256, 0, STREAM>>>(dc, dMask, dRsh, nullptr, N);
+        denoise(d, dx, tf, dd, dc, n, &stepCond);
+        be2RigidAlignEulerK<<<n, 256, 0, STREAM>>>(dx, dd, dMask, N, f);
+      }
+#else
       CK(cudaEventRecord(slotEv[sl], STREAM));
       be2AugmentK<<<n, 256, 0, STREAM>>>(dx, dMask, dRsh, dNoise, N);
       if (comp) be2AugmentK<<<n, 256, 0, STREAM>>>(dc, dMask, dRsh, nullptr, N);
       denoise(d, dx, (float)t, dd, dc, n, &stepCond);
       const double f = s.stepScale * (next - t) / t;
       be2RigidAlignEulerK<<<n, 256, 0, STREAM>>>(dx, dd, dMask, N, f);
+#endif
       if (i + 1 < steps) {
         const int nextSl = (i + 1) % RNG_RING;
         if (i + 1 >= RNG_RING) CK(cudaEventSynchronize(slotEv[nextSl]));
@@ -514,6 +644,9 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
     }
     CK(cudaMemcpyAsync(hx, dx, per * (size_t)n * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
     CK(cudaStreamSynchronize(STREAM));
+#if LF_BE2_SAMPLER_GRAPH
+    graphGuard.finish();
+#endif
     for (int p = 0; p < n; ++p) std::copy(hx + per * p, hx + per * (p + 1), x[p].begin());
     if (centreEnd) for (auto& v : x) centreMasked(v, mask);
     else for (auto& v : x) for (int a = 0; a < N; ++a) if (!mask[a]) v[a * 3] = v[a * 3 + 1] = v[a * 3 + 2] = 0.f;
@@ -547,6 +680,7 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
     const double gamma = next > s.gammaMin ? s.gamma0 : 0;
     const double t = sigma * (1 + gamma);
     if (i < curCondBase || i >= curCondBase + curCondB) {
+      cached.forget();
       curCondBase = i;
       curCondB = std::min(condBatch, steps - i);
       computeStepCondBatch(d, cndAll + (size_t)i * (d.T + 1) * Dt, curCondB,

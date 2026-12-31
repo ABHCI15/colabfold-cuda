@@ -835,11 +835,12 @@ inline float* layerCond(const CondLayer& L, const float* c, int Rc, int Cc, int 
 inline void condLayerHalf(const CondLayer& L, float* x, int R, int D, const float* cond, const int* map, const float* bias,
                           int perSample, float* tOut = nullptr,
                           const float* preH = nullptr, const float* preGate = nullptr, int preLdg = 0,
-                          half* preAdaLn = nullptr) {
+                          half* preAdaLn = nullptr,
+                          const StepParamsDev* stepP = nullptr, size_t condStride = 0, size_t preGateStride = 0) {
   const std::string a = L.att;
   half* hh = preAdaLn ? preAdaLn : scratch<half>("be2.cl.hh", (size_t)R * D);
   if (!preAdaLn) {
-    if (preH) adaLnGatedAdd<half>(x, preH, preGate, hh, R, D, cond, cond + D, 6 * D, map, preLdg);
+    if (preH) adaLnGatedAdd<half>(x, preH, preGate, hh, R, D, cond, cond + D, 6 * D, map, preLdg, stepP, L.l, condStride, preGateStride);
     else adaLn<half>(x, hh, R, D, cond, cond + D, 6 * D, 0, 1.f, map);
   }
   half* qkvg = scratch<half>("be2.cl.qkvh", (size_t)R * 4 * D);
@@ -866,7 +867,7 @@ inline void condLayerHalf(const CondLayer& L, float* x, int R, int D, const floa
   }
   float* h = scratch<float>("be2.cl.h", (size_t)R * D);
   linearPre<half>(hh, halfMirror<half>(lw(L, a + "proj_o/weight"), (size_t)D * D), h, R, D, D);
-  adaLnGatedAdd<half>(x, h, cond + 2 * D, hh, R, D, cond + 3 * D, cond + 4 * D, 6 * D, map);
+  adaLnGatedAdd<half>(x, h, cond + 2 * D, hh, R, D, cond + 3 * D, cond + 4 * D, 6 * D, map, 0, stepP, L.l, condStride, 0);
   float* t = tOut ? tOut : scratch<float>("be2.cl.t", (size_t)R * D);
   transitionHalf(nullptr, hh, t, R, D, L.p + "transition/", L.l, false, false, 0);
   if (!tOut) gatedAdd(x, t, cond + 5 * D, R, D, 6 * D, map);
@@ -874,8 +875,9 @@ inline void condLayerHalf(const CondLayer& L, float* x, int R, int D, const floa
 inline void condLayer(const CondLayer& L, float* x, int R, int D, const float* cond, const int* map, const float* bias,
                       int perSample, float* tOut = nullptr,
                       const float* preH = nullptr, const float* preGate = nullptr, int preLdg = 0,
-                      half* preAdaLn = nullptr) {
-  if (GEMM_HALF) { condLayerHalf(L, x, R, D, cond, map, bias, perSample, tOut, preH, preGate, preLdg, preAdaLn); return; }
+                      half* preAdaLn = nullptr,
+                      const StepParamsDev* stepP = nullptr, size_t condStride = 0, size_t preGateStride = 0) {
+  if (GEMM_HALF) { condLayerHalf(L, x, R, D, cond, map, bias, perSample, tOut, preH, preGate, preLdg, preAdaLn, stepP, condStride, preGateStride); return; }
   float* h = scratch<float>("be2.cl.h", (size_t)R * D);
   if (preH) adaLnGatedAdd<float>(x, preH, preGate, h, R, D, cond, cond + D, 6 * D, map, preLdg);
   else adaLn(x, h, R, D, cond, cond + D, 6 * D, 0, 1.f, map);

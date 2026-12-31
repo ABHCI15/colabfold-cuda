@@ -15,6 +15,23 @@ constexpr int WQ = 32, WK = 128, CTX = (WK - WQ) / 2;   // atom query / key wind
 constexpr float SIGMA_DATA = 16.f;
 constexpr float NEG_INF = -1e6f;                         // the vendor's -INF (1e6): a masked logit, not -inf
 
+#ifndef LF_BE2_SAMPLER_GRAPH
+#define LF_BE2_SAMPLER_GRAPH 0
+#endif
+#if LF_BE2_SAMPLER_GRAPH != 0 && LF_BE2_SAMPLER_GRAPH != 1
+#error "LF_BE2_SAMPLER_GRAPH must be 0 or 1"
+#endif
+
+// Device-side per-step scalars and conditioning indices for CUDA-graph-captured EDM steps.
+// Flat POD (no inheritance) so GCC 11 and nvcc agree on parameter layout.
+struct StepParamsDev {
+  double f;
+  float cIn, skip, cout;
+  int stepIdx, stepBatch;
+};
+static_assert(std::is_standard_layout_v<StepParamsDev> && std::is_trivially_copyable_v<StepParamsDev>,
+              "StepParamsDev must remain flat POD");
+
 // ---------------------------------------------------------------- weights
 inline const std::string SCOPE = "w/diffuser/~/bioemu2/";
 inline bool hasP(const std::string& n) { return M.has(SCOPE + n); }
@@ -264,6 +281,99 @@ inline void linearBatchPre(const TH* Xh, long long strideX, const TH* Wh, long l
                                 Wh, t, in, strideW, Xh, t, in, strideX,
                                 &beta, Y, CUDA_R_32F, out, strideY, batch,
                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+}
+#ifndef LF_BE2_COND_BIAS_FUSE
+#define LF_BE2_COND_BIAS_FUSE 0
+#endif
+#if LF_BE2_COND_BIAS_FUSE != 0 && LF_BE2_COND_BIAS_FUSE != 1
+#error "LF_BE2_COND_BIAS_FUSE must be 0 or 1"
+#endif
+// Strided-batched FP16/BF16 GEMM into FP32 with fused per-batch FP32 bias epilogue (cuBLASLt).
+// Eliminates the separate biasBatchRowsK read+write pass over condA/condT/cqc/csc (~101 GB HBM traffic at T=400).
+template <class TH>
+inline bool linearBatchPreBias(const TH* Xh, long long strideX, const TH* Wh, long long strideW,
+                               const float* bias, float* Y, long long strideY,
+                               size_t rows, int in, int out, int batch) {
+#if LF_BE2_COND_BIAS_FUSE && (!defined(CUDART_VERSION) || CUDART_VERSION >= 11050)
+  if (!bias || batch <= 0 || rows == 0 || in <= 0 || out <= 0) return false;
+  if (!LT) CB(cublasLtCreate(&LT));
+  auto al = [](const void* q) {
+    const uintptr_t a = (uintptr_t)q;
+    return (uint32_t)(a & 15 ? (a & 7 ? (a & 3 ? (a & 1 ? 1 : 2) : 4) : 8) : 16);
+  };
+  const cudaDataType t = std::is_same_v<TH, half> ? CUDA_R_16F : CUDA_R_16BF;
+  const uint32_t aA = al(Wh), aB = al(Xh), aC = al(Y), aBias = al(bias);
+  struct Plan {
+    cublasLtMatmulDesc_t op;
+    cublasLtMatrixLayout_t a, b, c;
+    cublasLtMatmulAlgo_t algo;
+    bool ok;
+  };
+  static std::map<std::tuple<size_t, int, int, int, int, long long, long long, long long,
+                             uint32_t, uint32_t, uint32_t, uint32_t>, Plan> plans;
+  const auto key = std::make_tuple(rows, in, out, (int)t, batch, strideX, strideW, strideY, aA, aB, aC, aBias);
+  auto it = plans.find(key);
+  if (it == plans.end()) {
+    Plan p{};
+    CB(cublasLtMatmulDescCreate(&p.op, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    const cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+    const cublasLtEpilogue_t ep = CUBLASLT_EPILOGUE_BIAS;
+    const cudaDataType bt = CUDA_R_32F;
+    const int64_t bStride = (int64_t)out;
+    CB(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
+    CB(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof(tb)));
+    CB(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &ep, sizeof(ep)));
+    CB(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt, sizeof(bt)));
+    CB(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE, &bStride, sizeof(bStride)));
+    CB(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
+    CB(cublasLtMatrixLayoutCreate(&p.a, t, in, out, in));
+    CB(cublasLtMatrixLayoutCreate(&p.b, t, in, (uint64_t)rows, in));
+    CB(cublasLtMatrixLayoutCreate(&p.c, CUDA_R_32F, out, (uint64_t)rows, out));
+    const int32_t bc = batch;
+    const int64_t sa = (int64_t)strideW, sb = (int64_t)strideX, sc = (int64_t)strideY;
+    CB(cublasLtMatrixLayoutSetAttribute(p.a, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc)));
+    CB(cublasLtMatrixLayoutSetAttribute(p.b, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc)));
+    CB(cublasLtMatrixLayoutSetAttribute(p.c, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc)));
+    CB(cublasLtMatrixLayoutSetAttribute(p.a, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sa, sizeof(sa)));
+    CB(cublasLtMatrixLayoutSetAttribute(p.b, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sb, sizeof(sb)));
+    CB(cublasLtMatrixLayoutSetAttribute(p.c, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &sc, sizeof(sc)));
+    cublasLtMatmulPreference_t pref;
+    CB(cublasLtMatmulPreferenceCreate(&pref));
+    size_t ws = 0;
+    uint32_t noRed = CUBLASLT_REDUCTION_SCHEME_NONE;
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK, &noRed, sizeof(noRed)));
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, &aA, sizeof(aA)));
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &aB, sizeof(aB)));
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &aC, sizeof(aC)));
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &aC, sizeof(aC)));
+    cublasLtMatmulHeuristicResult_t res[1];
+    int got = 0;
+    const cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(LT, p.op, p.a, p.b, p.c, p.c, pref, 1, res, &got);
+    CB(cublasLtMatmulPreferenceDestroy(pref));
+    if (hs == CUBLAS_STATUS_SUCCESS && got > 0) {
+      p.algo = res[0].algo;
+      p.ok = true;
+    } else {
+      CB(cublasLtMatrixLayoutDestroy(p.a));
+      CB(cublasLtMatrixLayoutDestroy(p.b));
+      CB(cublasLtMatrixLayoutDestroy(p.c));
+      CB(cublasLtMatmulDescDestroy(p.op));
+      p = {};
+    }
+    it = plans.emplace(key, p).first;
+  }
+  Plan& p = it->second;
+  if (!p.ok) return false;
+  CB(cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)));
+  const float alpha = 1.f, beta = 0.f;
+  CB(cublasLtMatmul(LT, p.op, &alpha, Wh, p.a, Xh, p.b, &beta, Y, p.c, Y, p.c, &p.algo, nullptr, 0, STREAM));
+  return true;
+#else
+  (void)Xh; (void)strideX; (void)Wh; (void)strideW; (void)bias; (void)Y; (void)strideY;
+  (void)rows; (void)in; (void)out; (void)batch;
+  return false;
+#endif
 }
 inline void linearBatch(const float* X, long long strideX, const float* Wt, long long strideW,
                         float* Y, long long strideY, size_t rows, int in, int out, int batch) {
@@ -877,12 +987,31 @@ __global__ void __launch_bounds__(128, (K <= 16 ? 8 : 4))
 adaLnRegK(float* __restrict__ x, TY* __restrict__ y, size_t rows, int ldx,
           const float* __restrict__ alpha, const float* __restrict__ beta, int ldc,
           float scale, const int* __restrict__ map,
-          const float* __restrict__ h = nullptr, const float* __restrict__ gate = nullptr, int ldg = 0)
+          const float* __restrict__ h = nullptr, const float* __restrict__ gate = nullptr, int ldg = 0,
+          const StepParamsDev* __restrict__ stepP = nullptr, int stepLayer = 0,
+          size_t condStride = 0, size_t gateStride = 0)
 #if LF_OWN(0)
 {
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
+#if LF_BE2_SAMPLER_GRAPH
+  if (stepP) {
+    const size_t lb = (size_t)stepLayer * (size_t)stepP->stepBatch + (size_t)stepP->stepIdx;
+    alpha += lb * condStride;
+    beta  += lb * condStride;
+    if constexpr (GATED) {
+      if (gateStride) {
+        const size_t lbPrev = (size_t)(stepLayer - 1) * (size_t)stepP->stepBatch + (size_t)stepP->stepIdx;
+        gate += lbPrev * gateStride;
+      } else {
+        gate += lb * condStride;
+      }
+    }
+  }
+#else
+  (void)stepP; (void)stepLayer; (void)condStride; (void)gateStride;
+#endif
   constexpr int C = K * 32, K4 = K / 4;
   const size_t cr = map ? (size_t)__ldg(map + row) : row;
   float4* xr4 = reinterpret_cast<float4*>(x + row * ldx);
@@ -949,11 +1078,13 @@ inline void adaLn(const float* x, TY* y, size_t rows, int C, const float* alpha,
 }
 template <class TY = float>
 inline void adaLnGatedAdd(float* x, const float* h, const float* gate, TY* y, size_t rows, int C,
-                          const float* alpha, const float* beta, int ldc, const int* map = nullptr, int ldg = 0) {
+                          const float* alpha, const float* beta, int ldc, const int* map = nullptr, int ldg = 0,
+                          const StepParamsDev* stepP = nullptr, int stepLayer = 0,
+                          size_t condStride = 0, size_t gateStride = 0) {
   int lg = ldg ? ldg : ldc;
   unsigned g4 = (unsigned)((rows + 3) / 4);
-  if (C == 128) { adaLnRegK<TY, 4, true><<<g4, 128, 0, STREAM>>>(x, y, rows, C, alpha, beta, ldc, 1.f, map, h, gate, lg); return; }
-  if (C == 768) { adaLnRegK<TY, 24, true><<<g4, 128, 0, STREAM>>>(x, y, rows, C, alpha, beta, ldc, 1.f, map, h, gate, lg); return; }
+  if (C == 128) { adaLnRegK<TY, 4, true><<<g4, 128, 0, STREAM>>>(x, y, rows, C, alpha, beta, ldc, 1.f, map, h, gate, lg, stepP, stepLayer, condStride, gateStride); return; }
+  if (C == 768) { adaLnRegK<TY, 24, true><<<g4, 128, 0, STREAM>>>(x, y, rows, C, alpha, beta, ldc, 1.f, map, h, gate, lg, stepP, stepLayer, condStride, gateStride); return; }
   gatedAdd(x, h, gate, rows, C, lg, map);
   adaLn<TY>(x, y, rows, C, alpha, beta, ldc, 0, 1.f, map);
 }
@@ -976,12 +1107,24 @@ adaLnS2QK(const float* __restrict__ a, float* __restrict__ q,
           const int* __restrict__ atomTok, const int* __restrict__ atomPad,
           TY* __restrict__ y, size_t rows, int N, int T,
           const float* __restrict__ alpha, const float* __restrict__ beta, int ldc,
-          const int* __restrict__ map)
+          const int* __restrict__ map,
+          const StepParamsDev* __restrict__ stepP = nullptr, int stepLayer = 0,
+          size_t condAStride = 0, size_t cqcStride = 0)
 #if LF_OWN(0)
 {
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
+#if LF_BE2_SAMPLER_GRAPH
+  if (stepP) {
+    const size_t lb = (size_t)stepLayer * (size_t)stepP->stepBatch + (size_t)stepP->stepIdx;
+    gateA += lb * condAStride;
+    alpha += lb * cqcStride;
+    beta  += lb * cqcStride;
+  }
+#else
+  (void)stepP; (void)stepLayer; (void)condAStride; (void)cqcStride;
+#endif
   constexpr int K4 = 7, C = 896;
   size_t s, al;
   divModRow(row, N, s, al);
@@ -1049,7 +1192,9 @@ adaLnQ2SK(const float* __restrict__ q, const float* __restrict__ tAtom,
           const float* __restrict__ alpha, const float* __restrict__ beta, int ldc,
           const int* __restrict__ map,
           half* __restrict__ uvb = nullptr, float4* __restrict__ tokStats = nullptr,
-          const float* __restrict__ s2qAlpha = nullptr, const float* __restrict__ s2qBeta = nullptr, int ldcS2Q = 0)
+          const float* __restrict__ s2qAlpha = nullptr, const float* __restrict__ s2qBeta = nullptr, int ldcS2Q = 0,
+          const StepParamsDev* __restrict__ stepP = nullptr, int stepLayer = 0,
+          size_t condAStride = 0, size_t condTStride = 0, size_t cscStride = 0, size_t cqcStride = 0)
 #if LF_OWN(0)
 {
   size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
@@ -1057,6 +1202,19 @@ adaLnQ2SK(const float* __restrict__ q, const float* __restrict__ tAtom,
   size_t t1 = (size_t)T + 1;
   size_t rMax = uvb ? (rows + 2 * t1) : rows;
   if (row >= rMax) return;
+#if LF_BE2_SAMPLER_GRAPH
+  if (stepP) {
+    const size_t lb = (size_t)stepLayer * (size_t)stepP->stepBatch + (size_t)stepP->stepIdx;
+    gateA += lb * condAStride;
+    gateT += lb * condTStride;
+    alpha += lb * cscStride;
+    beta  += lb * cscStride;
+    if (s2qAlpha) s2qAlpha += lb * cqcStride;
+    if (s2qBeta)  s2qBeta  += lb * cqcStride;
+  }
+#else
+  (void)stepP; (void)stepLayer; (void)condAStride; (void)condTStride; (void)cscStride; (void)cqcStride;
+#endif
   if (uvb && row >= rows) {
     half* yr = uvb + row * 768;
     size_t extra = row - rows;
@@ -1312,7 +1470,8 @@ inline void transitionHalf(const float* x, const half* xh, float* out, size_t ro
 // while the 128 atom columns are projected on [RN, 128], and combined in swigluS2QInterleaved8K.
 __global__ void __launch_bounds__(128, 4)
 prepS2QTokK(const float* __restrict__ a, half* __restrict__ uvb, float4* __restrict__ tokStats,
-            size_t RT, int T, const float* __restrict__ alpha, const float* __restrict__ beta, int ldc)
+            size_t RT, int T, const float* __restrict__ alpha, const float* __restrict__ beta, int ldc,
+            const StepParamsDev* __restrict__ stepP = nullptr, int stepLayer = 0, size_t cqcStride = 0)
 #if LF_OWN(0)
 {
   size_t row = (size_t)blockIdx.x * 4 + (threadIdx.x >> 5);
@@ -1320,6 +1479,15 @@ prepS2QTokK(const float* __restrict__ a, half* __restrict__ uvb, float4* __restr
   size_t t1 = (size_t)T + 1;
   size_t Rtok = RT + 2 * t1;
   if (row >= Rtok) return;
+#if LF_BE2_SAMPLER_GRAPH
+  if (stepP) {
+    const size_t lb = (size_t)stepLayer * (size_t)stepP->stepBatch + (size_t)stepP->stepIdx;
+    alpha += lb * cqcStride;
+    beta  += lb * cqcStride;
+  }
+#else
+  (void)stepP; (void)stepLayer; (void)cqcStride;
+#endif
   constexpr int K4 = 6, C = 768;
   half* yr = uvb + row * C;
   if (row < RT) {
@@ -1385,12 +1553,24 @@ prepS2QAtomK(float* __restrict__ q, const float* __restrict__ tAtom, const float
              const int* __restrict__ atomTok, const int* __restrict__ atomPad,
              const float4* __restrict__ tokStats, half* __restrict__ sqhAtom, float2* __restrict__ atomScale,
              size_t rows, int N, int T, const float* __restrict__ alpha, const float* __restrict__ beta, int ldc,
-             const int* __restrict__ map)
+             const int* __restrict__ map,
+             const StepParamsDev* __restrict__ stepP = nullptr, int stepLayer = 0,
+             size_t condAStride = 0, size_t cqcStride = 0)
 #if LF_OWN(0)
 {
   size_t row = (size_t)blockIdx.x * 4 + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   if (row >= rows) return;
+#if LF_BE2_SAMPLER_GRAPH
+  if (stepP) {
+    const size_t lb = (size_t)stepLayer * (size_t)stepP->stepBatch + (size_t)stepP->stepIdx;
+    gateA += lb * condAStride;
+    alpha += lb * cqcStride;
+    beta  += lb * cqcStride;
+  }
+#else
+  (void)stepP; (void)stepLayer; (void)condAStride; (void)cqcStride;
+#endif
   size_t s, al;
   divModRow(row, N, s, al);
   int pad = __ldg(atomPad + al);
@@ -1743,7 +1923,8 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
                          const float* alpha, const float* beta, int ldc, const int* map,
                          const std::string& p, int layer,
                          const half* preUvb = nullptr, const float4* preTokStats = nullptr,
-                         bool canonicalMap = false) {
+                         bool canonicalMap = false,
+                         const StepParamsDev* stepP = nullptr, size_t condAStride = 0, size_t cqcStride = 0) {
   if (RN == 0 && RT == 0) return;
   if (RN == 0 || N <= 0 || T <= 0 || RN % (size_t)N != 0 || RN / (size_t)N > (size_t)INT_MAX ||
       (RN / (size_t)N) * (size_t)T != RT || (RN + 3) / 4 > (size_t)INT_MAX) {
@@ -1963,7 +2144,8 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
       (void)halfMirror<__nv_bfloat16>(w("fc3/weight"), (size_t)Co * I);
     }
     adaLnS2QK<half><<<(unsigned)((RN + 3) / 4), 128, 0, STREAM>>>(a, q, tAtom, gateA, ldgA, atomTok, atomPad,
-                                                                  sqh, RN, N, T, alpha, beta, ldc, map);
+                                                                  sqh, RN, N, T, alpha, beta, ldc, map,
+                                                                  stepP, layer, condAStride, cqcStride);
     transitionHalf(nullptr, sqh, dq, RN, C, p, layer, false, false, 0);
     return;
   }
@@ -1980,12 +2162,14 @@ inline void s2qMixerHalf(const float* a, float* q, const float* tAtom, const flo
   const half* uvb = preUvb;
   const float4* tokStats = preTokStats;
   if (needTokPrep) {
-    prepS2QTokK<<<(unsigned)((Rtok + 3) / 4), 128, 0, STREAM>>>(a, uvbBuf, tsBuf, RT, T, alpha, beta, ldc);
+    prepS2QTokK<<<(unsigned)((Rtok + 3) / 4), 128, 0, STREAM>>>(a, uvbBuf, tsBuf, RT, T, alpha, beta, ldc,
+                                                                stepP, layer, cqcStride);
     uvb = uvbBuf;
     tokStats = tsBuf;
   }
   prepS2QAtomK<<<(unsigned)((RN + 3) / 4), 128, 0, STREAM>>>(q, tAtom, gateA, ldgA, atomTok, atomPad,
-                                                             tokStats, sqhAtom, atomScale, RN, N, T, alpha, beta, ldc, map);
+                                                             tokStats, sqhAtom, atomScale, RN, N, T, alpha, beta, ldc, map,
+                                                             stepP, layer, condAStride, cqcStride);
   half* h12Vb = splitTok ? h12Tok : (h12Tok + RT * 2 * (size_t)I);
   half* h12UBuf = splitTok ? (h12Tok + vbRows * 2 * (size_t)I) : nullptr;
   const float one = 1.f, zero = 0.f;
