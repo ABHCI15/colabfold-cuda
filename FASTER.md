@@ -3,6 +3,14 @@
 Main plus the speedups that passed review, one commit each, before any goes to main. Not a release, and not the retired
 `--fast` flag. Each commit is also kept as a patch against main, so any one can be taken alone.
 
+**Base performance changes and their pull requests on `faster`.** Use the `cpp` revision pinned
+by the CUDA commit. The `next` branch lets early testers try a batch while checks are running.
+It can point to the same commit as `faster` between batches. For a preview, use the exact pair
+in the test request and keep it fixed for the comparison.
+
+Run `git rev-parse HEAD HEAD:cpp` in the CUDA checkout to see both revisions in order.
+The second should match `git -C cpp rev-parse HEAD` in an initialized submodule.
+
 Every commit runs on every card main supports (T4 through B200). A commit may take a faster route on one GPU family
 (Hopper's wgmma kernels, an Ampere-only kernel choice); everywhere else it leaves the existing path untouched, and each such
 route says which cards it is measured on and has a `--define=...=0` to turn it off. WARP's whole Hopper stack is

@@ -24,6 +24,8 @@ is open - kept as measurement logs.
 
 ## Building quickly
 
+For performance work, [base pull requests on `faster` and check the paired C++ revision](../FASTER.md).
+
 [How the CUDA build is split](compile-split.md) traces a kernel from its header to its object file and explains
 which code and state need to stay together.
 
