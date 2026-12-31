@@ -12,6 +12,12 @@
 #if LF_OFOLD_MOE120_NV4_MODE < 0 || LF_OFOLD_MOE120_NV4_MODE > 2
 #error "LF_OFOLD_MOE120_NV4_MODE must be 0, 1, or 2"
 #endif
+#ifndef LF_OFOLD_MOE120_NV4_BM32
+#define LF_OFOLD_MOE120_NV4_BM32 0
+#endif
+#if LF_OFOLD_MOE120_NV4_BM32 < 0 || LF_OFOLD_MOE120_NV4_BM32 > 1
+#error "LF_OFOLD_MOE120_NV4_BM32 must be 0 or 1"
+#endif
 #ifndef LF_OFOLD_MOE120_COMBINE_DUALLN
 #define LF_OFOLD_MOE120_COMBINE_DUALLN 0
 #endif
@@ -847,6 +853,317 @@ groupedDown120Nv4Y8K(const uint8_t* __restrict__ HbQ, const uint8_t* __restrict_
 #endif
 }
 
+#if LF_OFOLD_MOE120_NV4_BM32 && LF_OFOLD_MOE120_NV4_MODE == 2
+// Small-batch Blackwell NVFP4(4X) BM=32 Up/Down kernels for token_encoder (P<=1500, C=768, Hd=192):
+// W_NV4 = 15.9 MB vs W_FP16 = 56.6 MB (3.56x smaller, fits L2!). ST=2 static SMEM = 23.2 KB (4 CTAs/SM, 0 spills).
+template <bool SHARED>
+__global__ void __launch_bounds__(128, 4)
+groupedUp120Nv4Bm32K(const uint8_t* __restrict__ AQ, const uint8_t* __restrict__ ASc,
+                     const int* __restrict__ slotPos,
+                     const uint8_t* __restrict__ W1Q, const uint8_t* __restrict__ W1Sc,
+                     const uint8_t* __restrict__ W2Q, const uint8_t* __restrict__ W2Sc,
+                     long long wStride, long long wsStride, int N, int C,
+                     const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
+                     size_t sharedP, uint8_t* __restrict__ HbQ, uint8_t* __restrict__ HbSc) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) && OFOLD_MOE120_PTX_OK
+  constexpr int BM = 32, BN = 64, ST = 2, NTHR = 128;
+  constexpr uint32_t SA_B = BM * 64, SB_B = BN * 64, STAGE_B = SA_B + 2u * SB_B, RING_B = ST * STAGE_B;
+  const int n0 = (int)blockIdx.x * BN, tile = (int)blockIdx.y;
+  const size_t sBase = (size_t)tile * (size_t)BM;
+  if constexpr (!SHARED) { if (tile >= *nTiles) return; }
+  else { if (sBase >= sharedP) return; }
+  const int e = SHARED ? 0 : tileExpert[tile];
+  const uint8_t *w1 = W1Q + (long long)e * wStride, *w2 = W2Q + (long long)e * wStride;
+  const uint8_t *w1s = W1Sc + (long long)e * wsStride, *w2s = W2Sc + (long long)e * wsStride;
+
+  __shared__ __align__(64) uint8_t smem[RING_B];
+  __shared__ uint2 smScA[ST][BM], smScB1[ST][BN], smScB2[ST][BN];
+  __shared__ int rows[BM];
+  const int tid = (int)threadIdx.x;
+  if (tid < BM) {
+    const size_t s = sBase + (size_t)tid;
+    rows[tid] = SHARED ? (s < sharedP ? (int)s : -1) : slotPos[s];
+  }
+  __syncthreads();
+  const int warp = tid >> 5, lane = tid & 31, wm = warp & 1, wn = warp >> 1;
+  const int g = lane >> 2, tig = lane & 3, hC = C >> 1, sC = C >> 4, kc = (C + 127) >> 7;
+  const uint32_t smBase = moe80::su32(smem);
+  const int c16 = (tid & 3) << 4, r0 = tid >> 2;
+  const uint32_t dA0 = smBase + sw64b(r0, c16), dB10 = smBase + SA_B + sw64b(r0, c16), dB20 = dB10 + SB_B;
+  const int rr = rows[r0];
+  const bool okA = (rr >= 0);
+  const uint8_t* gA  = AQ  + (size_t)(okA ? rr : 0) * (size_t)hC + c16;
+  const uint8_t* gAs = ASc + (size_t)(okA ? rr : 0) * (size_t)sC;
+  const uint8_t *gB1[2], *gB2[2], *gB1s[2], *gB2s[2]; bool okB[2];
+#pragma unroll
+  for (int p = 0; p < 2; ++p) {
+    const int nb = n0 + r0 + p * 32; okB[p] = (nb < N);
+    const size_t bo = (size_t)(okB[p] ? nb : 0) * (size_t)hC + c16;
+    gB1[p] = w1 + bo; gB2[p] = w2 + bo;
+    gB1s[p] = w1s + (size_t)(okB[p] ? nb : 0) * (size_t)sC;
+    gB2s[p] = w2s + (size_t)(okB[p] ? nb : 0) * (size_t)sC;
+  }
+  const uint32_t aOff0  = smBase + sw64b(wm * 16 + (lane & 15), (lane >> 4) << 4);
+  const uint32_t b1Off0 = smBase + SA_B + sw64b(wn * 32 + (lane & 7) + ((lane >> 4) << 3), ((lane >> 3) & 1) << 4);
+  const uint32_t b2Off0 = b1Off0 + SB_B;
+  auto issue = [&](uint32_t stByte, int stIdx, int k) {
+    const int kByte = k * 64, kb0 = k * 8;
+    const bool okK = (kByte + c16 < hC), okScHi = (kb0 + 4 < sC);
+    moe80::cp16(dA0 + stByte, gA + kByte, okA && okK);
+    moe80::cp16(dB10 + stByte, gB1[0] + kByte, okB[0] && okK);
+    moe80::cp16(dB10 + stByte + 32u * 64u, gB1[1] + kByte, okB[1] && okK);
+    moe80::cp16(dB20 + stByte, gB2[0] + kByte, okB[0] && okK);
+    moe80::cp16(dB20 + stByte + 32u * 64u, gB2[1] + kByte, okB[1] && okK);
+    if ((tid & 3) == 0) {
+      uint2 sa = make_uint2(0u, 0u);
+      if (okA) { sa.x = *reinterpret_cast<const uint32_t*>(gAs + kb0); if (okScHi) sa.y = *reinterpret_cast<const uint32_t*>(gAs + kb0 + 4); }
+      smScA[stIdx][r0] = sa;
+#pragma unroll
+      for (int p = 0; p < 2; ++p) {
+        uint2 s1 = make_uint2(0u, 0u), s2 = make_uint2(0u, 0u);
+        if (okB[p]) {
+          s1.x = *reinterpret_cast<const uint32_t*>(gB1s[p] + kb0); if (okScHi) s1.y = *reinterpret_cast<const uint32_t*>(gB1s[p] + kb0 + 4);
+          s2.x = *reinterpret_cast<const uint32_t*>(gB2s[p] + kb0); if (okScHi) s2.y = *reinterpret_cast<const uint32_t*>(gB2s[p] + kb0 + 4);
+        }
+        smScB1[stIdx][r0 + p * 32] = s1; smScB2[stIdx][r0 + p * 32] = s2;
+      }
+    }
+  };
+  float c1[4][4] = {}, c2[4][4] = {};
+  uint32_t wrOff = 0u, rdOff = 0u; int wrIdx = 0, rdIdx = 0;
+  if (kc > 0) { issue(0u, 0, 0); wrOff = STAGE_B; wrIdx = 1; }
+  moe80::cp_commit();
+  const int aScIdx0 = wm * 16 + g + (tig == 1 ? 8 : 0), bScBase = wn * 32 + g;
+#pragma unroll 1
+  for (int k = 0; k < kc; ++k) {
+    moe80::cp_wait<0>(); __syncthreads();
+    if (k + 1 < kc) { issue(wrOff, wrIdx, k + 1); wrOff = (wrOff + STAGE_B == RING_B) ? 0u : wrOff + STAGE_B; wrIdx ^= 1; moe80::cp_commit(); }
+#pragma unroll
+    for (int sk = 0; sk < 2; ++sk) {
+      const uint32_t dCol = (uint32_t)(sk * 32);
+      uint32_t af[4]; moe80::ldsm4(af, (aOff0 ^ dCol) + rdOff);
+      const uint2 sv = (tig < 2) ? smScA[rdIdx][aScIdx0] : make_uint2(0u, 0u);
+      const uint32_t sa = sk ? sv.y : sv.x;
+#pragma unroll
+      for (int nj = 0; nj < 2; ++nj) {
+        const uint2 s1 = (tig == 0) ? smScB1[rdIdx][bScBase + nj * 16]     : make_uint2(0u, 0u);
+        const uint2 s2 = (tig == 0) ? smScB1[rdIdx][bScBase + nj * 16 + 8] : make_uint2(0u, 0u);
+        uint32_t bf[4]; moe80::ldsm4(bf, (b1Off0 ^ dCol) + rdOff + (uint32_t)(nj * 1024));
+        mmaNv4_4x(c1[2 * nj],     af, bf[0], bf[1], sa, sk ? s1.y : s1.x);
+        mmaNv4_4x(c1[2 * nj + 1], af, bf[2], bf[3], sa, sk ? s2.y : s2.x);
+        const uint2 t1 = (tig == 0) ? smScB2[rdIdx][bScBase + nj * 16]     : make_uint2(0u, 0u);
+        const uint2 t2 = (tig == 0) ? smScB2[rdIdx][bScBase + nj * 16 + 8] : make_uint2(0u, 0u);
+        moe80::ldsm4(bf, (b2Off0 ^ dCol) + rdOff + (uint32_t)(nj * 1024));
+        mmaNv4_4x(c2[2 * nj],     af, bf[0], bf[1], sa, sk ? t1.y : t1.x);
+        mmaNv4_4x(c2[2 * nj + 1], af, bf[2], bf[3], sa, sk ? t2.y : t2.x);
+      }
+    }
+    rdOff = (rdOff + STAGE_B == RING_B) ? 0u : rdOff + STAGE_B; rdIdx ^= 1;
+  }
+  __syncthreads();
+  const int hN = N >> 1, sN = N >> 4;
+  const int rA = wm * 16 + g, rB = rA + 8;
+#pragma unroll
+  for (int blk = 0; blk < 2; ++blk) {
+    const int lc = wn * 32 + blk * 16;
+    float va[4], vb[4]; uint32_t ma = 0u, mb = 0u;
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+      const int nj = blk * 2 + q;
+      const float x0 = c1[nj][0], x1 = c1[nj][1], x2 = c1[nj][2], x3 = c1[nj][3];
+      va[q * 2]     = (x0 * __fdividef(1.f, 1.f + __expf(-x0))) * c2[nj][0];
+      va[q * 2 + 1] = (x1 * __fdividef(1.f, 1.f + __expf(-x1))) * c2[nj][1];
+      vb[q * 2]     = (x2 * __fdividef(1.f, 1.f + __expf(-x2))) * c2[nj][2];
+      vb[q * 2 + 1] = (x3 * __fdividef(1.f, 1.f + __expf(-x3))) * c2[nj][3];
+      ma = max(ma, max(absBitsF32M(va[q * 2]), absBitsF32M(va[q * 2 + 1])));
+      mb = max(mb, max(absBitsF32M(vb[q * 2]), absBitsF32M(vb[q * 2 + 1])));
+    }
+    ma = max(ma, __shfl_xor_sync(0xffffffffu, ma, 1)); ma = max(ma, __shfl_xor_sync(0xffffffffu, ma, 2));
+    mb = max(mb, __shfl_xor_sync(0xffffffffu, mb, 1)); mb = max(mb, __shfl_xor_sync(0xffffffffu, mb, 2));
+    float ia = 0.f, ib = 0.f;
+    const uint8_t sa = ue4m3ScaleFast(ma, ia), sb = ue4m3ScaleFast(mb, ib);
+    smem[rA * 32 + (lc >> 1) + tig]     = (sa == 0x7fu) ? 0x77u : cvtE2m1x2(va[0] * ia, va[1] * ia);
+    smem[rA * 32 + (lc >> 1) + 4 + tig] = (sa == 0x7fu) ? 0x77u : cvtE2m1x2(va[2] * ia, va[3] * ia);
+    smem[rB * 32 + (lc >> 1) + tig]     = (sb == 0x7fu) ? 0x77u : cvtE2m1x2(vb[0] * ib, vb[1] * ib);
+    smem[rB * 32 + (lc >> 1) + 4 + tig] = (sb == 0x7fu) ? 0x77u : cvtE2m1x2(vb[2] * ib, vb[3] * ib);
+    if (tig == 0 && rows[rA] >= 0 && n0 + lc < N) HbSc[(sBase + (size_t)rA) * (size_t)sN + (size_t)((n0 + lc) >> 4)] = sa;
+    if (tig == 0 && rows[rB] >= 0 && n0 + lc < N) HbSc[(sBase + (size_t)rB) * (size_t)sN + (size_t)((n0 + lc) >> 4)] = sb;
+  }
+  __syncthreads();
+  for (int q = tid; q < BM * 2; q += NTHR) {
+    const int r = q >> 1, c16o = (q & 1) << 4;
+    if (rows[r] >= 0 && n0 < N)
+      *reinterpret_cast<uint4*>(HbQ + (sBase + (size_t)r) * (size_t)hN + (size_t)(n0 >> 1) + (size_t)c16o) =
+          *reinterpret_cast<const uint4*>(smem + r * 32 + c16o);
+  }
+#else
+  (void)AQ; (void)ASc; (void)slotPos; (void)W1Q; (void)W1Sc; (void)W2Q; (void)W2Sc;
+  (void)wStride; (void)wsStride; (void)N; (void)C; (void)tileExpert; (void)nTiles;
+  (void)sharedP; (void)HbQ; (void)HbSc; __trap();
+#endif
+}
+
+template <bool SHARED, bool OUT_MX8>
+__global__ void __launch_bounds__(128, 4)
+groupedDown120Nv4Bm32K(const uint8_t* __restrict__ HbQ, const uint8_t* __restrict__ HbSc,
+                       const int* __restrict__ slotPos,
+                       const uint8_t* __restrict__ W3Q, const uint8_t* __restrict__ W3Sc,
+                       long long wStride, long long wsStride, int N, int K,
+                       const int* __restrict__ tileExpert, const int* __restrict__ nTiles,
+                       size_t sharedP, void* __restrict__ outQ, uint8_t* __restrict__ outSc) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) && OFOLD_MOE120_PTX_OK
+  constexpr int BM = 32, BN = 128, ST = 2, NTHR = 128, NJ = 4;
+  constexpr uint32_t SA_B = BM * 64, SB_B = BN * 64, STAGE_B = SA_B + SB_B, RING_B = ST * STAGE_B;
+  const int tile = (int)blockIdx.x, n0 = (int)blockIdx.y * BN;
+  const size_t sBase = (size_t)tile * (size_t)BM;
+  if constexpr (!SHARED) { if (tile >= *nTiles) return; }
+  else { if (sBase >= sharedP) return; }
+  const int e = SHARED ? 0 : tileExpert[tile];
+  const uint8_t* w3 = W3Q + (long long)e * wStride;
+  const uint8_t* w3s = W3Sc + (long long)e * wsStride;
+
+  __shared__ __align__(64) uint8_t smem[RING_B];
+  __shared__ uint2 smScA[ST][BM], smScB[ST][BN];
+  __shared__ int rows[BM];
+  const int tid = (int)threadIdx.x;
+  if (tid < BM) {
+    const size_t s = sBase + (size_t)tid;
+    rows[tid] = SHARED ? (s < sharedP ? (int)s : -1) : slotPos[s];
+  }
+  __syncthreads();
+  const int warp = tid >> 5, lane = tid & 31, wm = warp & 1, wn = warp >> 1;
+  const int g = lane >> 2, tig = lane & 3, hK = K >> 1, sK = K >> 4, kc = (K + 127) >> 7;
+  const uint32_t smBase = moe80::su32(smem);
+  const int c16 = (tid & 3) << 4, r0 = tid >> 2;
+  const uint32_t dA0 = smBase + sw64b(r0, c16), dB0 = smBase + SA_B + sw64b(r0, c16);
+  const bool okA = (rows[r0] >= 0);
+  const uint8_t* gA  = HbQ  + (sBase + (size_t)r0) * (size_t)hK + c16;
+  const uint8_t* gAs = HbSc + (sBase + (size_t)r0) * (size_t)sK;
+  const uint8_t *gB[4], *gBs[4]; bool okB[4];
+#pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    const int n = n0 + r0 + p * 32; okB[p] = (n < N);
+    gB[p]  = w3  + (size_t)(okB[p] ? n : 0) * (size_t)hK + c16;
+    gBs[p] = w3s + (size_t)(okB[p] ? n : 0) * (size_t)sK;
+  }
+  const uint32_t aOff0 = smBase + sw64b(wm * 16 + (lane & 15), (lane >> 4) << 4);
+  const uint32_t bOff0 = smBase + SA_B + sw64b(wn * 64 + (lane & 7) + ((lane >> 4) << 3), ((lane >> 3) & 1) << 4);
+  auto issue = [&](uint32_t stByte, int stIdx, int k) {
+    const int kByte = k * 64, kb0 = k * 8;
+    const bool okK = (kByte + c16 < hK), okScHi = (kb0 + 4 < sK);
+    moe80::cp16(dA0 + stByte, gA + kByte, okA && okK);
+#pragma unroll
+    for (int p = 0; p < 4; ++p) moe80::cp16(dB0 + stByte + (uint32_t)(p * 32 * 64), gB[p] + kByte, okB[p] && okK);
+    if ((tid & 3) == 0) {
+      uint2 sa = make_uint2(0u, 0u);
+      if (okA) { sa.x = *reinterpret_cast<const uint32_t*>(gAs + kb0); if (okScHi) sa.y = *reinterpret_cast<const uint32_t*>(gAs + kb0 + 4); }
+      smScA[stIdx][r0] = sa;
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        uint2 sv = make_uint2(0u, 0u);
+        if (okB[p]) { sv.x = *reinterpret_cast<const uint32_t*>(gBs[p] + kb0); if (okScHi) sv.y = *reinterpret_cast<const uint32_t*>(gBs[p] + kb0 + 4); }
+        smScB[stIdx][r0 + p * 32] = sv;
+      }
+    }
+  };
+  float acc[2 * NJ][4] = {};
+  uint32_t wrOff = 0u, rdOff = 0u; int wrIdx = 0, rdIdx = 0;
+  if (kc > 0) { issue(0u, 0, 0); wrOff = STAGE_B; wrIdx = 1; }
+  moe80::cp_commit();
+  const int aScIdx0 = wm * 16 + g + (tig == 1 ? 8 : 0), bScBase = wn * 64 + g;
+#pragma unroll 1
+  for (int k = 0; k < kc; ++k) {
+    moe80::cp_wait<0>(); __syncthreads();
+    if (k + 1 < kc) { issue(wrOff, wrIdx, k + 1); wrOff = (wrOff + STAGE_B == RING_B) ? 0u : wrOff + STAGE_B; wrIdx ^= 1; moe80::cp_commit(); }
+    const uint2 saPack = (tig < 2) ? smScA[rdIdx][aScIdx0] : make_uint2(0u, 0u);
+#pragma unroll
+    for (int kh = 0; kh < 2; ++kh) {
+      const uint32_t xSw = kh ? 32u : 0u;
+      uint32_t af[4]; moe80::ldsm4(af, (aOff0 ^ xSw) + rdOff);
+      const uint32_t sak = kh ? saPack.y : saPack.x;
+#pragma unroll
+      for (int nj = 0; nj < NJ; ++nj) {
+        uint32_t bf[4]; moe80::ldsm4(bf, (bOff0 ^ xSw) + rdOff + (uint32_t)(nj * 1024));
+        const uint2 sb0 = (tig == 0) ? smScB[rdIdx][bScBase + nj * 16]     : make_uint2(0u, 0u);
+        const uint2 sb1 = (tig == 0) ? smScB[rdIdx][bScBase + nj * 16 + 8] : make_uint2(0u, 0u);
+        mmaNv4_4x(acc[2 * nj],     af, bf[0], bf[1], sak, kh ? sb0.y : sb0.x);
+        mmaNv4_4x(acc[2 * nj + 1], af, bf[2], bf[3], sak, kh ? sb1.y : sb1.x);
+      }
+    }
+    rdOff = (rdOff + STAGE_B == RING_B) ? 0u : rdOff + STAGE_B; rdIdx ^= 1;
+  }
+  __syncthreads();
+  if constexpr (OUT_MX8) {
+    const int nKbOut = N >> 5;
+    const int rA = wm * 16 + g, rB = rA + 8;
+    uint32_t scA = 0u, scB = 0u;
+#pragma unroll
+    for (int blk = 0; blk < 2; ++blk) {
+      const int lcol0 = wn * 64 + blk * 32;
+      uint32_t mua = 0u, mub = 0u;
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const int nj = blk * 4 + q;
+        mua = max(mua, max(absBitsF32M(acc[nj][0]), absBitsF32M(acc[nj][1])));
+        mub = max(mub, max(absBitsF32M(acc[nj][2]), absBitsF32M(acc[nj][3])));
+      }
+      mua = max(mua, __shfl_xor_sync(0xffffffffu, mua, 1)); mua = max(mua, __shfl_xor_sync(0xffffffffu, mua, 2));
+      mub = max(mub, __shfl_xor_sync(0xffffffffu, mub, 1)); mub = max(mub, __shfl_xor_sync(0xffffffffu, mub, 2));
+      const uint32_t ca = ue8m0OfM(__uint_as_float(mua)), cb = ue8m0OfM(__uint_as_float(mub));
+      const float inva = ue8m0InvM(ca), invb = ue8m0InvM(cb);
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const int nj = blk * 4 + q;
+        uint16_t pa = 0u, pb = 0u;
+        if (ca >= 1u && ca <= 253u) { __nv_fp8x2_e4m3 p2(make_float2(acc[nj][0] * inva, acc[nj][1] * inva)); pa = *reinterpret_cast<const uint16_t*>(&p2); }
+        else if (ca == 0xFFu) pa = 0x7f7fu;
+        if (cb >= 1u && cb <= 253u) { __nv_fp8x2_e4m3 p2(make_float2(acc[nj][2] * invb, acc[nj][3] * invb)); pb = *reinterpret_cast<const uint16_t*>(&p2); }
+        else if (cb == 0xFFu) pb = 0x7f7fu;
+        *reinterpret_cast<uint16_t*>(&smem[rA * BN + lcol0 + q * 8 + tig * 2]) = pa;
+        *reinterpret_cast<uint16_t*>(&smem[rB * BN + lcol0 + q * 8 + tig * 2]) = pb;
+      }
+      scA |= (ca << (blk * 8)); scB |= (cb << (blk * 8));
+    }
+    const int colBase = n0 + wn * 64;
+    if (rows[rA] >= 0 && colBase < N && tig == 0) *reinterpret_cast<uint16_t*>(&outSc[(sBase + (size_t)rA) * (size_t)nKbOut + (size_t)(colBase >> 5)]) = (uint16_t)scA;
+    if (rows[rB] >= 0 && colBase < N && tig == 0) *reinterpret_cast<uint16_t*>(&outSc[(sBase + (size_t)rB) * (size_t)nKbOut + (size_t)(colBase >> 5)]) = (uint16_t)scB;
+    __syncthreads();
+    uint8_t* dstQ = reinterpret_cast<uint8_t*>(outQ);
+    constexpr int VPR = BN / 16;
+    for (int q = tid; q < BM * VPR; q += NTHR) {
+      const int r = q / VPR, c = (q % VPR) * 16;
+      if (rows[r] >= 0 && n0 + c < N)
+        *reinterpret_cast<uint4*>(dstQ + (sBase + (size_t)r) * (size_t)N + (size_t)(n0 + c)) =
+            *reinterpret_cast<const uint4*>(&smem[r * BN + c]);
+    }
+  } else {
+    float* epiPtr = reinterpret_cast<float*>(smem);
+    const int rA = wm * 16 + g, rB = rA + 8;
+#pragma unroll
+    for (int nj = 0; nj < 2 * NJ; ++nj) {
+      const int col = wn * 64 + nj * 8 + tig * 2;
+      epiPtr[rA * BN + col]     = acc[nj][0];
+      epiPtr[rA * BN + col + 1] = acc[nj][1];
+      epiPtr[rB * BN + col]     = acc[nj][2];
+      epiPtr[rB * BN + col + 1] = acc[nj][3];
+    }
+    __syncthreads();
+    float* outF = reinterpret_cast<float*>(outQ);
+    for (int q = tid; q < BM * (BN / 4); q += NTHR) {
+      const int r = q / (BN / 4), c = (q % (BN / 4)) * 4;
+      if (rows[r] >= 0 && n0 + c < N)
+        *reinterpret_cast<float4*>(outF + (sBase + (size_t)r) * (size_t)N + (size_t)(n0 + c)) =
+            *reinterpret_cast<const float4*>(&epiPtr[r * BN + c]);
+    }
+  }
+#else
+  (void)HbQ; (void)HbSc; (void)slotPos; (void)W3Q; (void)W3Sc;
+  (void)wStride; (void)wsStride; (void)N; (void)K; (void)tileExpert; (void)nTiles;
+  (void)sharedP; (void)outQ; (void)outSc; __trap();
+#endif
+}
+#endif  // LF_OFOLD_MOE120_NV4_BM32 && LF_OFOLD_MOE120_NV4_MODE == 2
+
 struct Nv4State {
   std::map<std::tuple<const half*, size_t, int>, WPack> wCache;
   int boundDev = -1, devOk = 0; bool hooked = false;
@@ -877,6 +1194,12 @@ struct Nv4State {
 #endif
         probeKernel120(groupedDown120Nv4Y8K<false, true,  true>,  pr, 128, 2 * 12288, 120) &&
         probeKernel120(groupedDown120Nv4Y8K<true,  false, false>, pr, 128, 2 * 12288, 120) &&
+#if LF_OFOLD_MOE120_NV4_BM32 && LF_OFOLD_MOE120_NV4_MODE == 2
+        probeKernel120(groupedUp120Nv4Bm32K<false>, pr, 128, 0, 120) &&
+        probeKernel120(groupedUp120Nv4Bm32K<true>,  pr, 128, 0, 120) &&
+        probeKernel120(groupedDown120Nv4Bm32K<false, true>,  pr, 128, 0, 120) &&
+        probeKernel120(groupedDown120Nv4Bm32K<true,  false>, pr, 128, 0, 120) &&
+#endif
         probeKernel120(combine80Mx8K, pr, 128, 0, 80);
     if (!ok) { devOk = -1; return false; }
     if (!hooked) { FORGET_HOOKS.push_back([this] { this->clear(); }); hooked = true; }
@@ -925,7 +1248,16 @@ inline bool moeSwiglu120Nv4(const L& ff, const float* x, float* out, size_t P, i
   if (!w1.h || !w2.h || !w3.h || !sw1.h || !sw2.h || !sw3.h || !wRouter.h || !rbW.f || !gbW.f) return false;
   if ((((uintptr_t)wRouter.h | (uintptr_t)rbW.f | (uintptr_t)gbW.f) & 15u) != 0) return false;
   const int bm0 = moe80::chooseBM80(std::min<size_t>(P, 16384u), C, Hd);
+#if LF_OFOLD_MOE120_NV4_BM32 && LF_OFOLD_MOE120_NV4_MODE == 2
+#if LF_OFOLD_TRI_ROUTE_FUSE
+  const bool useBm32 = (bm0 == 32 && !pre && P <= 1500u);
+#else
+  const bool useBm32 = (bm0 == 32 && P <= 1500u);
+#endif
+  if (bm0 != 128 && !useBm32) return false;
+#else
   if (bm0 != 128) return false;
+#endif
 
 #if LF_OFOLD_MOE120_NV4_MODE == 1
   const WPack* pw1 = st().getWeight(w1.h, (size_t)NE * (size_t)Hd, C);
@@ -957,7 +1289,11 @@ inline bool moeSwiglu120Nv4(const L& ff, const float* x, float* out, size_t P, i
 #else
   const size_t page = calcPage;
 #endif
+#if LF_OFOLD_MOE120_NV4_BM32 && LF_OFOLD_MOE120_NV4_MODE == 2
+  const int maxBm = useBm32 ? 32 : 128;
+#else
   const int maxBm = 128;
+#endif
   const size_t maxSlots = ((page * TOPK + (size_t)NE * maxBm + maxBm - 1u) / maxBm) * maxBm;
   const size_t maxTileCap = (page * TOPK + (size_t)NE * 16 + 15u) / 16u;
   auto align64 = [](size_t n) -> size_t { return (n + 63u) & ~size_t(63u); };
@@ -1011,7 +1347,11 @@ inline bool moeSwiglu120Nv4(const L& ff, const float* x, float* out, size_t P, i
     const size_t np = std::min(page, P - p0);
     float* op = out + p0 * (size_t)C;
     const float* vp = valid ? valid + p0 : nullptr;
+#if LF_OFOLD_MOE120_NV4_BM32 && LF_OFOLD_MOE120_NV4_MODE == 2
+    const int bm = useBm32 ? 32 : 128;
+#else
     const int bm = 128;
+#endif
     const unsigned tiles = (unsigned)((np * TOPK + (size_t)NE * bm) / bm);
 #if LF_OFOLD_TRI_ROUTE_FUSE
     if (pre) {
@@ -1036,19 +1376,30 @@ inline bool moeSwiglu120Nv4(const L& ff, const float* x, float* out, size_t P, i
     }
     moe80::scan80V2K<<<1, 256, 0, STREAM>>>(counts, offset, cursor, tileExpert, nTiles, slotPos, moe80::bmShiftOf(bm));
     moe80::assign80K<<<blocks(np * TOPK, 128), 128, 0, STREAM>>>(sel, offset, cursor, slotPos, (uint32_t)(np * TOPK));
-    const unsigned sTiles128 = (unsigned)((np + 127u) / 128u), sTiles64 = (unsigned)((np + 63u) / 64u);
-#if LF_OFOLD_MOE120_NV4_MODE == 1
-    groupedUp120Mx8ToNv4K<true><<<dim3(sTiles128, (unsigned)(Hd / 64)), 256, 2 * 16384, STREAM>>>(xQ, xSc, nullptr, psw1->q, psw1->sc, psw2->q, psw2->sc, 0, 0, Hd, C, nullptr, nullptr, np, HbQ, HbSc);
-#else
-    groupedUp120Nv4K<true><<<dim3(sTiles128, (unsigned)(Hd / 64)), 256, 2 * 16384, STREAM>>>(xQ, xSc, nullptr, psw1->q, psw1->sc, psw2->q, psw2->sc, 0, 0, Hd, C, nullptr, nullptr, np, HbQ, HbSc);
+#if LF_OFOLD_MOE120_NV4_BM32 && LF_OFOLD_MOE120_NV4_MODE == 2
+    if (useBm32) {
+      const unsigned sTiles32 = (unsigned)((np + 31u) / 32u);
+      groupedUp120Nv4Bm32K<true><<<dim3((unsigned)(Hd / 64), sTiles32), 128, 0, STREAM>>>(xQ, xSc, nullptr, psw1->q, psw1->sc, psw2->q, psw2->sc, 0, 0, Hd, C, nullptr, nullptr, np, HbQ, HbSc);
+      groupedDown120Nv4Bm32K<true, false><<<dim3(sTiles32, (unsigned)(C / 128)), 128, 0, STREAM>>>(HbQ, HbSc, nullptr, psw3->q, psw3->sc, 0, 0, C, Hd, nullptr, nullptr, np, op, nullptr);
+      groupedUp120Nv4Bm32K<false><<<dim3((unsigned)(Hd / 64), tiles), 128, 0, STREAM>>>(xQ, xSc, slotPos, pw1->q, pw1->sc, pw2->q, pw2->sc, wUpSt, wsUpSt, Hd, C, tileExpert, nTiles, 0, HbQ, HbSc);
+      groupedDown120Nv4Bm32K<false, true><<<dim3(tiles, (unsigned)(C / 128)), 128, 0, STREAM>>>(HbQ, HbSc, slotPos, pw3->q, pw3->sc, wDnSt, wsDnSt, C, Hd, tileExpert, nTiles, 0, YbQ, YbSc);
+    } else
 #endif
-    groupedDown120Nv4Y8K<true, false, false><<<dim3((unsigned)(C / 128), sTiles64), 128, 2 * 12288, STREAM>>>(HbQ, HbSc, nullptr, psw3->q, psw3->sc, 0, 0, C, Hd, nullptr, nullptr, np, op, nullptr);
+    {
+      const unsigned sTiles128 = (unsigned)((np + 127u) / 128u), sTiles64 = (unsigned)((np + 63u) / 64u);
 #if LF_OFOLD_MOE120_NV4_MODE == 1
-    groupedUp120Mx8ToNv4K<false><<<dim3(tiles, (unsigned)(Hd / 64)), 256, 2 * 16384, STREAM>>>(xQ, xSc, slotPos, pw1->q, pw1->sc, pw2->q, pw2->sc, wUpSt, wsUpSt, Hd, C, tileExpert, nTiles, 0, HbQ, HbSc);
+      groupedUp120Mx8ToNv4K<true><<<dim3(sTiles128, (unsigned)(Hd / 64)), 256, 2 * 16384, STREAM>>>(xQ, xSc, nullptr, psw1->q, psw1->sc, psw2->q, psw2->sc, 0, 0, Hd, C, nullptr, nullptr, np, HbQ, HbSc);
 #else
-    groupedUp120Nv4K<false><<<dim3(tiles, (unsigned)(Hd / 64)), 256, 2 * 16384, STREAM>>>(xQ, xSc, slotPos, pw1->q, pw1->sc, pw2->q, pw2->sc, wUpSt, wsUpSt, Hd, C, tileExpert, nTiles, 0, HbQ, HbSc);
+      groupedUp120Nv4K<true><<<dim3(sTiles128, (unsigned)(Hd / 64)), 256, 2 * 16384, STREAM>>>(xQ, xSc, nullptr, psw1->q, psw1->sc, psw2->q, psw2->sc, 0, 0, Hd, C, nullptr, nullptr, np, HbQ, HbSc);
 #endif
-    groupedDown120Nv4Y8K<false, true, true><<<dim3((unsigned)(C / 128), tiles * 2u), 128, 2 * 12288, STREAM>>>(HbQ, HbSc, slotPos, pw3->q, pw3->sc, wDnSt, wsDnSt, C, Hd, tileExpert, nTiles, 0, YbQ, YbSc);
+      groupedDown120Nv4Y8K<true, false, false><<<dim3((unsigned)(C / 128), sTiles64), 128, 2 * 12288, STREAM>>>(HbQ, HbSc, nullptr, psw3->q, psw3->sc, 0, 0, C, Hd, nullptr, nullptr, np, op, nullptr);
+#if LF_OFOLD_MOE120_NV4_MODE == 1
+      groupedUp120Mx8ToNv4K<false><<<dim3(tiles, (unsigned)(Hd / 64)), 256, 2 * 16384, STREAM>>>(xQ, xSc, slotPos, pw1->q, pw1->sc, pw2->q, pw2->sc, wUpSt, wsUpSt, Hd, C, tileExpert, nTiles, 0, HbQ, HbSc);
+#else
+      groupedUp120Nv4K<false><<<dim3(tiles, (unsigned)(Hd / 64)), 256, 2 * 16384, STREAM>>>(xQ, xSc, slotPos, pw1->q, pw1->sc, pw2->q, pw2->sc, wUpSt, wsUpSt, Hd, C, tileExpert, nTiles, 0, HbQ, HbSc);
+#endif
+      groupedDown120Nv4Y8K<false, true, true><<<dim3((unsigned)(C / 128), tiles * 2u), 128, 2 * 12288, STREAM>>>(HbQ, HbSc, slotPos, pw3->q, pw3->sc, wDnSt, wsDnSt, C, Hd, tileExpert, nTiles, 0, YbQ, YbSc);
+    }
 #if LF_OFOLD_MOE120_COMBINE_DUALLN
     {
       auto& ch = cdlHook();
