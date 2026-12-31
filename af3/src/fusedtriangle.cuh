@@ -1245,10 +1245,17 @@ void triOut128(const TP* prod, const std::string& pre, const half* t2, float* pa
                 t2, pair, n, np, cs);
 }
 
+#ifndef LF_GRID_LEAN_DIRECT4_SM89
+#define LF_GRID_LEAN_DIRECT4_SM89 0
+#endif
 // out[h][row] = (LN(x[row]) W)[h] for a projection to few heads (N a multiple of 16, W (C, N)):
 // the single track's pair logits, the pair read once and written head-major (the layout the
 // softmax reads) through shared memory.
+#if LF_GRID_LEAN_DIRECT4_SM89
+template <int C, int N, int WARPS, class PT = float, bool GRID4 = false>
+#else
 template <int C, int N, int WARPS, class PT = float>
+#endif
 __global__ void __launch_bounds__(WARPS * 32, C <= 128 ? 4 : 3) lnHeadsK(const float* __restrict__ x, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const half* __restrict__ Wp, float* __restrict__ out, size_t rows,
     half* __restrict__ biasOut = nullptr, int L = 0, int H = 0, int stride = 0, bool tr = false, size_t r0 = 0,
@@ -1346,6 +1353,18 @@ __global__ void __launch_bounds__(WARPS * 32, C <= 128 ? 4 : 3) lnHeadsK(const f
     unsigned ij = (unsigned)(r0 + row0 + r), ul = (unsigned)L, i = ij / ul, j = ij - i * ul;
     const float pm = pairMask ? 1e9f * (__ldg(pairMask + ij) - 1.f) : 0.f;
     if (tr) { unsigned x = i; i = j; j = x; }
+#if LF_GRID_LEAN_DIRECT4_SM89
+    if constexpr (GRID4) {
+      // The lean grid scatter has no mask or clamp. Each destination column owns at most one pad column.
+#pragma unroll
+      for (int h = h0; h < 4; h += NTH / R) {
+        half* dst = biasOut + ((size_t)h * L + i) * stride;
+        dst[j] = fromF<half>(LOG2E * Os[h * LDO + r]);
+        if (j < (unsigned)(stride - L)) dst[L + j] = fromF<half>(0.f);
+      }
+      return;
+    }
+#endif
     for (int h = h0; h < H; h += NTH / R) {
       float v = Os[h * LDO + r] + pm;
       biasOut[((size_t)h * L + i) * stride + j] = __float2half(fmaxf(v * LOG2E, -6e4f));
