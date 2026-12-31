@@ -40,6 +40,14 @@ inline double sbScaled(double v, size_t measuredAtoms, size_t atoms) {
 // whole peak. A shared cost carried over from a larger input can exceed it, and charging what is left to the
 // samples then floors at a byte a sample, which reads as a sample costing nothing and plans every one of them at
 // once. Where the split cannot hold, drop it and charge the peak to the samples until two widths refit the two.
+// The width a step would take before any bound. A forced keep still retains saves when a measured kept sample
+// exceeds the budget (nK == 0), so it falls back to a single sample rather than to the wider replay-only estimate;
+// the fix is CODEX's in a711f4bf and the behaviour here is exactly that line, extracted so it can be tested
+// alongside the bound it shares a call site with.
+inline int sbFitWidth(bool keepDiff, double keptPer, int nK, int nN) {
+  return keepDiff && keptPer > 0 ? std::max(1, nK) : nN;
+}
+
 struct SbSplit { double shared, per; };
 inline SbSplit sbSplitOneWidth(double most, double shared, int S) {
   if (S <= 0) return {shared, 1.0};

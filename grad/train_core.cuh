@@ -2172,7 +2172,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
       // again from it rather than keep a width nothing has tested.
       // Forced keep still retains saves when a measured kept sample exceeds the
       // budget (nK == 0). Try one sample, never the wider replay-only estimate.
-      const int sbFit = keepDiff && sbSeen.keptPer > 0 ? std::max(1, nK) : nN;
+      const int sbFit = grad::sbFitWidth(keepDiff, sbSeen.keptPer, nK, nN);
       const int sbCapW = grad::sbCapWidth(sbSeen.widestWork, (size_t)A);
       const int sbCap = sbCapW > 0 ? sbCapW : sbFit;
       nextS = even(nSamples, std::min(sbFit, sbCap));

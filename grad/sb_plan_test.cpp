@@ -98,6 +98,27 @@ int main() {
     check("carried_cost_charges_peak", (long)(sp.per / GiB * 10000), (long)(6.2680 / 8 * 10000));
   }
 
+  // CODEX's forced-keep fix (a711f4bf) and the width bound meet at the same call site, and the caller-level cases
+  // above hold keepDiff false, so they do not cover the two together. The width the planner takes is the smaller of
+  // the two, and each has to be able to decide it.
+  {
+    const int nN = 5, nKnone = 0, nKwide = 20, bound = 10;
+    auto plan = [&](bool keep, double keptPer, int nK) {
+      return std::min(sbFitWidth(keep, keptPer, nK, nN), bound);
+    };
+    // A kept sample that does not fit: one sample, and no bound can widen it back to the replay estimate.
+    check("forced_keep_no_fit_is_one", sbFitWidth(true, 0.5, nKnone, nN), 1);
+    check("forced_keep_no_fit_survives_bound", plan(true, 0.5, nKnone), 1);
+    // A kept fit wider than the bound: keeping decides the mode, the bound still decides the width.
+    check("forced_keep_wide_fit", sbFitWidth(true, 0.5, nKwide, nN), nKwide);
+    check("forced_keep_wide_fit_bounded", plan(true, 0.5, nKwide), bound);
+    // Keeping asked for but nothing kept measured yet: the replay estimate stands, and the bound applies to it.
+    check("keep_without_measurement_uses_replay", sbFitWidth(true, 0.0, nKnone, nN), nN);
+    check("keep_without_measurement_bounded", plan(true, 0.0, nKnone), nN);
+    // Recompute: unchanged whatever was measured.
+    check("recompute_uses_replay", sbFitWidth(false, 0.5, nKwide, nN), nN);
+  }
+
   // Edges: nothing to keep, and a fit that cannot hold even one sample.
   check("keep_none", sbKeepWins(48, 0, 48, chunkMs, replayMs) ? 1 : 0, 0);
   check("fit_floor_is_one", sbFitIn(1, 1 << 30, 48), 1);
