@@ -6288,6 +6288,65 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   }
   int k = 0;
   if constexpr (std::is_same_v<T, half>) {
+#if LF_CHAI_PING_SM89 && LF_TRIOUT_VST12 && !LF_REG_STAGES && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !LF_TRI_WIDE_ADA && !LF_TRI8_WIDE_SM89 && !(LF_TRIOUT80_F16_EXT & 1)
+    // The full-width outgoing triangle from triangle<half>, with distinct input and output.
+    if (blocks_ >= 2 && ccOf() == 89 && tri90::smCount() == 142 && M.flag("trunk.dialect.parallelPairformer") &&
+        t.C == 256 && PAIR16 && fp8Tensor() && !sharded(t) && !TIGHT_STACK && !shortPair(pairs, t.C) &&
+        t.n >= FUSED_WIDE_MIN_TOKENS && fitsSmem(wideTriFitsSmem(t.C)) && wideTriInWarps(t.C) == TRIIN_ROUNDED) {
+      constexpr int C = 256, WI = TRIIN_ROUNDED;
+      using F8 = __nv_fp8_e4m3;
+      constexpr auto in = triIn256For<C, WI, F8, P16>();
+      constexpr auto out = triangleOutK<C, 4, P16, 32, P16, false, P16, 2, half, true, false>;
+      constexpr size_t si = wideTriInSmemW(C, WI), so = triangleOutSmem<C, 4, P16, 16, P16>();
+      static LF_TLS bool ready = false;
+      if (!ready && !capturingNow()) {
+        cudaFuncAttributes a{};
+        CK(cudaFuncGetAttributes(&a, out));
+        if (a.ptxVersion == 89 && fitsSmem(so)) {
+          smemAttr(in, (int)si); smemAttr(out, (int)so); ready = true;
+        }
+      }
+      const int n = t.n, np = trianglePlaneSize(n, C);
+      const size_t cs = (size_t)np * np;
+      float* src = t.pair;
+      float* dst = scratch<float>("par.base", pairs * C / 2);
+      for (; ready && k < (blocks_ & ~1); ++k) {
+        const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
+        const std::string pre = B + ".triangleMultiplicationOutgoing";
+#if LF_PAIR_MLA
+        pair_mla::beginBlock(t.pass - 1, k);
+#endif
+        if (isDeadTriangle(pre) || triangleBiased(pre) || lenW(pre + ".projection") != 2 * C * C || live::planes(pre, C) != C) {
+          CK(cudaMemcpyAsync(dst, src, pairs * C * sizeof(P16), cudaMemcpyDeviceToDevice, STREAM));
+          triangle<T>(dst, t.pairMask, n, C, pre, true, t.divide);
+        } else {
+          auto* p = scratch<P16>("tri.pbf", cs * C);
+          auto* a = scratch<F8>("tri.a8", cs * C);
+          auto* b = scratch<F8>("tri.b8", cs * C);
+          auto* g = scratch<half>("tri.t2whole", cs * C);
+          const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
+          in<<<(unsigned)((cs + 255) / 256), 32 * WI, si, STREAM>>>(
+            src, MASK_ALL_ONES ? nullptr : t.pairMask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
+            wt, a, b, g, n, np, cs, nullptr, RectMap{}, false LF_TRIIN_NO_OVF);
+          triContractTN(np, cs, C, t.divide ? 1.f / n : 1.f, a, b, p, true, 0, C);
+          out<<<(unsigned)((cs + 63) / 64), 128, so, STREAM>>>(
+            p, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), triangleOutTiles(Wh(pre + ".outputProjection"), C, 32),
+            g, dst, n, np, src, RectMap{}, C, false);
+        }
+        RESIDUAL_INTO = dst;
+        for (auto u : {PairUpdate::TriIn, PairUpdate::GridRow, PairUpdate::GridCol, PairUpdate::Transition}) {
+          RESIDUAL_UNTRANSPOSED = u == PairUpdate::GridCol;
+          runPairUpdate<T>(u, src, t.pairMask, n, C, B, t.swap, t.divide, 4);
+        }
+        RESIDUAL_INTO = nullptr;
+        singleTrack<T>(t.single, src, t.seqMask, n, C, t.Cs, B, nullptr); stage("single");
+#if LF_PAIR_MLA
+        pair_mla::endBlock();
+#endif
+        std::swap(src, dst);
+      }
+    }
+#endif
     // Chai-1 reads the block input five times. Preserve it until singleTrack
     // finishes and accumulate into the other buffer. An even number of blocks
     // puts the result back in t.pair without any full-pair copies. (H100A 1c27657)
