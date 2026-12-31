@@ -740,7 +740,12 @@ static int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     // One unresolved atom makes every latent NaN. Inverse folding starts its latents at t = 0 and needs only the CAs.
     if (!std::all_of(z.begin(), z.end(), [](float v) { return std::isfinite(v); })) {
       bool usable = inverseFolding;
-      for (int i = 0; i < n; ++i) usable = usable && (!emitBb[i] || std::isfinite(coorsNm[((size_t)i * 37 + 1) * 3]));
+      for (int i = 0; i < n; ++i) {
+        const size_t ca = ((size_t)i * 37 + 1) * 3;
+        usable = usable &&
+                 (!emitBb[i] || (std::isfinite(coorsNm[ca]) && std::isfinite(coorsNm[ca + 1]) &&
+                                 std::isfinite(coorsNm[ca + 2])));
+      }
       if (!usable) {
         fprintf(stderr, "the input has unresolved atoms, which this run cannot start from: complete them, "
                         "or leave those residues out of the contig\n");
