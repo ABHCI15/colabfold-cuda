@@ -681,6 +681,13 @@ static int foldMain(int argc, char** argv) {
 #define LF_COLD_IF_TIGHT 1
 #endif
   auto roomNow = [] { size_t f, t; ++MEM_GEN; deviceMemInfo(&f, &t); for (auto& [name, slot] : SCRATCH) f += slot.second; return f; };
+#if LF_PARK_ESM2
+  auto roomWithEsmLive = [&] {
+    const size_t r = roomNow();
+    const size_t p = !esmBundle.empty() ? M.residentParkedBytes(esmSeg) : 0;
+    return r > p ? r - p : 0;
+  };
+#endif
   const size_t roomAtStart = roomNow();
   bool anotherJobRan = false, startedAfresh = false;
   auto foldsAlone = [&] {
@@ -691,7 +698,11 @@ static int foldMain(int argc, char** argv) {
     if (M.has("sbatch.tokens") && M.has("ddeConfidence.pairChannels")) {
       const double s = M.meta("sbatch.tokens"); pair = std::max(pair, s * s * std::max(M.meta("trunk.embedder.pairChannels"), M.meta("ddeConfidence.pairChannels")) * 4);
     }
+#if LF_PARK_ESM2
+    if (26 * pair + 6e9 < (double)roomWithEsmLive()) return;
+#else
     if (26 * pair + 6e9 < (double)roomNow()) return;
+#endif
     forgetDerivedWeights(/*keepCompactedMirrors=*/true);
     CK(cudaStreamSynchronize(STREAM));      // (the hooks free in stream order)
     forgetScratch();
@@ -836,7 +847,12 @@ static int foldMain(int argc, char** argv) {
   const uint64_t held = heldBytes();
   RESIDENT_CACHE_BYTES = (held > initialHeld ? held - initialHeld : 0) + DIRECT_DEN_W8_BYTES;
   if (startedAfresh) {     // (at most 256 MB: another process's memory is not ours to count; none where the GPU shares the host's)
-    const size_t now = roomNow(); LASTING_BYTES = roomAtStart > now && !unifiedAvailable() ? std::min<size_t>(roomAtStart - now, (size_t)256 << 20) : 0;
+#if LF_PARK_ESM2
+    const size_t now = roomWithEsmLive();
+#else
+    const size_t now = roomNow();
+#endif
+    LASTING_BYTES = roomAtStart > now && !unifiedAvailable() ? std::min<size_t>(roomAtStart - now, (size_t)256 << 20) : 0;
     if (proc().mem) fprintf(stderr, "  short of memory: the packed weights of earlier jobs given back (%.2f GB free, %.2f at the start)\n", now / 1e9, roomAtStart / 1e9);
   }
   SHORT_PAIR_OWN = 0;     // (the room the ordinary paths are judged by: this input's own, measured at its first ask)
@@ -1448,6 +1464,73 @@ static int foldMain(int argc, char** argv) {
   if (mg::WORLD == 1 && !embeddingsOnly && !openddeFits(tokens, fast)) return 1;
   const int pairCh = (int)M.meta("trunk.embedder.pairChannels");
   Trunk pairProbe{}; pairProbe.n = tokens; pairProbe.C = pairCh;
+#if LF_PARK_ESM2
+  // Re-evaluate with the room for the live tower and for the parked tower.
+  auto keepsPairForFit = [&]() {
+    return !loadEmbeddings &&
+           ((embeddingsOnly && !pairFp32 && fast && pair16Eligible(pairProbe)) ||
+            (!saveEmbeddings && !saveInterchainEmbeddings && pairStays16(tokens, pairCh, fast, keep16)));
+  };
+  const int deepLastPass = M.flag("trunk.dialect.recycleFromInit") ? std::max(1, recycles) - 1 : recycles;
+  const bool deepPair16 = fast && !pairFp32 && pair16Eligible(pairProbe);
+  // Chai-1's ESM2 3B int8 tower (~2.83 GB) is read only once in buildTargetFeat(), then sits idle through the
+  // trunk, diffusion, and confidence stages. Under LF_PARK_ESM2=1, park esmSeg ONLY when live-ESM2 fit checks fail
+  // (zero unnecessary reloads on jobs that already fit). Uses pre-saturation signed memory adjustments so cold,
+  // --batch, and --serve see identical room, and enforces a live-stage preflight before input upload / target_feat
+  // so --serve refuses cleanly instead of hitting lfExit(1).
+  const bool hasEsmRes = mg::WORLD == 1 && !esmBundle.empty() && esmSeg < (int)M.segs.size() && M.segs[esmSeg].residentBytes > 0;
+  size_t esmTotalRes = 0, esmMaxChain = 0;
+  if (M.has("esm.chainLengths")) {
+    const int* lens = M.i("esm.chainLengths");
+    const size_t chains = M.len("esm.chainLengths");
+    for (size_t c = 0; c < chains; ++c) {
+      const size_t L = lens[c] > 0 ? (size_t)lens[c] : 0;
+      esmTotalRes += L;
+      if (L > esmMaxChain) esmMaxChain = L;
+    }
+  }
+  const bool needsEsmTower = hasEsmRes && M.flag("trunk.dialect.chaiTokenEmbedding") &&
+                             !M.has("batch.esmEmbeddings") && esmTotalRes > 0;
+  auto ensureEsmLive = [&]() {
+    if (!hasEsmRes || !M.residentParked(esmSeg)) return;
+    releaseScratch();
+    trimPool();
+    pages::trim();
+    std::string err;
+    if (!M.unparkResidentSeg(esmSeg, err)) lfFailJob("cannot restore ESM2 weights to the device: " + err);
+  };
+  // Canonicalize unused-tower residency across cold, --batch, and --serve: jobs that never read ESM2
+  // (precomputed batch.esmEmbeddings or zero-protein-chain inputs) always park esmSeg before fit checks
+  // so cold and served invocations see identical physical room.
+  if (hasEsmRes && !needsEsmTower && M.residentLiveBytes(esmSeg)) {
+    const size_t freed = M.parkResidentSeg(esmSeg);
+    if (freed && proc().mem) fprintf(stderr, "  unused ESM2 parked before target_feat: %.2f GB\n", freed / 1e9);
+  }
+  bool willParkEsm = false;
+  if (needsEsmTower) {
+    const int64_t liveDelta = -(int64_t)M.residentParkedBytes(esmSeg);
+    const size_t savedOwn = SHORT_PAIR_OWN;
+    if (!SHORT_PAIR_ROOM && !SHORT_PAIR_OWN && liveDelta != 0)
+      SHORT_PAIR_OWN = std::max<size_t>(1, shortPairRoomHere(liveDelta));
+    const bool livePairKeeps16 = keepsPairForFit();
+    SHORT_PAIR_OWN = savedOwn;
+    const bool fitsLive = foldFits(tokens, pairCh, livePairKeeps16, /*quiet=*/true, liveDelta) &&
+                          (loadEmbeddings || deepMsaFits(tokens, pairCh, fast, seedList, deepLastPass, deepPair16, liveDelta, /*quiet=*/true));
+    willParkEsm = !fitsLive;
+    // Restore before fit checks when the job needs the tower and will keep it live.
+    if (!willParkEsm && M.residentParked(esmSeg)) ensureEsmLive();
+  }
+  const int64_t parkExtra = willParkEsm ? (int64_t)M.residentLiveBytes(esmSeg) : 0;
+  if (willParkEsm && parkExtra && !SHORT_PAIR_ROOM && !SHORT_PAIR_OWN)
+    SHORT_PAIR_OWN = std::max<size_t>(1, shortPairRoomHere(parkExtra));
+  const bool pairKeeps16 = keepsPairForFit();
+  if (mg::WORLD == 1 && !foldFits(tokens, pairCh, pairKeeps16, false, parkExtra)) return 1;
+  // Keep foldFits() ahead of deepMsaFits() so token-count refusals take precedence; under keep16==false
+  // pre-clamp pairKeeps16 is conservatively stricter and TRUNK_PAIR16 re-evaluates after clamping.
+  bool deepClamped = false;
+  if (mg::WORLD == 1 && !loadEmbeddings && !deepMsaFits(tokens, pairCh, fast, seedList, deepLastPass, deepPair16, parkExtra, false, &deepClamped)) return 1;
+  const size_t deepClampVal = deepClamped ? SHORT_PAIR_OWN : 0;
+#else
   const bool pairKeeps16 = !loadEmbeddings &&
                            ((embeddingsOnly && !pairFp32 && fast && pair16Eligible(pairProbe)) ||
                             (!saveEmbeddings && !saveInterchainEmbeddings && pairStays16(tokens, pairCh, fast, keep16)));
@@ -1457,13 +1540,47 @@ static int foldMain(int argc, char** argv) {
   const int deepLastPass = M.flag("trunk.dialect.recycleFromInit") ? std::max(1, recycles) - 1 : recycles;
   const bool deepPair16 = fast && !pairFp32 && pair16Eligible(pairProbe);
   if (mg::WORLD == 1 && !loadEmbeddings && !deepMsaFits(tokens, pairCh, fast, seedList, deepLastPass, deepPair16)) return 1;
+#endif
   bool tf32 = F32_TF32; F32_TF32 = false;          // target_feat once, in full f32: it feeds everything
   if (savePlm && (mg::WORLD > 1 || !serveDir.empty() || out == "/dev/null" || inputs.size() != 1 ||
                   !M.flag("trunk.dialect.chaiTokenEmbedding") || M.has("batch.esmEmbeddings") || !M.len("esm.chainLengths"))) {
     fprintf(stderr, "--save-plm-embeddings requires one local Chai-1 protein job with its ESM2 tower\n");
     return 1;
   }
+#if LF_PARK_ESM2
+  if (willParkEsm && needsEsmTower) {
+    // Preflight mandatory input upload + actual ESM2/target_feat workspace (sized from esm.chainLengths so
+    // cropped proteinContext chains are accounted for accurately) against physically reclaimable live memory
+    // (excluding LASTING_BYTES and the 2.83 GB parking credit) so --serve refuses cleanly at job level.
+    size_t fNow, tCard; deviceMemInfo(&fNow, &tCard);
+    for (auto& [name, slot] : SCRATCH) fNow += slot.second;
+    const size_t fLive = addSignedSaturating(fNow, -(int64_t)M.residentParkedBytes(esmSeg));
+    const esm2::Tower tw = esm2::tower();
+    const double N = (double)(esmMaxChain + 2);
+    const double C = (double)tw.C, F = (double)tw.ffn;
+    const double esmRowsEmb = ((double)std::max<size_t>(1, esmTotalRes) + (double)tokens) * C * 4.0;
+    const double esmChainAct = N * (6.0 * C * 4.0 + F * 4.0 + std::max(C, F) * 2.0) + N * N * 4.0;
+    const double atomAndW16 = (double)tokens * 65536.0 + (double)(size_t(128) << 20);
+    const double liveStageNeed = (double)M.pendingInputBytes() + esmRowsEmb + esmChainAct + atomAndW16 + (double)spareKept(tCard, 20);
+    if (liveStageNeed > (double)fLive) {
+      fprintf(stderr, "%d tokens (max ESM2 chain %zu) do not fit beside live ESM2 weights for target_feat: needs ~%.1f GB and %.1f GB is free\n",
+              tokens, esmMaxChain, liveStageNeed / 1e9, (double)fLive / 1e9);
+      F32_TF32 = tf32;
+      return 1;
+    }
+    if (M.residentParked(esmSeg)) ensureEsmLive();
+  }
+#endif
   float* tfDev = buildTargetFeat(savePlm ? out : "");
+#if LF_PARK_ESM2
+  if (willParkEsm) {
+    const size_t freed = M.parkResidentSeg(esmSeg);
+    if (freed && proc().mem)
+      fprintf(stderr, "  ESM2 parked off the device: %.2f GB\n", freed / 1e9);
+    SHORT_PAIR_OWN = deepClampVal;
+    ROOM_ANSWERED.clear();
+  }
+#endif
   int tfWidth = (int)M.meta("trunk.embedder.targetFeatWidth");
   F32_TF32 = tf32;
   check("target_feat", tfDev, (size_t)tokens * tfWidth, "oracle.trunk.stages.target_feat");

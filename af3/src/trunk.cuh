@@ -655,9 +655,10 @@ inline double familyFitTimes() {
   if (M.flag("trunk.dialect.protenixScores")) return PROTENIX2_FIT_TIMES;
   return 1.0;
 }
-inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
+inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false, int64_t extraFree = 0) {
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
+  f = addSignedSaturating(f, extraFree);
   const bool fusedTri = blockedFused(n, C) && !(C <= 256 && fp8Tensor());
 #if LF_FOLD_FITS_V2
   const bool tmplChunked = (LF_TMPL_FEAT_CHUNK != 0);
@@ -708,8 +709,9 @@ inline LF_TLS size_t DEEP_MSA_FLOOR = 0;     // (what the MSA's whole forms, ask
 #if LF_CHAI_GOPM_FIT
 namespace gopm { inline bool has(int Cm, int o, int k); }  // gopmin.cuh below
 #endif
-inline bool deepMsaFits(int n, int C, bool fast, const std::vector<uint64_t>& seeds = {}, int lastPass = 0, bool pair16 = false) {
-  DEEP_MSA_FLOOR = 0;
+inline bool deepMsaFits(int n, int C, bool fast, const std::vector<uint64_t>& seeds = {}, int lastPass = 0, bool pair16 = false, int64_t extraFree = 0, bool quiet = false, bool* clampedOut = nullptr) {
+  if (clampedOut) *clampedOut = false;
+  if (!quiet) DEEP_MSA_FLOOR = 0;
   const bool chai = M.flag("trunk.dialect.chaiMsaFeatures");
   const bool native = !chai && M.flag("trunk.dialect.msaNativeSample") && MSA_DRAW != "prefix";
   const int rawRows = (int)M.meta("batch.sequences");
@@ -718,6 +720,7 @@ inline bool deepMsaFits(int n, int C, bool fast, const std::vector<uint64_t>& se
   if (!(chai || native) || numMsa < 1024 || rows <= 1024) return true;
   size_t f, t; deviceMemInfo(&f, &t);
   for (auto& [name, slot] : SCRATCH) f += slot.second;
+  f = addSignedSaturating(f, extraFree);
   DeepMsaInputs in;
   in.n = n; in.C = C;
   in.Cm = (int)M.meta("trunk.embedder.msaChannels");
@@ -774,20 +777,24 @@ inline bool deepMsaFits(int n, int C, bool fast, const std::vector<uint64_t>& se
   // live alongside the full alignment. Subtract as double so a shortfall stays negative.
   in.pendingBytes = LF_FOLD_FITS_V2 ? (double)M.pendingInputBytes() : 0;
   in.freeBytes = (double)f; in.spareKeptBytes = (double)spareKept(t, 20);
-  in.shortPairRoom = (double)shortPairRoomHere(); in.pendingCache = (double)pendingCacheBytes();
+  in.shortPairRoom = (double)shortPairRoomHere(extraFree); in.pendingCache = (double)pendingCacheBytes();
   const DeepMsaPlan plan = computeDeepMsaPlan(in);
   if (!plan.fits) {
-    fprintf(stderr, "%d tokens with %d MSA rows do not fit this card: the fold needs over %.1f GB of it and %.1f GB is free - "
-            "give it a shallower alignment, or a --max-msa below 1024\n", n, plan.rows, plan.needBytes / 1e9, f / 1e9);
+    if (!quiet)
+      fprintf(stderr, "%d tokens with %d MSA rows do not fit this card: the fold needs over %.1f GB of it and %.1f GB is free - "
+              "give it a shallower alignment, or a --max-msa below 1024\n", n, plan.rows, plan.needBytes / 1e9, f / 1e9);
     return false;
   }
-  if (plan.clampShortPair) {
-    SHORT_PAIR_OWN = SHORT_PAIR_OWN ? std::min(SHORT_PAIR_OWN, plan.clampRem) : plan.clampRem;
-    if (proc().mem)
-      fprintf(stderr, "  deep MSA leaves %.2f GB for the pair track (< %.2f GB ordinary); short-of-room paths\n",
-              std::max(0.0, plan.leftBytes) / 1e9, plan.ordinaryBytes / 1e9);
-  } else {
-    DEEP_MSA_FLOOR = plan.deepMsaFloor;
+  if (clampedOut) *clampedOut = plan.clampShortPair;
+  if (!quiet) {
+    if (plan.clampShortPair) {
+      SHORT_PAIR_OWN = SHORT_PAIR_OWN ? std::min(SHORT_PAIR_OWN, plan.clampRem) : plan.clampRem;
+      if (proc().mem)
+        fprintf(stderr, "  deep MSA leaves %.2f GB for the pair track (< %.2f GB ordinary); short-of-room paths\n",
+                std::max(0.0, plan.leftBytes) / 1e9, plan.ordinaryBytes / 1e9);
+    } else {
+      DEEP_MSA_FLOOR = plan.deepMsaFloor;
+    }
   }
   return true;
 }
