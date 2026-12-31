@@ -2008,10 +2008,14 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
       } else {
         goSp(std::true_type{}, std::false_type{});
       }
+    } else {
+      fprintf(stderr, "flash90_4x4: an approximate launch reached the unit without its kernels\n"); exit(1);
     }
   } else {
     if constexpr (APPROX_MODE != 1) {
       goSp(std::false_type{}, std::false_type{});
+    } else {
+      fprintf(stderr, "flash90_4x4: an exact launch reached the unit without its kernels\n"); exit(1);
     }
   }
 }
