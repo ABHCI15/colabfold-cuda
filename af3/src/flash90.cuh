@@ -1904,10 +1904,14 @@ inline void medBias2Q(const Params& p, int sms) {
     } else go(std::false_type{}, std::false_type{}, std::integral_constant<int, 0>{});
   }
 }
+inline int s200PipeMode() {
+  static const int v = getenv("AF3_FL_200_PIPE") ? atoi(getenv("AF3_FL_200_PIPE")) : 2;
+  return v;
+}
 // 2Q Resident bias for 193..256 16-bit (4 tiles, e.g. L=200): NO_GATE, NST=4, QSLOTS=2, BIG_PROD PIPE=2, PEAKS, MASK_BIAS, LAST=16/32/48/64, PDL.
 template <int LAST>
 inline void shortBias200(const Params& p, unsigned blocks) {
-  static const int s200Pipe = getenv("AF3_FL_200_PIPE") ? atoi(getenv("AF3_FL_200_PIPE")) : 2; // 0/1/2
+  const int s200Pipe = s200PipeMode(); // 0/1/2
   auto go = [&](auto pipeTag, auto erelTag, auto efTag) {
     constexpr bool usePipe = decltype(pipeTag)::value;
     constexpr bool useErel = decltype(erelTag)::value;
@@ -1931,7 +1935,7 @@ inline void shortBias200(const Params& p, unsigned blocks) {
 // 2Q Resident bias for 193..256 8-bit (4 tiles, e.g. L=200): K8+Q8, NST=4, BT=4, FIX4 unrolled t=0..3, BIG_PROD PIPE+EARLY_REL (100% bit-exact).
 template <int LAST>
 inline void shortBias200_8(const Params& p, unsigned blocks) {
-  static const int s200Pipe = getenv("AF3_FL_200_PIPE") ? atoi(getenv("AF3_FL_200_PIPE")) : 2;
+  const int s200Pipe = s200PipeMode();
   auto go = [&](auto pipeTag, auto erelTag, auto efTag) {
     constexpr bool usePipe = decltype(pipeTag)::value;
     constexpr bool useErel = decltype(erelTag)::value;
@@ -4171,6 +4175,8 @@ struct Rc8Fork;
 inline LF_TLS Rc8Fork* RC8_FORK8 = nullptr;
 // (AF3_RC8_TOMA, default 1 = enable Rc8Fork on non-merged 8-bit --toma trunk passes; 0 = rollback)
 inline bool rc8TomaEnv() { static const bool v = !(getenv("AF3_RC8_TOMA") && !atoi(getenv("AF3_RC8_TOMA"))); return v; }
+// (AF3_RC8_SPATT_DENSE, default 1 = allow Rc8Fork on short dense passes under --spatt when !allowToma && n<=576 && !spLenOk; 0 = rollback)
+inline bool rc8SpattDenseEnv() { static const bool v = !(getenv("AF3_RC8_SPATT_DENSE") && !atoi(getenv("AF3_RC8_SPATT_DENSE"))); return v; }
 
 struct Rc8Fork {
   struct Lane { cudaStream_t row = nullptr; cudaEvent_t ready = nullptr, done = nullptr; };
@@ -5015,6 +5021,12 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                 static const bool s200Qq8 = !(getenv("AF3_FL_200_8_QQ") && !atoi(getenv("AF3_FL_200_8_QQ")));
                 if (s200Qq8 && sms >= 114 && heads == 4 && n >= 193 && n <= 256) {
                   const int last = (n - 1) % BK + 1;
+                  // e4m3 gathered rows at 193..256 (128 B a pair instead of 256; requires PIPE=true via s200PipeMode() >= 1).
+                  static const bool s200Out8 = !(getenv("AF3_FL_200_OUT8") && !atoi(getenv("AF3_FL_200_OUT8")));
+                  p.out8 = s200Out8 && s200PipeMode() >= 1 && GATE_OUT.out8Want && GATE_OUT.in && !GATE_OUT.out &&
+                           at == 0 && r == rows && rows == (size_t)n && heads == 4 && D == 32 &&
+                           ors == (size_t)n * 128 && ops == 128 && p.pvOvf != nullptr;
+                  if (p.out8) GATE_OUT.out8 = true;
                   if (last <= 16) shortBias200_8<16>(p, blocks);
                   else if (last <= 32) shortBias200_8<32>(p, blocks);
                   else if (last <= 48) shortBias200_8<48>(p, blocks);

@@ -3157,7 +3157,8 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
           gout90::ROWCOL.want = true;
           gout90::FUSE_GIN.want = false;
           if (rc8CanK2 && rc8CanColOnly && !rc8K2Only && fl90::Rc8Fork::enabled() &&
-              !lfmath::allowSpatt() && (!lfmath::allowToma() || (fl90::rc8TomaEnv() && !TRUNK_TOMA_PASS)) &&
+              (!lfmath::allowSpatt() || (fl90::rc8SpattDenseEnv() && !lfmath::allowToma() && n <= 576 && !fl90::spLenOk(n, true))) &&
+              (!lfmath::allowToma() || (fl90::rc8TomaEnv() && !TRUNK_TOMA_PASS)) &&
               !TOMA_MULT_LOG2 && !lfmath::allowReducedWork() &&
               !fl90::SPARSE_PASS && !releaseBetween && !TIGHT_STACK && mg::WORLD == 1 &&
               pre.rfind("confidence.", 0) != 0)
