@@ -100,11 +100,17 @@ inline bool eligibleBase(int cc, bool fp8Ok, bool approx, bool denoiser16,
   return eligibleModel(cc, fp8Ok, approx, denoiser16, rope, hf3Conf, smemOk) && !pvOff && !pvHold;
 }
 
+inline bool& modelF16Acc() {
+  static LF_TLS bool on = false;
+  return on;
+}
+
 inline PreparedCache<WKey, WEntry>& modelCache() {
   static LF_TLS PreparedCache<WKey, WEntry> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) {
     FORGET_HOOKS.push_back([] {
+      modelF16Acc() = false;
       cache.clear([](WEntry& e) {
         if (e.w8)  CK(lfFree(e.w8));
         if (e.wSc) CK(lfFree(e.wSc));
@@ -197,10 +203,10 @@ inline void prepareModel() {
         if (lenW(wq) == (size_t)C * (size_t)(4 * Wd))
           addNamed(wq, C, 2 * Wd, 1, 2 * Wd, 4 * Wd);
       }
-      // 2) Attention Out (mode=0)
+      // 2) Attention Out (mode=0, arg=1 marks row-scaled so it never aliases block-32 Down mode=0, arg=0)
       const std::string wOut = B + ".Transition2";
       if (hasW(wOut) && lenW(wOut) == (size_t)Wd * (size_t)C)
-        addNamed(wOut, Wd, C, 0, 0, C);
+        addNamed(wOut, Wd, C, 0, 1, C);
       // 3) Fused SwiGLU FFN: ALWAYS pack BOTH W1 (mode=2/3) and W2 (mode=0) together atomically.
       if (hasW(B + ".ffwTransition1") && hasW(B + ".ffwTransition2")) {
         bool up = false;
@@ -233,6 +239,12 @@ inline void prepareModel() {
     if (e.wSc) CK(lfFree(e.wSc));
     e.w8 = nullptr; e.wSc = nullptr;
   };
+  modelF16Acc() = false;
+#if LF_DIFF_ADA_F16ACC
+  const bool useF16Acc = readyF16Acc();
+#else
+  const bool useF16Acc = false;
+#endif
   // (no overflow flag: a weight that is not finite is stored as NaN and raises it where a fold uses it)
   const bool ok = cache.prepare(
       specs,
@@ -251,14 +263,29 @@ inline void prepareModel() {
           e.w8 = nullptr;
           return false;
         }
-        if      (sp.mode == 1) packLinearSlice(sp.wPtr, e.w8, e.wSc, sp.K, sp.ldW, sp.arg, sp.N, nullptr, STREAM);
-        else if (sp.mode == 2) packUp2(sp.wPtr, e.w8, e.wSc, sp.K, sp.arg, nullptr, STREAM);
-        else if (sp.mode == 3) packUp3(sp.wPtr, e.w8, e.wSc, sp.K, sp.arg, nullptr, STREAM);
-        else                   packLinear(sp.wPtr, e.w8, e.wSc, sp.K, sp.N, nullptr, STREAM);
+        // Only row-scaled weights (V+G mode=1, Out mode=0/arg=1, Up2/3 mode=2/3) use 14.0f caps under F16Acc;
+        // block-32 Down (mode=0, arg=0) always stays on stock 448.0f + mma8f.
+#if LF_DIFF_ADA_F16ACC
+        if (useF16Acc && (sp.mode != 0 || sp.arg != 0)) {
+          if      (sp.mode == 1) packLinearSliceF16Acc(sp.wPtr, e.w8, e.wSc, sp.K, sp.ldW, sp.arg, sp.N, nullptr, STREAM);
+          else if (sp.mode == 2) packUp2F16Acc(sp.wPtr, e.w8, e.wSc, sp.K, sp.arg, nullptr, STREAM);
+          else if (sp.mode == 3) packUp3F16Acc(sp.wPtr, e.w8, e.wSc, sp.K, sp.arg, nullptr, STREAM);
+          else                   packLinearF16Acc(sp.wPtr, e.w8, e.wSc, sp.K, sp.N, nullptr, STREAM);
+        } else
+#endif
+        {
+          if      (sp.mode == 1) packLinearSlice(sp.wPtr, e.w8, e.wSc, sp.K, sp.ldW, sp.arg, sp.N, nullptr, STREAM);
+          else if (sp.mode == 2) packUp2(sp.wPtr, e.w8, e.wSc, sp.K, sp.arg, nullptr, STREAM);
+          else if (sp.mode == 3) packUp3(sp.wPtr, e.w8, e.wSc, sp.K, sp.arg, nullptr, STREAM);
+          else                   packLinear(sp.wPtr, e.w8, e.wSc, sp.K, sp.N, nullptr, STREAM);
+        }
         return true;
       },
       freeEntry);
-  if (ok) pdlMarkPack();
+  if (ok) {
+    modelF16Acc() = useF16Acc;
+    pdlMarkPack();
+  }
 }
 
 // 1-bool pre-fold guard (no-op when already prepared at load; re-prepares eagerly after FORGET_HOOKS clear).
@@ -302,8 +329,15 @@ inline bool runQkvHybrid(const half* X, half* qkvg, size_t rows, int C, int Wd, 
   // 1) Exact FP16-F32 Q+K directly into qkvg[:, 0..2*Wd)
   CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_N, nHalf, nRows, C, &one, wPtr, CUDA_R_16F, ldy,
                   X, CUDA_R_16F, C, &zero, qkvg, CUDA_R_16F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
-  // 2) Exact FP32-accum per-row/per-col E4M3 V+G directly into qkvg[:, 2*Wd..4*Wd)
+  // 2) Per-row/per-col E4M3 V+G directly into qkvg[:, 2*Wd..4*Wd)
   fl90::PV_HACC_USED = true;
+#if LF_DIFF_ADA_F16ACC
+  if (modelF16Acc()) {
+    quantRowF16Acc(X, x8, xSc, nRows, C, ovf, STREAM);
+    return launchGemmRowF16Acc(x8, xSc, weVG->w8, weVG->wSc, qkvg + nHalf, nRows, C, nHalf, ldy, 1.f,
+                               gemm16Sms(), ovf, STREAM);
+  }
+#endif
   quantRow(X, x8, xSc, nRows, C, ovf, STREAM);
   return launchGemm(x8, xSc, weVG->w8, weVG->wSc, qkvg + nHalf, nRows, C, nHalf, ldy, 1.f, false,
                     gemm16Sms(), ovf, STREAM);
@@ -318,13 +352,20 @@ inline bool runOut(const half* X, half* Y, size_t rows, int inK, int outN, const
   unsigned* ovf = nullptr;
   if (!ensureReady(ovf)) return false;
   const half* wPtr = Wh(wName);
-  const WEntry* we = lookupPacked(wPtr, inK, outN, 0, 0, outN);
+  const WEntry* we = lookupPacked(wPtr, inK, outN, 0, 1, outN);
   if (!we) return false;
   const int nRows = (int)rows;
   const bool isSide = (DT_FORK && STREAM == sideStream().s);
   uint8_t* x8 = scratch<uint8_t>(isSide ? "dt.ada8x.s" : "dt.ada8x", (size_t)nRows * (size_t)inK);
   float*  xSc = scratch<float>(isSide ? "dt.ada8xsc.s" : "dt.ada8xsc", (size_t)nRows + 16u);
   fl90::PV_HACC_USED = true;
+#if LF_DIFF_ADA_F16ACC
+  if (modelF16Acc()) {
+    quantRowF16Acc(X, x8, xSc, nRows, inK, ovf, STREAM);
+    return launchGemmRowF16Acc(x8, xSc, we->w8, we->wSc, Y, nRows, inK, outN, outN, alpha,
+                               gemm16Sms(), ovf, STREAM);
+  }
+#endif
   quantRow(X, x8, xSc, nRows, inK, ovf, STREAM);
   return launchGemm(x8, xSc, we->w8, we->wSc, Y, nRows, inK, outN, outN, alpha, false,
                     gemm16Sms(), ovf, STREAM);
@@ -362,10 +403,21 @@ inline bool runFusedFfw(const half* tn, half* proj, size_t rows, int C, int I, b
   }
   const int sms = gemm16Sms();
   fl90::PV_HACC_USED = true;
-  quantRow(tn, x8, xSc, nRows, C, ovf, STREAM);
-  const bool upOk = up3
-      ? launchUpSwiglu3(x8, xSc, we1->w8, we1->wSc, g8, gSc, nRows, C, I, sms, ovf, STREAM)
-      : launchUpSwiglu2(x8, xSc, we1->w8, we1->wSc, g8, gSc, nRows, C, I, sms, ovf, STREAM);
+  bool upOk = false;
+#if LF_DIFF_ADA_F16ACC
+  if (modelF16Acc()) {
+    quantRowF16Acc(tn, x8, xSc, nRows, C, ovf, STREAM);
+    upOk = up3
+        ? launchUpSwiglu3F16Acc(x8, xSc, we1->w8, we1->wSc, g8, gSc, nRows, C, I, sms, ovf, STREAM)
+        : launchUpSwiglu2F16Acc(x8, xSc, we1->w8, we1->wSc, g8, gSc, nRows, C, I, sms, ovf, STREAM);
+  } else
+#endif
+  {
+    quantRow(tn, x8, xSc, nRows, C, ovf, STREAM);
+    upOk = up3
+        ? launchUpSwiglu3(x8, xSc, we1->w8, we1->wSc, g8, gSc, nRows, C, I, sms, ovf, STREAM)
+        : launchUpSwiglu2(x8, xSc, we1->w8, we1->wSc, g8, gSc, nRows, C, I, sms, ovf, STREAM);
+  }
   if (!upOk) return false;
   return launchGemm(g8, gSc, we2->w8, we2->wSc, proj, nRows, I, C, C, 1.f, true, sms, ovf, STREAM);
 }
