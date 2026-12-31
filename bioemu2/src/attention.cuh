@@ -4,6 +4,7 @@
 #include "../../af3/src/kshard.h"
 #include "layers.cuh"
 #include "../../af3/src/flash.cuh"
+#include "attn80.cuh"
 
 namespace be2 {
 // ---------------------------------------------------------------- attentions
@@ -847,9 +848,23 @@ inline void condLayerHalf(const CondLayer& L, float* x, int R, int D, const floa
                                            lw(L, a + "proj_g/weight"), (size_t)D * D);
   linearPre<half, half>(hh, wQkvg, qkvg, R, D, 4 * D);
   if (L.windowed) {
+#if LF_BE2_ATTN_SM80
+    const int S = perSample > 0 ? R / perSample : 0;
+    if (ccOf() >= 80 && ccOf() < 89 && D == L.heads * 32 && perSample > 0 && R == S * perSample &&
+        be2_attn80::launchWindow(qkvg, lw(L, a + "proj_q_bias"), bias, Idev("atom_pad_mask"), hh,
+                                 perSample, L.heads, S, ccOf(), STREAM)) {
+    } else
+#endif
     windowAttentionMMAK<<<dim3(R / WQ, L.heads), 64, 0, STREAM>>>(qkvg, lw(L, a + "proj_q_bias"), bias,
                                                                   Idev("atom_pad_mask"), hh, perSample, L.heads);
-  } else {
+  }
+#if LF_BE2_ATTN_SM80
+  else if (ccOf() >= 80 && ccOf() < 89 && D == L.heads * 48 && perSample > 0 && (R % perSample) == 0 &&
+           be2_attn80::launchToken48(qkvg, lw(L, a + "proj_q_bias"), bias, Idev("token_pad_mask"), hh,
+                                     perSample, L.heads, R / perSample, ccOf(), STREAM)) {
+  }
+#endif
+  else {
     dim3 grid((unsigned)((perSample + 31) / 32), (unsigned)L.heads, (unsigned)(R / perSample));
 #if LF_BE2_KV64
     // Require two pairs of nonempty 32-query tiles per SM even on a 148-SM card.
