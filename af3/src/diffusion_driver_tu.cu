@@ -121,6 +121,9 @@ void setBg80MinRows(size_t rows) {
 
 void configureForModel(const std::string& m, bool framesEmpty, bool embeddingsOnly) {
   DIFF_LOW16_MODEL = diffLow16AutoLevel(m, ccOf(), bf16Kernels());
+#if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
+  diff_rht64::MODEL_ON = diff_rht64::modelAllowed(m);
+#endif
   tokw8::MODEL_ON = m == "protenix2" || ((LF_MOL1_DIFF & 2) && m == "mol1") ||
                     (LF_TOKW8_ALL && (m == "openbind0" || m == "mol1" || m == "opendde"));
 #if LF_CHAI_HN8_RHT
