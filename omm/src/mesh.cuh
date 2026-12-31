@@ -124,8 +124,15 @@ __device__ __forceinline__ void windowAxis(float x, int k, int& m0, float* w, fl
         dw[a] = in ? 2.f * s * dp * MC.two_over_Ph[k] : 0.f;                  // d psi(s(x))/dx
     }
 }
-// m within a mesh's width of the box (a window start, a drifted atom's): two compares, no division
-__device__ __forceinline__ int wrapIndex(int m, int k) { int n = MC.n[k]; m += m < 0 ? n : 0; m -= m >= n ? n : 0; return m; }
+// Exact periodic wrap into [0, n) with division-free fast paths for in-box and single-box drift.
+__device__ __forceinline__ int wrapIndex(int m, int k) {
+    const int n = MC.n[k];
+    if ((unsigned)m >= (unsigned)n) {
+        m += (m < 0) ? n : -n;
+        if ((unsigned)m >= (unsigned)n) { m %= n; if (m < 0) m += n; }
+    }
+    return m;
+}
 
 
 
@@ -179,10 +186,10 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
         for (int cy = gy * cg; cy < cy1; cy++) { const int c = cx * ncy + cy; cs[nc] = colPadStart[c]; ce[nc] = colPadEnd[c]; total += ce[nc] - cs[nc]; nc++; }
     auto slotAt = [&](int f) { for (int k = 0; k < nc; k++) { const int m = ce[k] - cs[k]; if (f < m) return cs[k] + f; f -= m; } return -1; };
 #endif
-    if (threadIdx.x == 0) { lo[0] = lo[1] = 0x7fffffff; hi[0] = hi[1] = -0x7fffffff; }
+    if (threadIdx.x == 0) { lo[0] = lo[1] = 0x7fffffff; hi[0] = hi[1] = -0x7fffffff - 1; }
     __syncthreads();
     // the tile's corner and extent from the atoms' window starts (they drift from their columns between re-sorts)
-    int l0 = 0x7fffffff, l1 = 0x7fffffff, h0 = -0x7fffffff, h1 = -0x7fffffff;
+    int l0 = 0x7fffffff, l1 = 0x7fffffff, h0 = -0x7fffffff - 1, h1 = -0x7fffffff - 1;
     for (int f = threadIdx.x; f < total; f += blockDim.x) {
         const int s = slotAt(f); if (slotAtom[s] < 0) continue;
         const float4 p = spos[s]; if ((wt ? wt[s] : p.w) == 0.f) continue;
@@ -197,14 +204,22 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
     if ((threadIdx.x & 31) == 0) { atomicMin(&lo[0], l0); atomicMax(&hi[0], h0); atomicMin(&lo[1], l1); atomicMax(&hi[1], h1); }
     __syncthreads();
     if (hi[0] < lo[0]) return;                            // no charged atom
-    const int zs = n | 1, bx = lo[0], by = lo[1], Wx = hi[0] - bx + P, Wy = hi[1] - by + P, cells = Wx * Wy * zs;
-    if (Wx > TW || Wy > TW) {   // (its atoms drifted wider than the tile's room since the re-sort: the tile listed for
+    const int zs = n | 1, bx = lo[0], by = lo[1];
+    const unsigned dx = (unsigned)hi[0] - (unsigned)bx;
+    const unsigned dy = (unsigned)hi[1] - (unsigned)by;
+    if (TW < P || dx > (unsigned)(TW - P) || dy > (unsigned)(TW - P)) {   // (its atoms drifted wider than the tile's room since the re-sort: the tile listed for
                                 // spreadSpill, which spreads it straight into the mesh - here, its registers would be this
                                 // kernel's and cost the common case a fifth of its occupancy; in passes over the tile, its
                                 // loop's spills 2% of an ApoA1 step - and the host told: it re-sorts)
-        if (threadIdx.x == 0) { atomicMax(overflow, 300000 + max(Wx, Wy)); spill[1 + atomicAdd(spill, 1)] = blockIdx.x; }
+        if (threadIdx.x == 0) {
+            const unsigned dm = dx > dy ? dx : dy;
+            const int ov = dm > (unsigned)(1000000 - P) ? 1300000 : 300000 + (int)(dm + (unsigned)P);
+            atomicMax(overflow, ov);
+            spill[1 + atomicAdd(spill, 1)] = blockIdx.x;
+        }
         return;
     }
+    const int Wx = (int)dx + P, Wy = (int)dy + P, cells = Wx * Wy * zs;
     for (int i = threadIdx.x; i < cells; i += blockDim.x) reinterpret_cast<int*>(tile)[i] = 0;
     const int per = blockDim.x / (P * P), lk = threadIdx.x / (P * P), lline = threadIdx.x - lk * (P * P), la = lline / P, lb = lline - la * P;
     for (int base = 0; base < total; base += SPCH) {
@@ -219,7 +234,8 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
             const int k = atomicAdd(&cnt, 1);
 #pragma unroll
             for (int a = 0; a < P; a++) { sw[k][a] = w * wx[a] * TILE_FIX; sw[k][P + a] = wy[a]; sw[k][2 * P + a] = wz[a]; }
-            sm[k][0] = mx - bx; sm[k][1] = my - by; sm[k][2] = mz < 0 ? mz + n : mz;
+            mz = wrapIndex(mz, 2);
+            sm[k][0] = mx - bx; sm[k][1] = my - by; sm[k][2] = mz;
         }
         __syncthreads();
         // a thread a fixed line (a, b) of the window, over every per-th staged atom: no division an item, and an atom
@@ -241,9 +257,10 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
         __syncthreads();
     }
     // a warp a line (z along the lanes): the line's mesh row found once, not divided out of every cell's index
+    const int bx0 = wrapIndex(bx, 0), by0 = wrapIndex(by, 1);
     for (int line = threadIdx.x >> 5; line < Wx * Wy; line += blockDim.x >> 5) {
         const int lx = line / Wy, ly = line - lx * Wy;
-        float* out = grid + ((size_t)wrapIndex(bx + lx, 0) * MC.n[1] + wrapIndex(by + ly, 1)) * n;
+        float* out = grid + ((size_t)wrapIndex(bx0 + lx, 0) * MC.n[1] + wrapIndex(by0 + ly, 1)) * n;
         const int* in = reinterpret_cast<const int*>(tile) + line * zs;
         for (int lz = threadIdx.x & 31; lz < n; lz += 32) { const int vi = in[lz]; if (vi != 0) atomicAdd(out + lz, vi * (1.f / TILE_FIX)); }
     }
