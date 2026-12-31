@@ -33,8 +33,23 @@
 #ifdef __linux__
 #include <sched.h>
 #endif
-#if defined(__SSE2__) && !defined(__CUDACC__)
+#if !defined(__CUDACC__) && (defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+#endif
+#if !defined(__CUDACC__) && defined(__x86_64__) && \
+    ((defined(__GNUC__) && !defined(__clang__)) || (defined(__clang__) && __clang_major__ >= 10))
+#define AF2LOSS_X86_RUNTIME_AVX2 1
+#else
+#define AF2LOSS_X86_RUNTIME_AVX2 0
+#endif
+#if AF2LOSS_X86_RUNTIME_AVX2 && \
+    ((defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 9) || (defined(__clang__) && __clang_major__ >= 10))
+#define AF2LOSS_X86_RUNTIME_AVX512 1
+#else
+#define AF2LOSS_X86_RUNTIME_AVX512 0
 #endif
 
 namespace grad {
@@ -1000,6 +1015,455 @@ inline void fapeDualRowScalar(const double* __restrict__ r, const double* __rest
   s2Out = s2;
 }
 
+// 16-entry double-double 2^(j/16) table for gather-free Ziv-guarded 0-ULP SIMD exp(double).
+// On AVX-512F, all 16 entries stay in 4 ZMM registers and look up via 1-uop _mm512_permutex2var_pd (zero gathers);
+// degree-8 Taylor on |r| <= ln(2)/32 has truncation error < 3e-21 (< 2^-68). Any lane within the Ziv rounding margin
+// of a half-ULP midpoint (or outside (-708, 709]) falls back to std::exp for 0-ULP bit-exactness.
+static constexpr double EXP16_INV_LN2 = 2.30831206542234142e+01;
+static constexpr double EXP16_LN2_HI  = 4.33216987848936697e-02;
+static constexpr double EXP16_LN2_LO  = 1.02912184893106764e-13;
+#if defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 27)) && !defined(__APPLE__)
+// Exact TwoProd(thi, rhi) + FastTwoSum(thi, p_hi) keeps tail error < 2^-63 (< 0.0005*2^-52);
+// combined with glibc >= 2.27 exp(double) <= 0.502 ULP, 0.006 * 2^-52 * thi gives ~98.8% Ziv acceptance & 0-ULP exactness.
+static constexpr double EXP_ZIV_DELTA = 0.006 * 2.22044604925031308e-16;
+#define AF2LOSS_ZIV_EXP_OK 1
+#elif defined(__APPLE__)
+// Apple libSystem exp(double): 0.020 * 2^-52 * thi covers up to 0.518 ULP.
+static constexpr double EXP_ZIV_DELTA = 0.020 * 2.22044604925031308e-16;
+#define AF2LOSS_ZIV_EXP_OK 1
+#else
+// UCRT / musl / glibc < 2.27: fall back to scalar std::exp for 0-ULP parity.
+#define AF2LOSS_ZIV_EXP_OK 0
+#endif
+
+static inline int ctz64(uint64_t m) noexcept {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))
+  unsigned long idx = 0;
+  _BitScanForward64(&idx, m);
+  return (int)idx;
+#elif defined(_MSC_VER)
+  unsigned long idx = 0;
+  if ((uint32_t)m != 0u) {
+    _BitScanForward(&idx, (uint32_t)m);
+    return (int)idx;
+  }
+  _BitScanForward(&idx, (uint32_t)(m >> 32));
+  return (int)idx + 32;
+#else
+  return __builtin_ctzll(m);
+#endif
+}
+
+alignas(64) static constexpr double EXP16_T_HI[16] = {
+  1.00000000000000000e+00, 1.04427378242741375e+00, 1.09050773266525769e+00, 1.13878863475669156e+00,
+  1.18920711500272103e+00, 1.24185781207348400e+00, 1.29683955465100964e+00, 1.35425554693689265e+00,
+  1.41421356237309515e+00, 1.47682614593949935e+00, 1.54221082540794074e+00, 1.61049033194925428e+00,
+  1.68179283050742900e+00, 1.75625216037329945e+00, 1.83400808640934243e+00, 1.91520656139714740e+00,
+};
+alignas(64) static constexpr double EXP16_T_LO[16] = {
+  0.00000000000000000e+00, 8.55188970553796489e-17, -3.04678207981247115e-17, 8.91281267602540778e-17,
+  3.98201523146564611e-17, 4.65802759183693679e-17, 2.53825027948883150e-17, 7.70094837980298946e-17,
+  -9.66729331345291345e-17, -3.48399455689279580e-17, 7.94983480969762086e-17, 2.47071925697978879e-17,
+  8.19901002058149652e-17, 2.96014069544887331e-17, 3.28310722424562720e-17, -1.06199460561959626e-16,
+};
+
+static inline bool isRoundNearest() noexcept {
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64))
+  return (_mm_getcsr() & _MM_ROUND_MASK) == _MM_ROUND_NEAREST;
+#else
+  return std::fegetround() == FE_TONEAREST;
+#endif
+}
+
+static inline int hwSimdExpMode() noexcept {
+#if AF2LOSS_ZIV_EXP_OK && !defined(__CUDACC__)
+#if defined(__AVX512F__)
+  return 2;
+#elif AF2LOSS_X86_RUNTIME_AVX512
+  static const int mode = __builtin_cpu_supports("avx512f") ? 2 :
+                          (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+  return mode;
+#elif defined(__AVX2__) && defined(__FMA__)
+  return 1;
+#elif AF2LOSS_X86_RUNTIME_AVX2
+  static const int mode = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+  return mode;
+#else
+  return 0;
+#endif
+#else
+  return 0;
+#endif
+}
+
+#if AF2LOSS_ZIV_EXP_OK && !defined(__CUDACC__) && (AF2LOSS_X86_RUNTIME_AVX512 || defined(__AVX512F__))
+// Single-call AVX-512F Ziv-guarded exp8 with in-register 16-entry _mm512_permutex2var_pd lookup (zero gathers).
+template <bool SaveDiff>
+#if AF2LOSS_X86_RUNTIME_AVX512
+__attribute__((target("avx512f")))
+#endif
+static inline void fillSubExp64Avx512(const double* __restrict__ src, int n, double sub, int skipIdx,
+                                      double* __restrict__ diffOut, double* __restrict__ ex) noexcept {
+  const __m512d vsub = _mm512_set1_pd(sub);
+  const __m512d inv_ln2 = _mm512_set1_pd(EXP16_INV_LN2);
+  const __m512d c1 = _mm512_set1_pd(EXP16_LN2_HI);
+  const __m512d c2 = _mm512_set1_pd(EXP16_LN2_LO);
+  const __m512d lo_lim = _mm512_set1_pd(-708.0);
+  const __m512d hi_lim = _mm512_set1_pd(709.0);
+  const __m512d k8 = _mm512_set1_pd(1.0 / 40320.0);
+  const __m512d k7 = _mm512_set1_pd(1.0 / 5040.0);
+  const __m512d k6 = _mm512_set1_pd(1.0 / 720.0);
+  const __m512d k5 = _mm512_set1_pd(1.0 / 120.0);
+  const __m512d k4 = _mm512_set1_pd(1.0 / 24.0);
+  const __m512d k3 = _mm512_set1_pd(1.0 / 6.0);
+  const __m512d k2 = _mm512_set1_pd(0.5);
+  const __m512d cdelta = _mm512_set1_pd(EXP_ZIV_DELTA);
+  const __m512d vtiny = _mm512_set1_pd(0x1p-64);
+  const __m512i vabs_mask = _mm512_set1_epi64(0x7fffffffffffffffLL);
+  const __m512i mask15 = _mm512_set1_epi64(15LL);
+  const __m512d hi0 = _mm512_load_pd(EXP16_T_HI);
+  const __m512d hi1 = _mm512_load_pd(EXP16_T_HI + 8);
+  const __m512d lo0 = _mm512_load_pd(EXP16_T_LO);
+  const __m512d lo1 = _mm512_load_pd(EXP16_T_LO + 8);
+
+  uint64_t bad = 0;
+  int k = 0;
+  for (; k + 7 < n; k += 8) {
+    __m512d x = _mm512_sub_pd(_mm512_loadu_pd(src + k), vsub);
+    if constexpr (SaveDiff) _mm512_storeu_pd(diffOut + k, x);
+    __mmask8 rng = _mm512_cmp_pd_mask(x, lo_lim, _CMP_GT_OQ) & _mm512_cmp_pd_mask(x, hi_lim, _CMP_LE_OQ);
+    __m512d ax = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(x), vabs_mask));
+    __mmask8 bigX = _mm512_cmp_pd_mask(ax, vtiny, _CMP_GE_OQ);
+    __m512d xs = _mm512_maskz_mov_pd(rng & bigX, x);
+    __m512d kf = _mm512_roundscale_pd(_mm512_mul_pd(xs, inv_ln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512i ki = _mm512_cvtepi32_epi64(_mm512_cvtpd_epi32(kf));
+    __m512i ji = _mm512_and_si512(ki, mask15);
+    __m512i mi = _mm512_srai_epi64(ki, 4);
+
+    __m512d rhi = _mm512_fnmadd_pd(kf, c1, xs);
+    __m512d rlo = _mm512_mul_pd(_mm512_sub_pd(_mm512_setzero_pd(), kf), c2);
+    __m512d r = _mm512_add_pd(rhi, rlo);
+    __m512d ar = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(r), vabs_mask));
+    __mmask8 bigR = _mm512_cmp_pd_mask(ar, vtiny, _CMP_GE_OQ);
+    r = _mm512_maskz_mov_pd(bigR, r);
+    rhi = _mm512_maskz_mov_pd(bigR, rhi);
+    rlo = _mm512_maskz_mov_pd(bigR, rlo);
+    __m512d r2 = _mm512_mul_pd(r, r);
+    __m512d r4 = _mm512_mul_pd(r2, r2);
+    __m512d p0 = _mm512_fmadd_pd(r, k3, k2);
+    __m512d p1 = _mm512_fmadd_pd(r, k5, k4);
+    __m512d p2 = _mm512_fmadd_pd(r, k7, k6);
+    __m512d p3 = _mm512_fmadd_pd(r2, k8, p2);
+    __m512d polyHi = _mm512_fmadd_pd(r2, _mm512_fmadd_pd(r4, p3, _mm512_fmadd_pd(r2, p1, p0)), rlo);
+
+    __m512d thi = _mm512_permutex2var_pd(hi0, ji, hi1);
+    __m512d tlo = _mm512_permutex2var_pd(lo0, ji, lo1);
+    __m512d p_hi = _mm512_mul_pd(thi, rhi);
+    __m512d p_lo = _mm512_fmadd_pd(tlo, rhi, _mm512_fmsub_pd(thi, rhi, p_hi));
+    __m512d rem = _mm512_fmadd_pd(thi, polyHi, _mm512_add_pd(tlo, p_lo));
+    __m512d s_hi = _mm512_add_pd(thi, p_hi);
+    __m512d s_lo = _mm512_sub_pd(p_hi, _mm512_sub_pd(s_hi, thi));
+    __m512d tail = _mm512_add_pd(s_lo, rem);
+    __m512d delta = _mm512_mul_pd(thi, cdelta);
+    __m512d up = _mm512_add_pd(s_hi, _mm512_add_pd(tail, delta));
+    __m512d dn = _mm512_add_pd(s_hi, _mm512_sub_pd(tail, delta));
+
+    __mmask8 ok = rng & _mm512_cmp_pd_mask(up, dn, _CMP_EQ_OQ);
+    __m512i exp_add = _mm512_slli_epi64(mi, 52);
+    __m512d res = _mm512_castsi512_pd(_mm512_add_epi64(_mm512_castpd_si512(up), exp_add));
+    _mm512_storeu_pd(ex + k, res);
+    bad |= ((uint64_t)(uint8_t)(~ok) << k);
+  }
+  for (; k < n; ++k) {
+    const double d = src[k] - sub;
+    if constexpr (SaveDiff) diffOut[k] = d;
+    if (k != skipIdx) ex[k] = std::exp(d);
+  }
+  if (skipIdx >= 0 && skipIdx < 64) bad &= ~(1ull << skipIdx);
+  while (bad) {
+    const int idx = ctz64(bad);
+    bad &= bad - 1;
+    ex[idx] = std::exp(SaveDiff ? diffOut[idx] : (src[idx] - sub));
+  }
+}
+
+// Single-entry fused K <= 64 Overwrite softmaxXentCore for AVX-512F: loads the 16-entry table into 4 ZMMs ONCE,
+// runs Pass 1 + Pass 2 with zero gather instructions and only one AVX-512 transition per softmax row.
+#if AF2LOSS_X86_RUNTIME_AVX512
+#if !defined(__FMA__) && defined(__GNUC__) && !defined(__clang__)
+__attribute__((target("avx512f"), optimize("fp-contract=off")))
+#else
+__attribute__((target("avx512f")))
+#endif
+#endif
+static inline double softmaxXent64OverwriteAvx512(const double* __restrict__ logits, int K, int label,
+                                                  double scale, double* __restrict__ g) noexcept {
+#if !defined(__FMA__) && defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  int peak = 0;
+  double mx = logits[0];
+  for (int k = 1; k < K; ++k) {
+    if (logits[k] > mx) { mx = logits[k]; peak = k; }
+  }
+  const __m512d inv_ln2 = _mm512_set1_pd(EXP16_INV_LN2);
+  const __m512d c1 = _mm512_set1_pd(EXP16_LN2_HI);
+  const __m512d c2 = _mm512_set1_pd(EXP16_LN2_LO);
+  const __m512d lo_lim = _mm512_set1_pd(-708.0);
+  const __m512d hi_lim = _mm512_set1_pd(709.0);
+  const __m512d k8 = _mm512_set1_pd(1.0 / 40320.0);
+  const __m512d k7 = _mm512_set1_pd(1.0 / 5040.0);
+  const __m512d k6 = _mm512_set1_pd(1.0 / 720.0);
+  const __m512d k5 = _mm512_set1_pd(1.0 / 120.0);
+  const __m512d k4 = _mm512_set1_pd(1.0 / 24.0);
+  const __m512d k3 = _mm512_set1_pd(1.0 / 6.0);
+  const __m512d k2 = _mm512_set1_pd(0.5);
+  const __m512d cdelta = _mm512_set1_pd(EXP_ZIV_DELTA);
+  const __m512d vtiny = _mm512_set1_pd(0x1p-64);
+  const __m512i vabs_mask = _mm512_set1_epi64(0x7fffffffffffffffLL);
+  const __m512i mask15 = _mm512_set1_epi64(15LL);
+  const __m512d hi0 = _mm512_load_pd(EXP16_T_HI);
+  const __m512d hi1 = _mm512_load_pd(EXP16_T_HI + 8);
+  const __m512d lo0 = _mm512_load_pd(EXP16_T_LO);
+  const __m512d lo1 = _mm512_load_pd(EXP16_T_LO + 8);
+
+  alignas(64) double shifted[64];
+  alignas(64) double ex1[64];
+  const __m512d vmx = _mm512_set1_pd(mx);
+  uint64_t bad = 0;
+  int k = 0;
+  for (; k + 7 < K; k += 8) {
+    __m512d x = _mm512_sub_pd(_mm512_loadu_pd(logits + k), vmx);
+    _mm512_store_pd(shifted + k, x);
+    __mmask8 rng = _mm512_cmp_pd_mask(x, lo_lim, _CMP_GT_OQ) & _mm512_cmp_pd_mask(x, hi_lim, _CMP_LE_OQ);
+    __m512d ax = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(x), vabs_mask));
+    __mmask8 bigX = _mm512_cmp_pd_mask(ax, vtiny, _CMP_GE_OQ);
+    __m512d xs = _mm512_maskz_mov_pd(rng & bigX, x);
+    __m512d kf = _mm512_roundscale_pd(_mm512_mul_pd(xs, inv_ln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512i ki = _mm512_cvtepi32_epi64(_mm512_cvtpd_epi32(kf));
+    __m512i ji = _mm512_and_si512(ki, mask15);
+    __m512i mi = _mm512_srai_epi64(ki, 4);
+    __m512d rhi = _mm512_fnmadd_pd(kf, c1, xs);
+    __m512d rlo = _mm512_mul_pd(_mm512_sub_pd(_mm512_setzero_pd(), kf), c2);
+    __m512d r = _mm512_add_pd(rhi, rlo);
+    __m512d ar = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(r), vabs_mask));
+    __mmask8 bigR = _mm512_cmp_pd_mask(ar, vtiny, _CMP_GE_OQ);
+    r = _mm512_maskz_mov_pd(bigR, r);
+    rhi = _mm512_maskz_mov_pd(bigR, rhi);
+    rlo = _mm512_maskz_mov_pd(bigR, rlo);
+    __m512d r2 = _mm512_mul_pd(r, r);
+    __m512d r4 = _mm512_mul_pd(r2, r2);
+    __m512d p0 = _mm512_fmadd_pd(r, k3, k2);
+    __m512d p1 = _mm512_fmadd_pd(r, k5, k4);
+    __m512d p2 = _mm512_fmadd_pd(r, k7, k6);
+    __m512d p3 = _mm512_fmadd_pd(r2, k8, p2);
+    __m512d polyHi = _mm512_fmadd_pd(r2, _mm512_fmadd_pd(r4, p3, _mm512_fmadd_pd(r2, p1, p0)), rlo);
+    __m512d thi = _mm512_permutex2var_pd(hi0, ji, hi1);
+    __m512d tlo = _mm512_permutex2var_pd(lo0, ji, lo1);
+    __m512d p_hi = _mm512_mul_pd(thi, rhi);
+    __m512d p_lo = _mm512_fmadd_pd(tlo, rhi, _mm512_fmsub_pd(thi, rhi, p_hi));
+    __m512d rem = _mm512_fmadd_pd(thi, polyHi, _mm512_add_pd(tlo, p_lo));
+    __m512d s_hi = _mm512_add_pd(thi, p_hi);
+    __m512d s_lo = _mm512_sub_pd(p_hi, _mm512_sub_pd(s_hi, thi));
+    __m512d tail = _mm512_add_pd(s_lo, rem);
+    __m512d delta = _mm512_mul_pd(thi, cdelta);
+    __m512d up = _mm512_add_pd(s_hi, _mm512_add_pd(tail, delta));
+    __m512d dn = _mm512_add_pd(s_hi, _mm512_sub_pd(tail, delta));
+    __mmask8 ok = rng & _mm512_cmp_pd_mask(up, dn, _CMP_EQ_OQ);
+    __m512d ev = _mm512_castsi512_pd(_mm512_add_epi64(_mm512_castpd_si512(up), _mm512_slli_epi64(mi, 52)));
+    _mm512_store_pd(ex1 + k, ev);
+    bad |= ((uint64_t)(uint8_t)(~ok) << k);
+  }
+  for (; k < K; ++k) {
+    const double d = logits[k] - mx;
+    shifted[k] = d;
+    if (k != peak) ex1[k] = std::exp(d);
+  }
+  bad &= ~(1ull << peak);
+  while (bad) {
+    const int idx = ctz64(bad);
+    bad &= bad - 1;
+    ex1[idx] = std::exp(shifted[idx]);
+  }
+  double tailSum = 0.0;
+  for (int i = 0; i < peak; ++i) tailSum += ex1[i];
+  for (int i = peak + 1; i < K; ++i) tailSum += ex1[i];
+  const double logZ = std::log1p(tailSum);
+
+  if (scale == 0.0 && !std::signbit(scale) && std::isfinite(mx) && std::isfinite(logZ)) {
+    std::fill_n(g, K, 0.0);
+    return (mx - logits[label]) + logZ;
+  }
+
+  const __m512d vlogZ = _mm512_set1_pd(logZ);
+  const __m512d vscale = _mm512_set1_pd(scale);
+  const __m512d vzero = _mm512_setzero_pd();
+  uint64_t bad2 = 0;
+  k = 0;
+  for (; k + 7 < K; k += 8) {
+    __m512d x = _mm512_sub_pd(_mm512_load_pd(shifted + k), vlogZ);
+    __mmask8 rng = _mm512_cmp_pd_mask(x, lo_lim, _CMP_GT_OQ) & _mm512_cmp_pd_mask(x, hi_lim, _CMP_LE_OQ);
+    __m512d ax = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(x), vabs_mask));
+    __mmask8 bigX = _mm512_cmp_pd_mask(ax, vtiny, _CMP_GE_OQ);
+    __m512d xs = _mm512_maskz_mov_pd(rng & bigX, x);
+    __m512d kf = _mm512_roundscale_pd(_mm512_mul_pd(xs, inv_ln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512i ki = _mm512_cvtepi32_epi64(_mm512_cvtpd_epi32(kf));
+    __m512i ji = _mm512_and_si512(ki, mask15);
+    __m512i mi = _mm512_srai_epi64(ki, 4);
+    __m512d rhi = _mm512_fnmadd_pd(kf, c1, xs);
+    __m512d rlo = _mm512_mul_pd(_mm512_sub_pd(_mm512_setzero_pd(), kf), c2);
+    __m512d r = _mm512_add_pd(rhi, rlo);
+    __m512d ar = _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(r), vabs_mask));
+    __mmask8 bigR = _mm512_cmp_pd_mask(ar, vtiny, _CMP_GE_OQ);
+    r = _mm512_maskz_mov_pd(bigR, r);
+    rhi = _mm512_maskz_mov_pd(bigR, rhi);
+    rlo = _mm512_maskz_mov_pd(bigR, rlo);
+    __m512d r2 = _mm512_mul_pd(r, r);
+    __m512d r4 = _mm512_mul_pd(r2, r2);
+    __m512d p0 = _mm512_fmadd_pd(r, k3, k2);
+    __m512d p1 = _mm512_fmadd_pd(r, k5, k4);
+    __m512d p2 = _mm512_fmadd_pd(r, k7, k6);
+    __m512d p3 = _mm512_fmadd_pd(r2, k8, p2);
+    __m512d polyHi = _mm512_fmadd_pd(r2, _mm512_fmadd_pd(r4, p3, _mm512_fmadd_pd(r2, p1, p0)), rlo);
+    __m512d thi = _mm512_permutex2var_pd(hi0, ji, hi1);
+    __m512d tlo = _mm512_permutex2var_pd(lo0, ji, lo1);
+    __m512d p_hi = _mm512_mul_pd(thi, rhi);
+    __m512d p_lo = _mm512_fmadd_pd(tlo, rhi, _mm512_fmsub_pd(thi, rhi, p_hi));
+    __m512d rem = _mm512_fmadd_pd(thi, polyHi, _mm512_add_pd(tlo, p_lo));
+    __m512d s_hi = _mm512_add_pd(thi, p_hi);
+    __m512d s_lo = _mm512_sub_pd(p_hi, _mm512_sub_pd(s_hi, thi));
+    __m512d tail = _mm512_add_pd(s_lo, rem);
+    __m512d delta = _mm512_mul_pd(thi, cdelta);
+    __m512d up = _mm512_add_pd(s_hi, _mm512_add_pd(tail, delta));
+    __m512d dn = _mm512_add_pd(s_hi, _mm512_sub_pd(tail, delta));
+    __mmask8 ok = rng & _mm512_cmp_pd_mask(up, dn, _CMP_EQ_OQ);
+    __m512d ev = _mm512_castsi512_pd(_mm512_add_epi64(_mm512_castpd_si512(up), _mm512_slli_epi64(mi, 52)));
+    // Exact IEEE-754 0.0 + (scale * ev); no FMA contraction possible with explicit _mm512_mul_pd + _mm512_add_pd.
+    _mm512_storeu_pd(g + k, _mm512_add_pd(vzero, _mm512_mul_pd(vscale, ev)));
+    bad2 |= ((uint64_t)(uint8_t)(~ok) << k);
+  }
+  for (; k < K; ++k) {
+    if (k != label) g[k] = 0.0 + scale * std::exp(shifted[k] - logZ);
+  }
+  bad2 &= ~(1ull << label);
+  while (bad2) {
+    const int idx = ctz64(bad2);
+    bad2 &= bad2 - 1;
+    g[idx] = 0.0 + scale * std::exp(shifted[idx] - logZ);
+  }
+  g[label] = 0.0 + scale * std::expm1(shifted[label] - logZ);
+  return (mx - logits[label]) + logZ;
+}
+#endif
+
+#if AF2LOSS_ZIV_EXP_OK && !defined(__CUDACC__) && (AF2LOSS_X86_RUNTIME_AVX2 || (defined(__AVX2__) && defined(__FMA__)))
+template <bool SaveDiff>
+#if AF2LOSS_X86_RUNTIME_AVX2
+__attribute__((target("avx2,fma")))
+#endif
+static inline void fillSubExp64Avx2Fma(const double* __restrict__ src, int n, double sub, int skipIdx,
+                                       double* __restrict__ diffOut, double* __restrict__ ex) noexcept {
+  const __m256d vsub = _mm256_set1_pd(sub);
+  const __m256d inv_ln2 = _mm256_set1_pd(EXP16_INV_LN2);
+  const __m256d c1 = _mm256_set1_pd(EXP16_LN2_HI);
+  const __m256d c2 = _mm256_set1_pd(EXP16_LN2_LO);
+  const __m256d lo_lim = _mm256_set1_pd(-708.0);
+  const __m256d hi_lim = _mm256_set1_pd(709.0);
+  const __m256d k8 = _mm256_set1_pd(1.0 / 40320.0);
+  const __m256d k7 = _mm256_set1_pd(1.0 / 5040.0);
+  const __m256d k6 = _mm256_set1_pd(1.0 / 720.0);
+  const __m256d k5 = _mm256_set1_pd(1.0 / 120.0);
+  const __m256d k4 = _mm256_set1_pd(1.0 / 24.0);
+  const __m256d k3 = _mm256_set1_pd(1.0 / 6.0);
+  const __m256d k2 = _mm256_set1_pd(0.5);
+  const __m256d cdelta = _mm256_set1_pd(EXP_ZIV_DELTA);
+  const __m256d vtiny = _mm256_set1_pd(0x1p-64);
+  const __m256d vsign = _mm256_set1_pd(-0.0);
+  const __m128i mask15 = _mm_set1_epi32(15);
+
+  uint64_t bad = 0;
+  int k = 0;
+  for (; k + 3 < n; k += 4) {
+    __m256d x = _mm256_sub_pd(_mm256_loadu_pd(src + k), vsub);
+    if constexpr (SaveDiff) _mm256_storeu_pd(diffOut + k, x);
+    __m256d rng = _mm256_and_pd(_mm256_cmp_pd(x, lo_lim, _CMP_GT_OQ), _mm256_cmp_pd(x, hi_lim, _CMP_LE_OQ));
+    __m256d bigX = _mm256_cmp_pd(_mm256_andnot_pd(vsign, x), vtiny, _CMP_GE_OQ);
+    __m256d xs = _mm256_and_pd(x, _mm256_and_pd(rng, bigX));
+    __m256d kf = _mm256_round_pd(_mm256_mul_pd(xs, inv_ln2), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m128i ki = _mm256_cvtpd_epi32(kf);
+    __m128i ji = _mm_and_si128(ki, mask15);
+    __m128i mi = _mm_srai_epi32(ki, 4);
+
+    __m256d rhi = _mm256_fnmadd_pd(kf, c1, xs);
+    __m256d rlo = _mm256_mul_pd(_mm256_sub_pd(_mm256_setzero_pd(), kf), c2);
+    __m256d r = _mm256_add_pd(rhi, rlo);
+    __m256d bigR = _mm256_cmp_pd(_mm256_andnot_pd(vsign, r), vtiny, _CMP_GE_OQ);
+    r = _mm256_and_pd(r, bigR);
+    rhi = _mm256_and_pd(rhi, bigR);
+    rlo = _mm256_and_pd(rlo, bigR);
+    __m256d r2 = _mm256_mul_pd(r, r);
+    __m256d r4 = _mm256_mul_pd(r2, r2);
+    __m256d p0 = _mm256_fmadd_pd(r, k3, k2);
+    __m256d p1 = _mm256_fmadd_pd(r, k5, k4);
+    __m256d p2 = _mm256_fmadd_pd(r, k7, k6);
+    __m256d p3 = _mm256_fmadd_pd(r2, k8, p2);
+    __m256d polyHi = _mm256_fmadd_pd(r2, _mm256_fmadd_pd(r4, p3, _mm256_fmadd_pd(r2, p1, p0)), rlo);
+
+    __m256d thi = _mm256_i32gather_pd(EXP16_T_HI, ji, 8);
+    __m256d tlo = _mm256_i32gather_pd(EXP16_T_LO, ji, 8);
+    __m256d p_hi = _mm256_mul_pd(thi, rhi);
+    __m256d p_lo = _mm256_fmadd_pd(tlo, rhi, _mm256_fmsub_pd(thi, rhi, p_hi));
+    __m256d rem = _mm256_fmadd_pd(thi, polyHi, _mm256_add_pd(tlo, p_lo));
+    __m256d s_hi = _mm256_add_pd(thi, p_hi);
+    __m256d s_lo = _mm256_sub_pd(p_hi, _mm256_sub_pd(s_hi, thi));
+    __m256d tail = _mm256_add_pd(s_lo, rem);
+    __m256d delta = _mm256_mul_pd(thi, cdelta);
+    __m256d up = _mm256_add_pd(s_hi, _mm256_add_pd(tail, delta));
+    __m256d dn = _mm256_add_pd(s_hi, _mm256_sub_pd(tail, delta));
+
+    __m256d ok = _mm256_and_pd(rng, _mm256_cmp_pd(up, dn, _CMP_EQ_OQ));
+    __m256i exp_add = _mm256_slli_epi64(_mm256_cvtepi32_epi64(mi), 52);
+    __m256d res = _mm256_castsi256_pd(_mm256_add_epi64(_mm256_castpd_si256(up), exp_add));
+    _mm256_storeu_pd(ex + k, res);
+    bad |= ((uint64_t)((~_mm256_movemask_pd(ok)) & 15) << k);
+  }
+  for (; k < n; ++k) {
+    const double d = src[k] - sub;
+    if constexpr (SaveDiff) diffOut[k] = d;
+    if (k != skipIdx) ex[k] = std::exp(d);
+  }
+  if (skipIdx >= 0 && skipIdx < 64) bad &= ~(1ull << skipIdx);
+  while (bad) {
+    const int idx = ctz64(bad);
+    bad &= bad - 1;
+    ex[idx] = std::exp(SaveDiff ? diffOut[idx] : (src[idx] - sub));
+  }
+}
+#endif
+
+template <bool SaveDiff>
+static inline void fillSubExp64(int simdMode, const double* __restrict__ src, int n, double sub, int skipIdx,
+                                double* __restrict__ diffOut, double* __restrict__ ex) noexcept {
+#if AF2LOSS_ZIV_EXP_OK && !defined(__CUDACC__) && (AF2LOSS_X86_RUNTIME_AVX512 || defined(__AVX512F__))
+  if (simdMode == 2 && n >= 8) {
+    fillSubExp64Avx512<SaveDiff>(src, n, sub, skipIdx, diffOut, ex);
+    return;
+  }
+#endif
+#if AF2LOSS_ZIV_EXP_OK && !defined(__CUDACC__) && (AF2LOSS_X86_RUNTIME_AVX2 || (defined(__AVX2__) && defined(__FMA__)))
+  if (simdMode >= 1 && n >= 4) {
+    fillSubExp64Avx2Fma<SaveDiff>(src, n, sub, skipIdx, diffOut, ex);
+    return;
+  }
+#endif
+  (void)simdMode;
+  for (int k = 0; k < n; ++k) {
+    const double d = src[k] - sub;
+    if constexpr (SaveDiff) diffOut[k] = d;
+    if (k != skipIdx) ex[k] = std::exp(d);
+  }
+}
+
 template <bool Overwrite>
 inline double softmaxXentCore(const double* logits, int K, int label, double scale, double* g) {
   if (K <= 0) return 0.0;
@@ -1009,24 +1473,39 @@ inline double softmaxXentCore(const double* logits, int K, int label, double sca
     }
     return 0.0;
   }
+  const int simdMode = isRoundNearest() ? hwSimdExpMode() : 0;
+#if AF2LOSS_ZIV_EXP_OK && !defined(__CUDACC__) && (AF2LOSS_X86_RUNTIME_AVX512 || defined(__AVX512F__))
+  if constexpr (Overwrite) {
+    if (K <= 64 && K >= 8 && g && simdMode == 2) {
+      return softmaxXent64OverwriteAvx512(logits, K, label, scale, g);
+    }
+  }
+#endif
   int peak = 0;
   double mx = logits[0];
   for (int k = 1; k < K; ++k) {
     if (logits[k] > mx) { mx = logits[k]; peak = k; }
   }
   if (K <= 64 && g) {
-    double shifted[64];
+    alignas(64) double shifted[64];
     double tail = 0;
-    for (int k = 0; k < peak; ++k) {
-      const double d = logits[k] - mx;
-      shifted[k] = d;
-      tail += std::exp(d);
-    }
-    shifted[peak] = logits[peak] - mx;
-    for (int k = peak + 1; k < K; ++k) {
-      const double d = logits[k] - mx;
-      shifted[k] = d;
-      tail += std::exp(d);
+    if (simdMode > 0 && K >= 4) {
+      alignas(64) double ex1[64];
+      fillSubExp64<true>(simdMode, logits, K, mx, peak, shifted, ex1);
+      for (int k = 0; k < peak; ++k) tail += ex1[k];
+      for (int k = peak + 1; k < K; ++k) tail += ex1[k];
+    } else {
+      for (int k = 0; k < peak; ++k) {
+        const double d = logits[k] - mx;
+        shifted[k] = d;
+        tail += std::exp(d);
+      }
+      shifted[peak] = logits[peak] - mx;
+      for (int k = peak + 1; k < K; ++k) {
+        const double d = logits[k] - mx;
+        shifted[k] = d;
+        tail += std::exp(d);
+      }
     }
     const double logZ = std::log1p(tail);
     if constexpr (Overwrite) {
@@ -1036,29 +1515,72 @@ inline double softmaxXentCore(const double* logits, int K, int label, double sca
       }
     }
     const int split = (label >= 0 && label < K) ? label : K;
-    for (int k = 0; k < split; ++k) {
-      const double v = scale * std::exp(shifted[k] - logZ);
-      if constexpr (Overwrite) { g[k] = 0.0 + v; } else { g[k] += v; }
-    }
-    if (split < K) {
-      const double v = scale * std::expm1(shifted[split] - logZ);
-      if constexpr (Overwrite) { g[split] = 0.0 + v; } else { g[split] += v; }
-      for (int k = split + 1; k < K; ++k) {
-        const double v2 = scale * std::exp(shifted[k] - logZ);
-        if constexpr (Overwrite) { g[k] = 0.0 + v2; } else { g[k] += v2; }
+    if (simdMode > 0 && K >= 4) {
+      alignas(64) double ex2[64];
+      fillSubExp64<false>(simdMode, shifted, K, logZ, split, nullptr, ex2);
+      for (int k = 0; k < split; ++k) {
+        const double v = scale * ex2[k];
+        if constexpr (Overwrite) { g[k] = 0.0 + v; } else { g[k] += v; }
+      }
+      if (split < K) {
+        const double v = scale * std::expm1(shifted[split] - logZ);
+        if constexpr (Overwrite) { g[split] = 0.0 + v; } else { g[split] += v; }
+        for (int k = split + 1; k < K; ++k) {
+          const double v2 = scale * ex2[k];
+          if constexpr (Overwrite) { g[k] = 0.0 + v2; } else { g[k] += v2; }
+        }
+      }
+    } else {
+      for (int k = 0; k < split; ++k) {
+        const double v = scale * std::exp(shifted[k] - logZ);
+        if constexpr (Overwrite) { g[k] = 0.0 + v; } else { g[k] += v; }
+      }
+      if (split < K) {
+        const double v = scale * std::expm1(shifted[split] - logZ);
+        if constexpr (Overwrite) { g[split] = 0.0 + v; } else { g[split] += v; }
+        for (int k = split + 1; k < K; ++k) {
+          const double v2 = scale * std::exp(shifted[k] - logZ);
+          if constexpr (Overwrite) { g[k] = 0.0 + v2; } else { g[k] += v2; }
+        }
       }
     }
     return (mx - logits[label]) + logZ;
   }
   double tail = 0;
-  for (int k = 0; k < peak; ++k) tail += std::exp(logits[k] - mx);
-  for (int k = peak + 1; k < K; ++k) tail += std::exp(logits[k] - mx);
+  if (simdMode > 0 && K >= 4) {
+    alignas(64) double ex1[64];
+    for (int base = 0; base < K; base += 64) {
+      const int chunk = std::min(64, K - base);
+      const int sk = (peak >= base && peak < base + chunk) ? (peak - base) : -1;
+      fillSubExp64<false>(simdMode, logits + base, chunk, mx, sk, nullptr, ex1);
+      for (int i = 0; i < chunk; ++i) {
+        if (i != sk) tail += ex1[i];
+      }
+    }
+  } else {
+    for (int k = 0; k < peak; ++k) tail += std::exp(logits[k] - mx);
+    for (int k = peak + 1; k < K; ++k) tail += std::exp(logits[k] - mx);
+  }
   const double logZ = std::log1p(tail);
   if (g) {
-    for (int k = 0; k < K; ++k) {
-      const double logp = (logits[k] - mx) - logZ;
-      const double v = scale * (k == label ? std::expm1(logp) : std::exp(logp));
-      if constexpr (Overwrite) { g[k] = 0.0 + v; } else { g[k] += v; }
+    if (simdMode > 0 && K >= 4) {
+      alignas(64) double shifted[64], ex2[64];
+      for (int base = 0; base < K; base += 64) {
+        const int chunk = std::min(64, K - base);
+        for (int i = 0; i < chunk; ++i) shifted[i] = logits[base + i] - mx;
+        const int sk = (label >= base && label < base + chunk) ? (label - base) : -1;
+        fillSubExp64<false>(simdMode, shifted, chunk, logZ, sk, nullptr, ex2);
+        for (int i = 0; i < chunk; ++i) {
+          const double v = scale * (i == sk ? std::expm1(shifted[i] - logZ) : ex2[i]);
+          if constexpr (Overwrite) { g[base + i] = 0.0 + v; } else { g[base + i] += v; }
+        }
+      }
+    } else {
+      for (int k = 0; k < K; ++k) {
+        const double logp = (logits[k] - mx) - logZ;
+        const double v = scale * (k == label ? std::expm1(logp) : std::exp(logp));
+        if constexpr (Overwrite) { g[k] = 0.0 + v; } else { g[k] += v; }
+      }
     }
   }
   return (mx - logits[label]) + logZ;
