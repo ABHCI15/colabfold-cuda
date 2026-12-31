@@ -33,10 +33,26 @@ TIM = ("APRKFFVGGNWKMNGKRKSLGELIHTLDGAKLSADTEVVCGAPSIYLDFARQKLDAKIGVAAQNCYKVPKGA
 
 def chains(pdb):
     out = {}
+    seen = set()
+    seen_model = False
     with open(pdb) as fh:
         for line in fh:
-            if line.startswith("ATOM") and line[12:16].strip() == "CA":
-                out.setdefault(line[21], []).append(THREE.get(line[17:20], "X"))
+            raw = line.rstrip("\r\n")
+            if raw.startswith("ENDMDL"):
+                break
+            if raw.startswith("MODEL") and (len(raw) == 5 or raw[5].isspace()):
+                if seen_model:
+                    break
+                seen_model = True
+                continue
+            if not raw.startswith("ATOM") or len(raw) < 22 or raw[12:16].strip() != "CA":
+                continue
+            chain = raw[21]
+            res_key = (chain, raw[22:27])
+            if res_key in seen:
+                continue
+            seen.add(res_key)
+            out.setdefault(chain, []).append(THREE.get(raw[17:20], "X"))
     return {k: "".join(v) for k, v in out.items()}
 
 
@@ -53,6 +69,8 @@ def gpu_count():
             n += 1
         return n
     r = subprocess.run(["nvidia-smi", "-L"], capture_output=True, text=True)
+    if r.returncode != 0:
+        return 0
     return len([l for l in r.stdout.splitlines() if l.startswith("GPU")])
 
 
@@ -110,6 +128,14 @@ class Peak:
 # (colabfold-cuda reads no environment variable: AlphaFold 3's terms are a flag)
 
 
+def _parse_finite_nonneg(tok):
+    try:
+        v = float(tok)
+    except ValueError:
+        return None
+    return v if math.isfinite(v) and v >= 0.0 else None
+
+
 def fold(args, gpus, flags, out):
     out_path = Path(out)
     out_path.unlink(missing_ok=True)
@@ -120,12 +146,22 @@ def fold(args, gpus, flags, out):
         r = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
         wall = time.monotonic() - t0
     log = r.stdout + r.stderr
-    m = re.search(r"fold 1: trunk ([\d.]+) ms.*?diffusion ([\d.]+) ms.*?confidence ([\d.]+) ms, total ([\d.]+) ms", log)
-    p = re.search(r"mean pLDDT ([\d.]+)\s+pTM ([\d.]+)", log)
+    m = re.search(r"fold 1: trunk (\S+) ms.*?diffusion (\S+) ms.*?confidence (\S+) ms, total (\S+) ms", log)
+    p = re.search(r"mean pLDDT (\S+)\s+pTM (\S+)", log)
     res = {"gpus": gpus, "ok": r.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 0, "wall_s": round(wall, 1),
            "peak_mib": dict(sorted(pk.peak.items()))}
-    if m: res.update(trunk_ms=float(m[1]), diffusion_ms=float(m[2]), confidence_ms=float(m[3]), total_ms=float(m[4]))
-    if p: res.update(plddt=float(p[1]), ptm=float(p[2]))
+    if m:
+        vals = [_parse_finite_nonneg(m[i]) for i in range(1, 5)]
+        if all(v is not None for v in vals):
+            res.update(trunk_ms=vals[0], diffusion_ms=vals[1], confidence_ms=vals[2], total_ms=vals[3])
+        else:
+            res["ok"] = False
+    if p:
+        vals = [_parse_finite_nonneg(p[1]), _parse_finite_nonneg(p[2])]
+        if all(v is not None for v in vals):
+            res.update(plddt=vals[0], ptm=vals[1])
+        else:
+            res["ok"] = False
     if not res["ok"]: res["error"] = log.strip().splitlines()[-5:]
     return res
 
