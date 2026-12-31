@@ -6,6 +6,7 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include "deadqk.h"
 #ifndef LF_ADA384_REFINER
 #define LF_ADA384_REFINER 0      // OpenDDE's refiner, whose pair the denoiser reads next: 0 all of it in 16-bit, 1 its last block, 2 none
 #endif
@@ -75,6 +76,9 @@ void triOutIn(const F8* prod, const float* prodScale, const float* cSc, const fl
 void triOutRowIn(const F8* prod, const float* prodScale, const float* cSc, const float* cOf, const F8* Wout, const F8* t2, float* pair, const float* sc, const float* of,
                  const F8* Wq, const F8* Wb, const float* bInv, const Attn& o, int n, int np, float alphaOut, float eps, float alphaQ, float qScale, unsigned* ovf, cudaStream_t s);
 void attn(const Attn& a, F8* out, int n, unsigned* ovf, cudaStream_t s);
+#if LF_DEAD_QK_HEADS
+void attnLive(const Attn& a, F8* out, int n, int liveHeads, unsigned* ovf, cudaStream_t s);
+#endif
 void rowOutColIn(const F8* out, const F8* Wo, float* pair, const float* sc, const float* of, const F8* Wq, const F8* Wb, const float* bInv, const Attn& o,
                  int n, float alphaOut, float alphaQ, float qScale, unsigned* ovf, cudaStream_t s);
 void colOutTrans(const F8* out, const F8* Wo, float alphaO, float* pair, const float* sc, const float* of, const F8* W1, const F8* W2, int n, int np, int I,

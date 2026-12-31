@@ -1305,6 +1305,19 @@ void attn(const Attn& a, F8* out, int n, unsigned* ovf, cudaStream_t s) {
   flash8AllHmBias8K<WARPS, MT, RR, 1, 4, 1, true, false><<<dim3((n + BQ - 1) / BQ, (n + RR - 1) / RR, HEADS), WARPS * RR * 32, bytes, s>>>(
     a.Q, a.K, a.V, a.G, a.bias, a.NQ, out, n, a.NK, HEADS, (size_t)n, ovf);
 }
+#if LF_DEAD_QK_HEADS
+void attnLive(const Attn& a, F8* out, int n, int liveHeads, unsigned* ovf, cudaStream_t s) {
+  if (liveHeads <= 0) return;
+  const int runH = std::min(liveHeads, HEADS);
+  constexpr size_t bytes = ATTN_BYTES;
+#if !LF_ADA384_SM12
+  static thread_local bool done = false;
+  smem(flash8AllHmBias8K<WARPS, MT, RR, 1, 4, 1, true, false>, done, bytes);
+#endif
+  flash8AllHmBias8K<WARPS, MT, RR, 1, 4, 1, true, false><<<dim3((n + BQ - 1) / BQ, (n + RR - 1) / RR, runH), WARPS * RR * 32, bytes, s>>>(
+    a.Q, a.K, a.V, a.G, a.bias, a.NQ, out, n, a.NK, HEADS, (size_t)n, ovf);
+}
+#endif
 void product(const F8* A, const F8* B, F8* out, float* scale, int np, unsigned* ovf, cudaStream_t s) {
   const unsigned t = (unsigned)((np + 127) >> 7);
   const size_t cs = (size_t)np * np;

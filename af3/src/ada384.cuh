@@ -227,9 +227,45 @@ inline bool block(float* pair, const float* mask, int n, int c, const std::strin
   product(A, B, P, scale, np, ovf, STREAM);
   triOutRowIn(P, scale, g(in + ".centerNormScale"), g(in + ".centerNormOffset"), iW.w, T2, pair, g(row + ".actNormScale"), g(row + ".actNormOffset"), q1.w, b1.w, b1.invs, at,
               n, np, iW.inv / XN, eps, q1.inv / XN, qScale, ovf, STREAM);
+#if LF_DEAD_QK_HEADS && defined(LF_AF3_MAIN_TU)
+  {
+    const int liveH1 = deadqk::liveHeadsOf(row, HEADS);
+    const int nDead1 = HEADS - liveH1;
+    const int allocDead1 = std::max(nDead1, deadqk::MAX_DEAD_HEADS);
+    const size_t pBytes1 = (size_t)allocDead1 * (size_t)NQ * (size_t)NK;
+    const auto pSlot1 = SCRATCH.find(SCRATCH_NS ? SCRATCH_NS + std::string("deadqk.P8") : heldAs("deadqk.P8"));
+    const bool pReady1 = !capturingNow() || (pSlot1 != SCRATCH.end() && pSlot1->second.first && pSlot1->second.second >= pBytes1);
+    if (liveH1 < HEADS && deadqk::ready8(ccOf()) && pReady1) {
+      F8* p8 = scratch<F8>("deadqk.P8", pBytes1);
+      if (liveH1 > 0) attnLive(at, P, n, liveH1, ovf, STREAM);
+      deadqk::launchPv8Ada384(at.V, at.G, at.bias, p8, P, liveH1, nDead1, n, NQ, NK, HEADS, ovf, STREAM);
+    } else {
+      attn(at, P, n, ovf, STREAM);
+    }
+  }
+#else
   attn(at, P, n, ovf, STREAM);
+#endif
   rowOutColIn(P, o1.w, pair, g(col + ".actNormScale"), g(col + ".actNormOffset"), q2.w, b2.w, b2.invs, at, n, o1.inv, q2.inv / XN, qScale, ovf, STREAM);
+#if LF_DEAD_QK_HEADS && defined(LF_AF3_MAIN_TU)
+  {
+    const int liveH2 = deadqk::liveHeadsOf(col, HEADS);
+    const int nDead2 = HEADS - liveH2;
+    const int allocDead2 = std::max(nDead2, deadqk::MAX_DEAD_HEADS);
+    const size_t pBytes2 = (size_t)allocDead2 * (size_t)NQ * (size_t)NK;
+    const auto pSlot2 = SCRATCH.find(SCRATCH_NS ? SCRATCH_NS + std::string("deadqk.P8") : heldAs("deadqk.P8"));
+    const bool pReady2 = !capturingNow() || (pSlot2 != SCRATCH.end() && pSlot2->second.first && pSlot2->second.second >= pBytes2);
+    if (liveH2 < HEADS && deadqk::ready8(ccOf()) && pReady2) {
+      F8* p8 = scratch<F8>("deadqk.P8", pBytes2);
+      if (liveH2 > 0) attnLive(at, P, n, liveH2, ovf, STREAM);
+      deadqk::launchPv8Ada384(at.V, at.G, at.bias, p8, P, liveH2, nDead2, n, NQ, NK, HEADS, ovf, STREAM);
+    } else {
+      attn(at, P, n, ovf, STREAM);
+    }
+  }
+#else
   attn(at, P, n, ovf, STREAM);
+#endif
 
   Heads h{};
   const bool heads = TRANS_HEADS.arm && TRANS_HEADS.rows == (size_t)n * n && !TRANS_HEADS.made;
@@ -325,6 +361,20 @@ inline bool captureReady(const std::string& pre, int n, bool pending) {
   const std::string name = "ada384.planes";
   const auto slot = SCRATCH.find(SCRATCH_NS ? SCRATCH_NS + name : heldAs(name));
   if (slot == SCRATCH.end() || !slot->second.first || slot->second.second < roomOf(n).bytes) return false;
+#if LF_DEAD_QK_HEADS && defined(LF_AF3_MAIN_TU)
+  {
+    const int d1 = HEADS - deadqk::liveHeadsOf(pre + ".pairAttention1", HEADS);
+    const int d2 = HEADS - deadqk::liveHeadsOf(pre + ".pairAttention2", HEADS);
+    const int dMax = std::max(std::max(d1, d2), deadqk::MAX_DEAD_HEADS);
+    if ((d1 > 0 || d2 > 0) && deadqk::ready8(ccOf())) {
+      const Room rm = roomOf(n);
+      const std::string pName = "deadqk.P8";
+      const auto pSlot = SCRATCH.find(SCRATCH_NS ? SCRATCH_NS + pName : heldAs(pName));
+      if (pSlot == SCRATCH.end() || !pSlot->second.first || pSlot->second.second < (size_t)dMax * (size_t)rm.NQ * (size_t)rm.NK)
+        return false;
+    }
+  }
+#endif
   const auto& weights = packs();
   for (const char* suffix : { ".pairAttention1", ".pairAttention2" }) {
     const auto w = paddedColumns(pre + suffix + ".pairBiasProjection", C, HEADS, 16);

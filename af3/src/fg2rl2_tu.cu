@@ -801,6 +801,44 @@ void launchBf16(const half* qkvg, const half* bias, int biasStride, __nv_bfloat1
   launchImpl<__nv_bfloat16, false>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows, rowStride, posStride, outRowStride, outPosStride, sw, pvOvf, stream);
 }
 
+#if LF_DEAD_QK_HEADS
+template <class OT, bool NOGATE>
+static void launchImplLive(const half* qkvg, const half* bias, int biasStride, OT* out,
+                           int n, int heads, int liveHeads, float scale, const float* qBias, size_t rows,
+                           size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
+                           int sw, unsigned* pvOvf, cudaStream_t stream) {
+  if (liveHeads <= 0) return;
+  const int runH = std::min(liveHeads, heads);
+  const int swRun = (runH < heads && sw < 0) ? 0 : sw;
+  const size_t sm = launchSmemNow();
+  const size_t per = (size_t)(65535 / runH) * RR;
+  for (size_t at = 0; at < rows; at += per) {
+    const size_t r = std::min(per, rows - at);
+    dim3 grid((unsigned)((n + BQ - 1) / BQ), (unsigned)((r + RR - 1) / RR * runH));
+    flashGrid2RL2Sm12K<OT, NOGATE><<<grid, 32 * WARPS * RR, sm, stream>>>(
+        qkvg + at * rowStride, bias, biasStride, out + at * outRowStride, n, heads, scale, qBias, r,
+        rowStride, posStride, outRowStride, outPosStride, swRun, pvOvf);
+  }
+}
+
+void launchHalfLive(bool nogate, const half* qkvg, const half* bias, int biasStride, half* out,
+                    int n, int heads, int liveHeads, float scale, const float* qBias, size_t rows,
+                    size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
+                    int sw, unsigned* pvOvf, cudaStream_t stream) {
+  if (nogate)
+    launchImplLive<half, true>(qkvg, bias, biasStride, out, n, heads, liveHeads, scale, qBias, rows, rowStride, posStride, outRowStride, outPosStride, sw, pvOvf, stream);
+  else
+    launchImplLive<half, false>(qkvg, bias, biasStride, out, n, heads, liveHeads, scale, qBias, rows, rowStride, posStride, outRowStride, outPosStride, sw, pvOvf, stream);
+}
+
+void launchBf16Live(const half* qkvg, const half* bias, int biasStride, __nv_bfloat16* out,
+                    int n, int heads, int liveHeads, float scale, const float* qBias, size_t rows,
+                    size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
+                    int sw, unsigned* pvOvf, cudaStream_t stream) {
+  launchImplLive<__nv_bfloat16, false>(qkvg, bias, biasStride, out, n, heads, liveHeads, scale, qBias, rows, rowStride, posStride, outRowStride, outPosStride, sw, pvOvf, stream);
+}
+#endif
+
 #if LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 1200
 #define FG2RL2_RR4_DEV 1
@@ -1219,6 +1257,43 @@ void launchBf16RR4(const half* qkvg, const half* bias, int biasStride, __nv_bflo
                    int sw, unsigned* pvOvf, cudaStream_t stream) {
   launchImplRR4<__nv_bfloat16, false>(qkvg, bias, biasStride, out, n, heads, scale, qBias, rows, rowStride, posStride, outRowStride, outPosStride, sw, pvOvf, stream);
 }
+
+#if LF_DEAD_QK_HEADS
+template <class OT, bool NOGATE>
+static void launchImplRR4Live(const half* qkvg, const half* bias, int biasStride, OT* out,
+                              int n, int heads, int liveHeads, float scale, const float* qBias, size_t rows,
+                              size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
+                              int sw, unsigned* pvOvf, cudaStream_t stream) {
+  if (liveHeads <= 0) return;
+  const int runH = std::min(liveHeads, heads);
+  const int swRun = (runH < heads && sw < 0) ? 0 : sw;
+  const size_t per = (size_t)(65535 / runH) * RR4;
+  for (size_t at = 0; at < rows; at += per) {
+    const size_t r = std::min(per, rows - at);
+    dim3 grid((unsigned)((n + BQ - 1) / BQ), (unsigned)((r + RR4 - 1) / RR4 * runH));
+    flashGrid2RL2RR4Sm12K<OT, NOGATE><<<grid, 32 * WARPS * RR4, SMEM_RR4, stream>>>(
+        qkvg + at * rowStride, bias, biasStride, out + at * outRowStride, n, heads, scale, qBias, r,
+        rowStride, posStride, outRowStride, outPosStride, swRun, pvOvf);
+  }
+}
+
+void launchHalfRR4Live(bool nogate, const half* qkvg, const half* bias, int biasStride, half* out,
+                       int n, int heads, int liveHeads, float scale, const float* qBias, size_t rows,
+                       size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
+                       int sw, unsigned* pvOvf, cudaStream_t stream) {
+  if (nogate)
+    launchImplRR4Live<half, true>(qkvg, bias, biasStride, out, n, heads, liveHeads, scale, qBias, rows, rowStride, posStride, outRowStride, outPosStride, sw, pvOvf, stream);
+  else
+    launchImplRR4Live<half, false>(qkvg, bias, biasStride, out, n, heads, liveHeads, scale, qBias, rows, rowStride, posStride, outRowStride, outPosStride, sw, pvOvf, stream);
+}
+
+void launchBf16RR4Live(const half* qkvg, const half* bias, int biasStride, __nv_bfloat16* out,
+                       int n, int heads, int liveHeads, float scale, const float* qBias, size_t rows,
+                       size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
+                       int sw, unsigned* pvOvf, cudaStream_t stream) {
+  launchImplRR4Live<__nv_bfloat16, false>(qkvg, bias, biasStride, out, n, heads, liveHeads, scale, qBias, rows, rowStride, posStride, outRowStride, outPosStride, sw, pvOvf, stream);
+}
+#endif
 
 #if LF_MOL1_F8L128_SM12 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
 __global__ void __launch_bounds__(WARPS * RR4 * 32, 1)

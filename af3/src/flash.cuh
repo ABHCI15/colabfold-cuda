@@ -2733,18 +2733,25 @@ inline bool flashGrid2R64Run(const half* qkvg, const half* bias, int stride, OT*
   if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) != 0) return false;
   constexpr int BYTES = 49152;
   if (!fg2r64Ready<OT>(BYTES)) return false;
-  const size_t per = 65535 / heads * 2;
+  const int runHeads =
+#if LF_DEAD_QK_HEADS && defined(LF_AF3_MAIN_TU)
+      deadqk::activeHeads(heads);
+#else
+      heads;
+#endif
+  const int swRun = n >= 3500 ? 4 : (runHeads < heads && FA2_SW_SMALL < 0 ? 0 : FA2_SW_SMALL);
+  const size_t per = 65535 / runHeads * 2;
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
-    dim3 grid((n + 63) / 64, (unsigned)((r + 1) / 2 * heads));
+    dim3 grid((n + 63) / 64, (unsigned)((r + 1) / 2 * runHeads));
     if constexpr (std::is_same_v<OT, half>) {
       flashGrid2R64K<half><<<grid, 128, BYTES, STREAM>>>(
         qkvg + at * rowStride, bias, stride, out + at * outRowStride, n, heads, scale, qBias, r,
-        rowStride, posStride, outRowStride, outPosStride, n >= 3500 ? 4 : FA2_SW_SMALL);
+        rowStride, posStride, outRowStride, outPosStride, swRun);
     } else {
       flashGrid2R64K<__nv_bfloat16><<<grid, 128, BYTES, STREAM>>>(
         qkvg + at * rowStride, bias, stride, out + at * outRowStride, n, heads, scale, qBias, r,
-        rowStride, posStride, outRowStride, outPosStride, n >= 3500 ? 4 : FA2_SW_SMALL);
+        rowStride, posStride, outRowStride, outPosStride, swRun);
     }
   }
   return true;
@@ -3151,18 +3158,25 @@ inline bool flashGrid2R64_40kRun(const half* qkvg, const half* bias, int stride,
   if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) != 0) return false;
   constexpr int BYTES = 40960;
   if (!fg2r64_40kReady<OT>(BYTES)) return false;
-  const size_t per = (size_t)(65535 / heads) * 2;
+  const int runHeads =
+#if LF_DEAD_QK_HEADS && defined(LF_AF3_MAIN_TU)
+      deadqk::activeHeads(heads);
+#else
+      heads;
+#endif
+  const int swRun = n >= 3500 ? 4 : (runHeads < heads && FA2_SW_SMALL < 0 ? 0 : FA2_SW_SMALL);
+  const size_t per = (size_t)(65535 / runHeads) * 2;
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
-    dim3 grid((unsigned)((n + 63) / 64), (unsigned)((r + 1) / 2 * heads));
+    dim3 grid((unsigned)((n + 63) / 64), (unsigned)((r + 1) / 2 * runHeads));
     if constexpr (std::is_same_v<OT, half>) {
       flashGrid2R64K_40k<half><<<grid, 128, BYTES, STREAM>>>(
         qkvg + at * rowStride, bias, stride, out + at * outRowStride, n, heads, scale, qBias, r,
-        rowStride, posStride, outRowStride, outPosStride, n >= 3500 ? 4 : FA2_SW_SMALL);
+        rowStride, posStride, outRowStride, outPosStride, swRun);
     } else {
       flashGrid2R64K_40k<__nv_bfloat16><<<grid, 128, BYTES, STREAM>>>(
         qkvg + at * rowStride, bias, stride, out + at * outRowStride, n, heads, scale, qBias, r,
-        rowStride, posStride, outRowStride, outPosStride, n >= 3500 ? 4 : FA2_SW_SMALL);
+        rowStride, posStride, outRowStride, outPosStride, swRun);
     }
   }
   return true;
@@ -3224,9 +3238,15 @@ void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int
   // (the output is staged in the stages' memory, and one stage (ONE) can be smaller than its tiles' staging - four
   // tiles a warp overflowed it, an illegal access)
   const int bytes = std::max((ONE ? 1 : 2) * (int)fa2Stage<D, WARPS, BK, MT, RR>(), WARPS * RR * 16 * MT * (D + 8) * 2);
+  const int runHeads =
+#if LF_DEAD_QK_HEADS && defined(LF_AF3_MAIN_TU)
+      deadqk::activeHeads(heads);
+#else
+      heads;
+#endif
 #if LF_GRID48_FIXED80 && defined(LF_AF3_MAIN_TU)
   if constexpr (D == 32 && WARPS == 2 && BK == 48 && MT == 2 && RR == 2 && !NB && !ONE && SPEC && A16 && std::is_same_v<OT, half>) {
-    if (n >= 768 && n < 3500 && heads == 4 && !qBias && bias && stride >= n && stride % 8 == 0 &&
+    if (runHeads == heads && n >= 768 && n < 3500 && heads == 4 && !qBias && bias && stride >= n && stride % 8 == 0 &&
         posStride == 512 && rowStride == (size_t)n * 512 && outPosStride == 128 && outRowStride == (size_t)n * 128 &&
         rows && rows <= 32766 && ccOf() == 80 && !(((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15)) {
       dim3 grid((n + 63) / 64, (unsigned)((rows + 1) / 2 * 4));
@@ -3244,13 +3264,14 @@ void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int
 #endif
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((flashGrid2R<D, WARPS, BK, MT, RR, NB, ONE, OT, SPEC, A16>), bytes); attr = true; }
-  const size_t per = 65535 / heads * RR;     // (rows a launch: grid.y stops at 65,535, which a deep AF2 alignment reaches)
+  const int swRun = n >= 3500 ? 4 : (runHeads < heads && FA2_SW_SMALL < 0 ? 0 : FA2_SW_SMALL);
+  const size_t per = 65535 / runHeads * RR;     // (rows a launch: grid.y stops at 65,535, which a deep AF2 alignment reaches)
   for (size_t at = 0; at < rows; at += per) {
     const size_t r = std::min(per, rows - at);
-    dim3 grid((n + BQ - 1) / BQ, (unsigned)((r + RR - 1) / RR * heads));
+    dim3 grid((n + BQ - 1) / BQ, (unsigned)((r + RR - 1) / RR * runHeads));
     flashGrid2R<D, WARPS, BK, MT, RR, NB, ONE, OT, SPEC, A16><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(
       qkvg + at * rowStride, bias, stride, out + at * outRowStride, n, heads, scale, qBias, r,
-      rowStride, posStride, outRowStride, outPosStride, n >= 3500 ? 4 : FA2_SW_SMALL);
+      rowStride, posStride, outRowStride, outPosStride, swRun);
   }
 }
 // 64-key tiles for the dense 32-wide grid attention where an SM holds two of its blocks (an A100, a Hopper part): on
@@ -5642,12 +5663,36 @@ inline bool flashGrid2RL2Sm12Try(const half* qkvg, const half* bias, int stride,
     }
 #if LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
     if (useRR4) {
+#if LF_DEAD_QK_HEADS && defined(LF_AF3_MAIN_TU)
+      const int runHeads = deadqk::activeHeads(heads);
+      if (runHeads < heads) {
+        if constexpr (std::is_same_v<OT, half>)
+          fg2rl2::launchHalfRR4Live(NOGATE, qkvg, bias, stride, out, n, heads, runHeads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
+        else
+          fg2rl2::launchBf16RR4Live(qkvg, bias, stride, out, n, heads, runHeads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
+        CK(cudaGetLastError());
+        return true;
+      }
+#endif
       if constexpr (std::is_same_v<OT, half>)
         fg2rl2::launchHalfRR4(NOGATE, qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
       else
         fg2rl2::launchBf16RR4(qkvg, bias, stride, out, n, heads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
       CK(cudaGetLastError());
       return true;
+    }
+#endif
+#if LF_DEAD_QK_HEADS && defined(LF_AF3_MAIN_TU)
+    {
+      const int runHeads = deadqk::activeHeads(heads);
+      if (runHeads < heads) {
+        if constexpr (std::is_same_v<OT, half>)
+          fg2rl2::launchHalfLive(NOGATE, qkvg, bias, stride, out, n, heads, runHeads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
+        else
+          fg2rl2::launchBf16Live(qkvg, bias, stride, out, n, heads, runHeads, scale, qBias, rows, rs, ps, ors, ops, sw, ovf, STREAM);
+        CK(cudaGetLastError());
+        return true;
+      }
     }
 #endif
 #if LF_SEER_SM89 && LF_SEER_SM89_WIDE && LF_FG2R_L2_SM89 && defined(LF_AF3_MAIN_TU)
