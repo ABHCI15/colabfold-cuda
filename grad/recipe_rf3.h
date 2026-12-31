@@ -71,8 +71,14 @@ struct Rf3Recipe : Of3Recipe {
   const OptimizerSetup* os = nullptr;
   static bool head(const std::string& nm) { return !nm.compare(0, 11, "confidence."); }
   bool optimizer(const OptimizerSetup& o) {
+    if (!confidence) { os = &o; return true; }
+    if (o.opt.frozen.size() < o.ps.all.size()) {
+      throw std::invalid_argument("Rf3Recipe::optimizer: frozen vector shorter than parameter list");
+    }
+    for (const auto* p : o.ps.all) {
+      if (!p) throw std::invalid_argument("Rf3Recipe::optimizer: null parameter pointer");
+    }
     os = &o;
-    if (!confidence) return true;
     int held = 0;
     for (size_t i = 0; i < o.ps.all.size(); ++i) if (!head(o.ps.all[i]->name)) { o.opt.frozen[i] = 1; ++held; }
     printf("RF3's confidence stage: %d of %zu tensors held, the confidence head's %zu trained\n", held, o.ps.all.size(), o.ps.all.size() - held);
@@ -84,9 +90,19 @@ struct Rf3Recipe : Of3Recipe {
   // (the confidence stage's truth: RF3's subunit, then residue, symmetry resolution on the sample - rf3sym.h)
   void confidenceTruth(Ex&, const of3::PermInput& P, const std::vector<int>& keep, const std::vector<double>& xp, Example& e,
                        std::mt19937_64&) const {
+    if (e.n < 0 || e.dense < 0) {
+      throw std::invalid_argument("Rf3Recipe::confidenceTruth: negative e.n or e.dense");
+    }
+    if (e.dense > 0 && (size_t)e.n > SIZE_MAX / (size_t)e.dense) {
+      throw std::invalid_argument("Rf3Recipe::confidenceTruth: e.n * e.dense overflows size_t");
+    }
+    const size_t nA = (size_t)e.n * (size_t)e.dense;
+    if (e.predMask.size() < nA) {
+      throw std::invalid_argument("Rf3Recipe::confidenceTruth: predMask shorter than e.atoms()");
+    }
     std::map<int, int> assigned;
     rf3sym::subunits(P, keep, xp, e.xt, e.gm, &assigned);
-    std::vector<char> ex(e.atoms()); for (size_t i = 0; i < ex.size(); ++i) ex[i] = e.predMask[i] > 0;
+    std::vector<char> ex(nA); for (size_t i = 0; i < nA; ++i) ex[i] = e.predMask[i] > 0;
     rf3sym::residues(rf3sym::groups(P, keep, &assigned), ex, xp, e.xt, e.gm);
   }
   void confidenceLosses(const Ex&, const Example& e, const of3::Layout& Lay, const g::af3::ConfidenceHead& ch,
@@ -105,9 +121,13 @@ struct Rf3Recipe : Of3Recipe {
   double smokeAbove(const Losses& L, double lddtFloor) const { return confidence ? L.total : L.total - DW.lddt * lddtFloor; }
   uint64_t heldBefore = 0;
   uint64_t heldDigest() const {
+    if (!os) throw std::invalid_argument("Rf3Recipe::heldDigest: optimizer setup not initialized");
     uint64_t h = 1469598103934665603ull; std::vector<g::real> w;
     for (auto* p : os->ps.all) {
+      if (!p) throw std::invalid_argument("Rf3Recipe::heldDigest: null parameter pointer");
       if (head(p->name)) continue;
+      if (p->n == 0) continue;
+      if (!p->w) throw std::invalid_argument("Rf3Recipe::heldDigest: null parameter weight pointer");
       w.resize(p->n);
       GK(cudaMemcpy(w.data(), p->w, w.size() * sizeof(g::real), cudaMemcpyDeviceToHost));
       const unsigned char* b = (const unsigned char*)w.data();
