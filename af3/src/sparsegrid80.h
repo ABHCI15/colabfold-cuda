@@ -67,6 +67,10 @@
 //   LF_SPARSE_GRID80_ADAPT_TAU_DENSE: K=256 uninflated cov_avg floor below which tile promotes to DENSE (default 450 -> 0.450)
 //   LF_SPARSE_GRID80_ADAPT_PEAK_GAP : max unselected single-query bias prob (0..1000] to bump K=128->192->256->DENSE (default 350 -> 0.350)
 //   LF_SPARSE_GRID80_ADAPT_HIST     : 1 prints per-tier (K128/K192/K256/DENSE) CTA histogram at exit (default 0)
+//   LF_SPARSE_GRID80_LONG           : 1 enables opt-in Ampere sm_80 BK=16 extension for D=32, H=4, N=4097..8192
+//                                     in standalone TU sparsegrid80_long_tu.cu (default 0: empty TU, 0-byte diff)
+//   LF_SPARSE_GRID80_LONG_ENV       : 1 allows runtime LF_SPARSE_GRID80_LONG env toggle (default 0: 0 std::getenv calls)
+//   LF_SPARSE_GRID80_LONG_K         : kept keys for N=4097..8192 BK=16 fixed path, multiple of 64 in [64, 512] (default 256)
 #pragma once
 #ifndef LF_SPARSE_GRID80
 #define LF_SPARSE_GRID80 1
@@ -187,8 +191,18 @@
 #ifndef LF_SPARSE_GRID80_ADAPT_HIST
 #define LF_SPARSE_GRID80_ADAPT_HIST 0
 #endif
+#ifndef LF_SPARSE_GRID80_LONG
+#define LF_SPARSE_GRID80_LONG 0
+#endif
+#ifndef LF_SPARSE_GRID80_LONG_ENV
+#define LF_SPARSE_GRID80_LONG_ENV 0
+#endif
+#ifndef LF_SPARSE_GRID80_LONG_K
+#define LF_SPARSE_GRID80_LONG_K 256
+#endif
 
 #if LF_SPARSE_GRID80
+#include "sparsegrid80_long_common.h"
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -285,6 +299,30 @@ inline bool isEarlyBlock(const char* pre) {
 inline bool ON = false;
 inline bool WIDE_ON = false;
 inline bool WIDE_ADAPT_ON = false;
+#if LF_SPARSE_GRID80_LONG
+inline bool WIDE_LONG_ON = false;
+inline bool WIDE_LONG_ADAPT_ON = false;
+
+inline bool wideLongAdaptActive() {
+#if LF_SPARSE_GRID80_ADAPTIVE
+  return WIDE_LONG_ADAPT_ON;
+#else
+  return false;
+#endif
+}
+
+inline bool eligibleWideLong(int cc, int n, int heads, int d, size_t rows, const char* pre) {
+#if LF_SPARSE_GRID80_WIDE_SM80
+  return eligibleWideLongState(WIDE_LONG_ON, wideLongAdaptActive(),
+                               LF_SPARSE_GRID80_ADAPT_SKIP_CONF != 0,
+                               LF_SPARSE_GRID80_SKIP_BLOCKS,
+                               cc, n, heads, d, rows, pre);
+#else
+  (void)cc; (void)n; (void)heads; (void)d; (void)rows; (void)pre;
+  return false;
+#endif
+}
+#endif
 
 inline bool wideAdaptActive() {
 #if LF_SPARSE_GRID80_ADAPTIVE
@@ -312,6 +350,9 @@ inline bool eligible(int cc, int n, int heads, int d, size_t rows, const char* p
 
 inline bool eligibleWide(int cc, int n, int heads, int d, size_t rows, const char* pre) {
 #if LF_SPARSE_GRID80_WIDE_SM80
+#if LF_SPARSE_GRID80_LONG
+  if (n > LONG_SHORT_MAX_N) return eligibleWideLong(cc, n, heads, d, rows, pre);
+#endif
   if (!WIDE_ON || !wideFixedDevice(cc) || heads < 4 || heads > 16 || d != D_HEAD || rows == 0) return false;
 #if LF_SPARSE_GRID80_ADAPT_SKIP_CONF
   // The later confidence blocks also get past the early-block check. Keep their normal
@@ -332,12 +373,6 @@ inline bool eligibleWide(int cc, int n, int heads, int d, size_t rows, const cha
   return false;
 #endif
 }
-
-struct MetaLayout {
-  size_t offQblk, offQrad, offKblk, offKrad;
-  size_t offBlse, offBmean, offBpm, offBidx;
-  size_t totalBytes;
-};
 
 inline MetaLayout layout(int n, size_t rows) {
   const size_t G = (rows + RB - 1) / RB;
@@ -425,6 +460,14 @@ inline MetaLayout layoutWideAdapt(int n, size_t rows, int heads) {
 #endif
 
 inline MetaLayout layoutWide(int n, size_t rows, int heads) {
+#if LF_SPARSE_GRID80_LONG
+  if (n > LONG_SHORT_MAX_N) {
+#if LF_SPARSE_GRID80_ADAPTIVE
+    if (WIDE_LONG_ADAPT_ON) return layoutWideAdaptLong(n, rows, heads);
+#endif
+    return layoutWideLongFor(n, rows, heads, LONG_NK_KEEP);
+  }
+#endif
 #if LF_SPARSE_GRID80_ADAPTIVE
   if (WIDE_ADAPT_ON) return layoutWideAdapt(n, rows, heads);
 #endif
@@ -459,6 +502,12 @@ bool ready();
 bool wideReady();
 // True iff the compiled binary contains sm_80..sm_88 Adaptive-K wide device code and SMEM attributes are set on the active device. Call outside capture.
 bool wideAdaptReady();
+#if LF_SPARSE_GRID80_LONG
+// True iff the compiled binary contains sm_80 BK=16 long (N=4097..8192) device code and SMEM attributes are set. Call outside capture.
+bool wideLongReady();
+// True iff the compiled binary contains sm_80 BK=16 Adaptive-K long device code and SMEM attributes are set. Call outside capture.
+bool wideAdaptLongReady();
+#endif
 
 #ifndef LF_SPARSE_GRID80_RECALL
 #define LF_SPARSE_GRID80_RECALL 0
@@ -514,16 +563,34 @@ bool launchWideF16(const half* qkvg, const half* bias, int stride, half* out,
 bool launchWideBf16(const half* qkvg, const half* bias, int stride, __nv_bfloat16* out,
                     int n, int heads, size_t rows, float scale, bool trOut,
                     void* metaBuf, unsigned* pvOvf, cudaStream_t stream, const WideBiasReuse* reuse = nullptr);
+#if LF_SPARSE_GRID80_LONG
+bool launchWideLongF16(const half* qkvg, const half* bias, int stride, half* out,
+                       int n, int heads, size_t rows, float scale, bool trOut,
+                       void* metaBuf, unsigned* pvOvf, cudaStream_t stream, const WideBiasReuse* reuse = nullptr);
+bool launchWideLongBf16(const half* qkvg, const half* bias, int stride, __nv_bfloat16* out,
+                        int n, int heads, size_t rows, float scale, bool trOut,
+                        void* metaBuf, unsigned* pvOvf, cudaStream_t stream, const WideBiasReuse* reuse = nullptr);
+#endif
 
 template <class OT>
 inline bool launchWide(const half* qkvg, const half* bias, int stride, OT* out,
                        int n, int heads, size_t rows, float scale, bool trOut,
                        void* metaBuf, unsigned* pvOvf, cudaStream_t stream, const WideBiasReuse* reuse = nullptr) {
   static_assert(std::is_same_v<OT, half> || std::is_same_v<OT, __nv_bfloat16>, "OT must be half or __nv_bfloat16");
-  if constexpr (std::is_same_v<OT, half>)
+#if LF_SPARSE_GRID80_LONG
+  if (n > LONG_SHORT_MAX_N) {
+    if constexpr (std::is_same_v<OT, half>) {
+      return launchWideLongF16(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream, reuse);
+    } else {
+      return launchWideLongBf16(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream, reuse);
+    }
+  }
+#endif
+  if constexpr (std::is_same_v<OT, half>) {
     return launchWideF16(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream, reuse);
-  else
+  } else {
     return launchWideBf16(qkvg, bias, stride, out, n, heads, rows, scale, trOut, metaBuf, pvOvf, stream, reuse);
+  }
 }
 }  // namespace sparsegrid80
 #endif

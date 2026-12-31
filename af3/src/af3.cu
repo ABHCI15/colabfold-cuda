@@ -1176,6 +1176,19 @@ static int foldMain(int argc, char** argv) {
     sparsegrid80::WIDE_ON = sparseAllowed() && wideFixed && sparsegrid80::wideReady();
 #endif
     if (sparsegrid80::WIDE_ON) (void)fl90::pvOvfDev();
+#if LF_SPARSE_GRID80_LONG
+    const bool wideLongAllowed = sparseAllowed() && approxAllowed(2) && lfmath::allowApprox() &&
+                                 !proc().f32 && ccOf() == 80 && sparsegrid80::wideLongEnvEnabled();
+#if LF_SPARSE_GRID80_ADAPTIVE
+    sparsegrid80::WIDE_LONG_ADAPT_ON = wideLongAllowed && wideAdaptModel && sparsegrid80::wideAdaptLongReady();
+    sparsegrid80::WIDE_LONG_ON = (wideLongAllowed && wideFixed && sparsegrid80::wideLongReady()) ||
+                                 sparsegrid80::WIDE_LONG_ADAPT_ON;
+#else
+    sparsegrid80::WIDE_LONG_ADAPT_ON = false;
+    sparsegrid80::WIDE_LONG_ON = wideLongAllowed && wideFixed && sparsegrid80::wideLongReady();
+#endif
+    if (sparsegrid80::WIDE_LONG_ON) (void)fl90::pvOvfDev();
+#endif
 #endif
 #endif
 #if LF_TRIBG16
