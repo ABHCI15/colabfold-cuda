@@ -11,6 +11,7 @@ reported as max |d|. Exit status 1 if any integer field differs or any float dif
 """
 import json
 import math
+import os
 import sys
 
 import numpy as np
@@ -24,22 +25,43 @@ TEMPLATE = ['distogram', 'pseudo_beta_mask', 'residue_type_ids', 'unit_vector', 
 
 
 def read_bin(d):
-  raw = np.fromfile(f'{d}/model.bin', dtype='<u4')
+  bin_path = f'{d}/model.bin'
+  nbytes = os.path.getsize(bin_path)
+  if nbytes % 4 != 0:
+    raise ValueError(f'{bin_path}: size {nbytes} is not a multiple of 4 bytes')
+  raw = np.fromfile(bin_path, dtype='<u4')
+  idx_path = f'{d}/model.idx'
   out = {}
-  with open(f'{d}/model.idx') as f:
-    for line in f:
+  with open(idx_path) as f:
+    for lineno, line in enumerate(f, 1):
       p = line.split()
       if not p:
         continue
-      if p[0] == 'm':
-        out[p[1]] = float(p[2])
-      elif p[0] in 'ti':
+      tag = p[0]
+      if tag == 'm':
+        if len(p) != 3:
+          raise ValueError(f'{idx_path}:{lineno}: expected 3 fields for m record, got {len(p)}')
+        val = float(p[2])
+        if not math.isfinite(val):
+          raise ValueError(f'{idx_path}:{lineno}: non-finite metadata value for {p[1]}: {p[2]!r}')
+        out[p[1]] = val
+      elif tag in ('t', 'i'):
+        if len(p) != 4:
+          raise ValueError(f'{idx_path}:{lineno}: expected 4 fields for {tag} record, got {len(p)}')
         off, n = int(p[2]), int(p[3])
         if off < 0 or n < 0 or off + n > len(raw):
-          raise ValueError(f'{p[1]}: slice [{off}, {off + n}) exceeds model.bin length {len(raw)}')
+          raise ValueError(f'{idx_path}:{lineno}: {p[1]}: slice [{off}, {off + n}) exceeds model.bin length {len(raw)}')
         a = raw[off:off + n]
-        out[p[1]] = a.view(np.float32) if p[0] == 't' else a.view(np.int32)
+        out[p[1]] = a.view(np.float32) if tag == 't' else a.view(np.int32)
+      else:
+        raise ValueError(f'{idx_path}:{lineno}: unknown model.idx record tag {tag!r}')
   return out
+
+
+def _fmt_meta(v):
+  if isinstance(v, float) and math.isfinite(v) and v.is_integer():
+    return int(v)
+  return v
 
 
 def compare(native, reference, tol):
@@ -55,6 +77,8 @@ def compare(native, reference, tol):
     if name not in native:
       rows.append((k, 'MISSING')); bad = True; continue
     ours = native[name]
+    if not isinstance(ours, np.ndarray):
+      rows.append((k, 'NOT_ARRAY')); bad = True; continue
     if ours.size != ref.size:
       rows.append((k, f'SIZE {ours.size} vs {ref.shape}')); bad = True; continue
     ours = ours.reshape(ref.shape).astype(np.float64)
@@ -95,7 +119,12 @@ def main():
   if len(pos) != 2:
     print('usage: ofold_batch_parity.py <native out dir> <job.json> [--genuine=<dump.npz>] [--tol=<float>]')
     sys.exit(1)
-  tol = float(opt.get('tol', '1e-5'))
+  tol_raw = opt.get('tol', '1e-5')
+  try:
+    tol = float(tol_raw)
+  except ValueError:
+    print(f'--tol must be finite and non-negative, got {tol_raw!r}')
+    sys.exit(1)
   if not math.isfinite(tol) or tol < 0:
     print(f'--tol must be finite and non-negative, got {tol}')
     sys.exit(1)
@@ -107,15 +136,28 @@ def main():
     job = folding_input.Input.from_json(jf.read())
   f, _ = OF.featurise(job, decoded_ccd.get_ccd(), augment=False)
   meta = {k: v for k, v in native.items() if k.startswith('ofold') and not isinstance(v, np.ndarray)}
-  print('native', {k: int(v) for k, v in meta.items()})
+  print('native', {k: _fmt_meta(v) for k, v in meta.items()})
   rows, bad = compare(native, lambda k: f['template'][k[9:]] if k.startswith('template/') else f[k], tol)
   print('-- against colabfold-jax featurise(augment=False)')
   for k, v in rows:
     print(f'  {k:34s} {v}')
   if 'genuine' in opt:
     with np.load(opt['genuine']) as g:
-      grows, gbad = compare(native, lambda k: g[k][0] if k in g else None, tol)
-      g_elems = sum(int(np.asarray(g[k][0]).size) for k, _ in grows if k in g)
+      g_bad_shape = []
+      g_slices = {}
+      for k in FIELDS + ['template/' + t for t in TEMPLATE]:
+        if k not in g:
+          continue
+        arr = np.asarray(g[k])
+        if arr.ndim == 0 or arr.shape[0] == 0:
+          g_bad_shape.append((k, f'BAD_SHAPE {arr.shape}'))
+        else:
+          g_slices[k] = arr[0]
+      grows, gbad = compare(native, lambda k: g_slices.get(k), tol)
+      if g_bad_shape:
+        grows = g_bad_shape + grows
+        gbad = True
+      g_elems = sum(int(g_slices[k].size) for k, _ in grows if k in g_slices)
     print('-- against the genuine OFold processor')
     for k, v in grows:
       print(f'  {k:34s} {v}')

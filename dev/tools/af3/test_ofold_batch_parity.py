@@ -197,6 +197,99 @@ class OfoldBatchParityTests(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("exact", out)
 
+    def test_read_bin_rejects_non_4byte_aligned_model_bin(self):
+        (self.root / "model.idx").write_text("i ofold.token_mask 0 1\n", encoding="utf-8")
+        for nbytes in (1, 5, 7):
+            with self.subTest(nbytes=nbytes):
+                (self.root / "model.bin").write_bytes(b"\x00" * nbytes)
+                with self.assertRaisesRegex(ValueError, "multiple of 4"):
+                    self.mod.read_bin(str(self.root))
+
+    def test_read_bin_rejects_substring_unknown_tags_bad_arity_and_nonfinite_meta(self):
+        np.array([1, 2], dtype=np.int32).view("<u4").tofile(self.root / "model.bin")
+        bad_lines = (
+            ("substring_ti", "ti ofold.token_mask 0 2\n"),
+            ("unknown_tag", "x ofold.token_mask 0 2\n"),
+            ("truncated_m", "m ofold.tokens\n"),
+            ("extra_m", "m ofold.tokens 2 3\n"),
+            ("nan_m", "m ofold.tokens nan\n"),
+            ("inf_m", "m ofold.tokens inf\n"),
+            ("bad_float_m", "m ofold.tokens abc\n"),
+            ("truncated_t", "t ofold.reference_positions 0\n"),
+            ("extra_i", "i ofold.token_mask 0 2 99\n"),
+            ("bad_int_i", "i ofold.token_mask 0 two\n"),
+            ("neg_off", "i ofold.token_mask -1 1\n"),
+            ("neg_len", "i ofold.token_mask 0 -1\n"),
+        )
+        for label, content in bad_lines:
+            with self.subTest(case=label):
+                (self.root / "model.idx").write_text(content, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    self.mod.read_bin(str(self.root))
+
+    def test_compare_handles_non_array_native_value_without_attribute_error(self):
+        rows, bad = self.mod.compare(
+            {"ofold.token_mask": 2.0},
+            lambda k: np.array([1, 1], dtype=np.int32) if k == "token_mask" else None,
+            1e-5,
+        )
+        self.assertTrue(bad, rows)
+        self.assertEqual(rows, [("token_mask", "NOT_ARRAY")])
+
+    def test_main_rejects_non_numeric_tol_cleanly(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), \
+                mock.patch.object(sys, "argv", ["ofold_batch_parity.py", str(self.root), "job.json", "--tol=abc"]):
+            with self.assertRaises(SystemExit) as exc:
+                self.mod.main()
+        self.assertEqual(exc.exception.code, 1)
+        self.assertIn("--tol", buf.getvalue())
+
+    def test_main_genuine_guards_zero_dim_and_empty_batch_arrays(self):
+        cases = (
+            ("scalar_0d", {"token_mask": np.array(1, dtype=np.int32)}),
+            ("empty_batch", {"token_mask": np.empty((0, 2), dtype=np.int32)}),
+            (
+                "mixed_valid_and_0d",
+                {
+                    "token_mask": np.array([[1, 1]], dtype=np.int32),
+                    "reference_positions": np.array(0.0, dtype=np.float32),
+                },
+            ),
+            (
+                "mixed_valid_and_empty_batch",
+                {
+                    "token_mask": np.array([[1, 1]], dtype=np.int32),
+                    "reference_positions": np.empty((0, 2, 3), dtype=np.float32),
+                },
+            ),
+        )
+        for label, arrays in cases:
+            with self.subTest(case=label):
+                code, out = self._run_main_with_genuine(arrays)
+                self.assertEqual(code, 1, out)
+                self.assertIn("BAD_SHAPE", out)
+
+    def test_main_formats_non_integer_and_nonfinite_metadata_safely(self):
+        orig_read = self.mod.read_bin
+        with mock.patch.object(
+            self.mod,
+            "read_bin",
+            side_effect=lambda d: {
+                **orig_read(d),
+                "ofold.scale": 1.5,
+                "ofold.nan_meta": float("nan"),
+                "ofold.inf_meta": float("inf"),
+            },
+        ):
+            code, out = self._run_main_with_genuine({
+                "token_mask": np.array([[1, 1]], dtype=np.int32),
+                "reference_positions": np.array([[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]], dtype=np.float32),
+            })
+        self.assertEqual(code, 0, out)
+        self.assertIn("'ofold.scale': 1.5", out)
+        self.assertIn("'ofold.tokens': 2", out)
+
 
 if __name__ == "__main__":
     unittest.main()
