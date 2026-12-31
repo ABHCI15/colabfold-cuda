@@ -13,6 +13,7 @@
 #include "vsmooth_sm89.h"
 #include "vsmooth_sm100.h"
 #include <cstdint>
+#include <type_traits>
 #include "fg2rl2.h"
 #if LF_SEER_SM89
 #include "seer_sm89.h"
@@ -4161,7 +4162,23 @@ __global__ void __launch_bounds__(384, 2) flash8Tail96(const half* __restrict__ 
 #ifndef LF_F8H_LAST_SM89
 #define LF_F8H_LAST_SM89 1
 #endif
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_F8H_LAST_SM89 && __CUDA_ARCH__ == 890)) && LF_F8H_LAST
+// Only the AF3 owner opts in on sm_121. Hoisting requires the split loop.
+#ifndef LF_F8H_LAST_SM121
+#define LF_F8H_LAST_SM121 0
+#endif
+#if (LF_F8H_LAST_SM121) != 0 && (LF_F8H_LAST_SM121) != 1
+#error "LF_F8H_LAST_SM121 must be 0 or 1"
+#endif
+static_assert(!std::is_same_v<std::remove_cv_t<decltype((LF_F8H_LAST_SM121))>, bool> &&
+              (LF_F8H_LAST_SM121) ==
+#if (LF_F8H_LAST_SM121)
+              1,
+#else
+              0,
+#endif
+              "LF_F8H_LAST_SM121 must be 0 or 1");
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_F8H_LAST_SM89 && __CUDA_ARCH__ == 890) || \
+                               (defined(LF_AF3_MAIN_TU) && LF_KSHARD == 5 && (LF_F8H_LAST_SM121) && __CUDA_ARCH__ == 1210)) && LF_F8H_LAST
 #define F8H_LAST 1
 #define F8H_NEXT return
 #else
@@ -4177,7 +4194,22 @@ __global__ void __launch_bounds__(384, 2) flash8Tail96(const half* __restrict__ 
 #ifndef LF_F8H_HOIST_SM89
 #define LF_F8H_HOIST_SM89 1
 #endif
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_F8H_HOIST_SM89 && __CUDA_ARCH__ == 890)) && LF_F8H_HOIST && F8H_LAST
+#ifndef LF_F8H_HOIST_SM121
+#define LF_F8H_HOIST_SM121 0
+#endif
+#if (LF_F8H_HOIST_SM121) != 0 && (LF_F8H_HOIST_SM121) != 1
+#error "LF_F8H_HOIST_SM121 must be 0 or 1"
+#endif
+static_assert(!std::is_same_v<std::remove_cv_t<decltype((LF_F8H_HOIST_SM121))>, bool> &&
+              (LF_F8H_HOIST_SM121) ==
+#if (LF_F8H_HOIST_SM121)
+              1,
+#else
+              0,
+#endif
+              "LF_F8H_HOIST_SM121 must be 0 or 1");
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_F8H_HOIST_SM89 && __CUDA_ARCH__ == 890) || \
+                               (defined(LF_AF3_MAIN_TU) && LF_KSHARD == 5 && (LF_F8H_HOIST_SM121) && __CUDA_ARCH__ == 1210)) && LF_F8H_HOIST && F8H_LAST
 #define F8H_HOIST 1
 #else
 #define F8H_HOIST 0
@@ -4253,9 +4285,17 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
   const uint32_t hVd = BQ * BK * 2 + RR * BK * 32 + hVx * 32 * BK + hVr * BK + ((hVc ^ ((hVr >> 1) & (C16 - 1))) << 4);
   auto hRow = [&](int x) { return row0 + x < rows ? row0 + x : rows - 1; };
   const bool hQ0 = q0 + hBr < n, hQ1 = q0 + hBr + T / C8 < n;
+#if __CUDA_ARCH__ == 1210
+  // Inactive chunks select the head base in load(). Keep their initial pointers in range as well.
+  const half* const hB0 = hQ0 && hBc < n ? biasH + (size_t)(q0 + hBr) * biasStride + hBc : biasH;
+  const int hFirstK = hKr < n ? hKr : 0;
+  const uint8_t* const hK0 = K8H + (hRow(hKx) * n + hFirstK) * (size_t)W + hKc * 16;
+  const uint8_t* const hK1 = K8H + (hRow(hKx + T / (2 * BK)) * n + hFirstK) * (size_t)W + hKc * 16;
+#else
   const half* const hB0 = biasH + (size_t)(q0 + hBr) * biasStride + hBc;                       // + j0 (the second: + T / C8 rows)
   const uint8_t* const hK0 = K8H + (hRow(hKx) * n + hKr) * (size_t)W + hKc * 16;               // + j0 * W
   const uint8_t* const hK1 = K8H + (hRow(hKx + T / (2 * BK)) * n + hKr) * (size_t)W + hKc * 16;
+#endif
   const uint8_t* const hV0 = Vt8H + (hRow(hVx) * W + hVr) * (size_t)NK + hVc * 16;             // + j0
   const uint8_t* const hV1 = Vt8H + (hRow(hVx + T / (C16 * 32)) * W + hVr) * (size_t)NK + hVc * 16;
 #endif
@@ -4268,8 +4308,8 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
       cpAsync16(S + hKd + (T / (2 * BK)) * BK * 32, kOk ? hK1 + (size_t)j0 * W : K8H, kOk);
       cpAsync16(S + hVd, vOk ? hV0 + j0 : Vt8H, vOk);
       cpAsync16(S + hVd + (T / (C16 * 32)) * 32 * BK, vOk ? hV1 + j0 : Vt8H, vOk);
-      cpCommit(); return; }
-#endif
+    }
+#else
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
 #pragma unroll 1
 #else
@@ -4281,7 +4321,8 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
       cpAsync16(S + r * BK * 2 + ((c ^ (r & 7)) << 4), ok ? biasH + (size_t)q * biasStride + j0 + c * 8 : biasH, ok);
     }
     uint8_t* Ks = S + BQ * BK * 2;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    // Limit live addresses when the split loop issues the two K copies without hoisting.
+#if __CUDA_ARCH__ == 890 || (F8H_LAST && __CUDA_ARCH__ == 1210)
 #pragma unroll 1
 #else
 #pragma unroll
@@ -4306,6 +4347,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
       const bool ok = j0 + c * 16 < NK;
       cpAsync16(d, ok ? Vt8H + (rx * W + r) * (size_t)NK + j0 + c * 16 : Vt8H, ok);
     }
+#endif
     cpCommit();
   };
 #if LF_FL8_SP_SEER_SM12 != 0
@@ -4440,7 +4482,12 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
           mma8h(s[m][nt], qa[m], kb[e * 2], kb[e * 2 + 1]);
         }
     }
+#if F8H_LAST && __CUDA_ARCH__ == 1210
+    // Sparse tiles are visited in increasing order too. Only the last can be partial.
+    if (last && j0 + BK > n) {
+#else
     if (j0 + BK > n) {
+#endif
 #pragma unroll
       for (int nt = 0; nt < NT; ++nt) {
         const int kk = j0 + nt * 8 + 2 * t;
@@ -4483,7 +4530,10 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
     };
 #pragma unroll
     for (int kt = 0; kt < 2; ++kt) {
+#if __CUDA_ARCH__ != 1210
       if (F8H_LAST && last && kt * 32 >= liveK) continue;              // (a half of padding: P is zero)
+#endif
+      // On sm_121 keep both reductions. Adding zero products can change the sign of a zero accumulator.
       uint32_t pa[MT][4];
 #pragma unroll
       for (int m = 0; m < MT; ++m) {
@@ -4491,7 +4541,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
         const uint32_t hn0 = __byte_perm(bq, bq, 0x1010u), hn1 = __byte_perm(bq, bq, 0x3232u);
 #pragma unroll
         for (int x = 0; x < 4; ++x)
-          pa[m][x] = F8H_LAST && last && (kt * 4 + (x & 2)) * 8 >= liveK ? 0u
+          pa[m][x] = __CUDA_ARCH__ != 1210 && F8H_LAST && last && (kt * 4 + (x & 2)) * 8 >= liveK ? 0u
                      : exp2E4(s[m][kt * 4 + (x & 2)][x & 1], s[m][kt * 4 + (x & 2) + 1][x & 1], (x & 1) ? hn1 : hn0);
         mma8h(lh[m], pa[m], 0x38383838u, 0x38383838u);
       }
@@ -4564,6 +4614,13 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
   }
 #endif
   __syncthreads();
+#if F8H_LAST && __CUDA_ARCH__ == 1210
+  { // Recompute the epilogue indices so they need no registers across the split loop.
+  int tidE;
+  asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tidE));
+  const int lane = tidE & 31, warp = tidE >> 5, g = lane >> 2, t = lane & 3;
+  const int rr = warp / WARPS, wq = warp % WARPS;
+#endif
   const size_t row = row0 + rr;
   if (row >= rows || !warpLive) return;
   uint8_t* Os = f8hSm + (size_t)warp * (MT * 16 * 64);
@@ -4626,6 +4683,9 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
     }
   }
   if (__any_sync(0xFFFFFFFFu, bad != 0u) && lane == 0 && pvOvf) atomicExch(pvOvf, 1u);
+#if F8H_LAST && __CUDA_ARCH__ == 1210
+  }
+#endif
 #endif
 }
 #else
