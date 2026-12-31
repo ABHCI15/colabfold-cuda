@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -53,14 +54,25 @@ struct Fasta {
 struct Batches {
   std::vector<size_t> records, starts;
   Batches(const Fasta& data, size_t batch, size_t limit, uint64_t seed) {
+    if (batch == 0 || limit == 0)
+      throw std::invalid_argument("plm::Batches: batch and limit must be positive");
     std::mt19937_64 rng(seed);
     records.resize(data.tokens.size());
     std::iota(records.begin(), records.end(), size_t(0));
     std::shuffle(records.begin(), records.end(), rng);
-    for (size_t i = 0; i < records.size(); i += batch * 64)
-      std::stable_sort(records.begin() + i, records.begin() + std::min(records.size(), i + batch * 64),
+    const size_t bucket =
+        batch > std::numeric_limits<size_t>::max() / 64 ? records.size() : batch * 64;
+    for (size_t i = 0; i < records.size(); ) {
+      const size_t step = std::min(records.size() - i, bucket);
+      std::stable_sort(records.begin() + i, records.begin() + i + step,
                        [&](size_t a, size_t b) { return std::min(data.tokens[a].size(), limit) < std::min(data.tokens[b].size(), limit); });
-    for (size_t i = 0; i < records.size(); i += batch) starts.push_back(i);
+      i += step;
+    }
+    for (size_t i = 0; i < records.size(); ) {
+      starts.push_back(i);
+      if (batch >= records.size() - i) break;
+      i += batch;
+    }
     std::shuffle(starts.begin(), starts.end(), rng);
   }
 };
@@ -72,16 +84,41 @@ struct Batch {
 
   Batch(const Fasta& data, const Batches& order, size_t at, size_t batch, size_t limit,
         uint64_t seed, float rate, bool esm2) {
-    size_t end = std::min(at + batch, order.records.size());
-    count = int(end - at);
-    length = 0;
-    for (size_t i = at; i < end; ++i)
-      length = std::max(length, 2 + int(std::min(limit, data.tokens[order.records[i]].size())));
-    length = (length + 7) / 8 * 8;
-    ids.assign(count * length, 1);   // PAD
-    pos.resize(ids.size());
-    valid.resize(ids.size());
-    scale.resize(ids.size());
+    if (batch == 0 || limit == 0)
+      throw std::invalid_argument("plm::Batch: batch and limit must be positive");
+    if (at > order.records.size())
+      throw std::out_of_range("plm::Batch: batch offset out of range");
+    if (!std::isfinite(rate) || rate < 0.0f || rate > 1.0f)
+      throw std::invalid_argument("plm::Batch: mask rate must be finite in [0, 1]");
+    const size_t take = std::min(batch, order.records.size() - at);
+    if (take > size_t(std::numeric_limits<int>::max()))
+      throw std::overflow_error("plm::Batch: batch size exceeds int range");
+    const size_t end = at + take;
+    count = int(take);
+    size_t maxLen = 0;
+    for (size_t i = at; i < end; ++i) {
+      const size_t index = order.records[i];
+      if (index >= data.tokens.size())
+        throw std::out_of_range("plm::Batch: record index out of range");
+      const auto& seq = data.tokens[index];
+      if (seq.empty())
+        throw std::invalid_argument("plm::Batch: empty sequence");
+      const size_t n = std::min(limit, seq.size());
+      if (n > size_t(std::numeric_limits<int>::max() - 9))
+        throw std::overflow_error("plm::Batch: sequence length exceeds int range");
+      maxLen = std::max(maxLen, n + 2);
+    }
+    const size_t paddedLen = ((maxLen + 7) / 8) * 8;
+    if (paddedLen > size_t(std::numeric_limits<int>::max()))
+      throw std::overflow_error("plm::Batch: padded length exceeds int range");
+    length = int(paddedLen);
+    if (count > 0 && length > std::numeric_limits<int>::max() / count)
+      throw std::overflow_error("plm::Batch: batch elements exceed int range");
+    const size_t total = size_t(count) * size_t(length);
+    ids.assign(total, 1);   // PAD
+    pos.resize(total);
+    valid.resize(total);
+    scale.resize(total);
     std::vector<int> perm;
     for (size_t i = at; i < end; ++i) {
       size_t index = order.records[i];
@@ -98,7 +135,8 @@ struct Batch {
       // Sample positions without replacement. Score all selected positions, including
       // random substitutions and unchanged residues. The 20 standard residues are 4..23.
       int masks = 0;
-      for (int j = 0, k = std::max(1, int(std::round(rate * n))); j < k; ++j) {
+      const int k = std::min(n, std::max(1, int(std::round(double(rate) * double(n)))));
+      for (int j = 0; j < k; ++j) {
         std::swap(perm[j], perm[j + rng() % (n - j)]);
         int r = perm[j];
         selected.push_back(r);
