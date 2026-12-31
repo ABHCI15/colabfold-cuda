@@ -6892,7 +6892,7 @@ void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* o
 #if LF_TRI_NATIVE32 && defined(LF_AF3_MAIN_TU)
     if (D == 32 && !mask && !FLASH_QHI && !FLASH_QLO && !FLASH_BIAS_ROWS &&
         (rows >= 2 || n > 192) && ccOf() == 70 &&
-#if LF_TRI_NATIVE32 == 2
+#if LF_TRI_NATIVE32 == 2 && defined(LF_AF3_MAIN_TU)
         VOLTA_R6_MODEL &&
 #endif
         trinative32::launch(qkvg, bias, stride, out, n, heads, rows, scale, qBias, STREAM)) {
@@ -6920,7 +6920,7 @@ void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* o
 #if LF_DIFF_NATIVE48 && defined(LF_AF3_MAIN_TU)
     else if (D == 48 && !mask && !FLASH_QHI && !FLASH_QLO && !FLASH_BIAS_ROWS && r0 == 0 && !tr &&
              ccOf() == 70 &&
-#if LF_DIFF_NATIVE48 == 2
+#if LF_DIFF_NATIVE48 == 2 && defined(LF_AF3_MAIN_TU)
              VOLTA_R6_MODEL &&
 #endif
              diffnative48::launch(qkvg, bias, stride, out, n, heads, rows, scale, qBias, STREAM)) {}

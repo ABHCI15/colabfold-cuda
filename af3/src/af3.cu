@@ -969,6 +969,8 @@ static int foldMain(int argc, char** argv) {
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
 #if LF_TRI_NATIVE32 == 2 || LF_DIFF_NATIVE48 == 2
     // R6 paired both widths on a native V100 build with explicit --no-fp8.
+    // This selects only flashGrid attention. The separate triangle product
+    // keeps its own choice below, including the R14 scale for OpenBind-0.
     VOLTA_R6_MODEL = (m == "openbind0" || m == "boltz2") && proc().noFp8 && !proc().f32 &&
                      proc().approx == 2 && !sparseAllowed() && ccOf() == 70 && loadedArch() == 70;
 #endif
