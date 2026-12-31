@@ -4480,6 +4480,7 @@ int main(int argc, char** argv) {
   }
   lf::standalone::WIDE_TOKENS = true;
   lf::standalone::AF3_SAMPLE_CAP = true;
+  lf::standalone::BOLTZ2_METHOD = true;
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) {
     lf::standalone::CONFIDENCE_OUTPUT = true;
     return lf::standalone::main("af3", argc, argv, foldMain);
