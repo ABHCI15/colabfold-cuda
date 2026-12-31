@@ -11,22 +11,34 @@ template __global__ void fusedTransitionK<128, 4, false, 1, 16, __nv_bfloat16, 1
 template __global__ void fusedTransitionK<128, 4, false, 1, 16, __nv_bfloat16, 2, 3>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
 template __global__ void fusedTransitionK<128, 4, false, 1, 16, float, 1, 1>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
 template __global__ void fusedTransitionK<128, 4, false, 1, 16, float, 2, 3>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void fusedTransitionK<128, 4, false, 1, 16, zs::T, 1, 1>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
 template __global__ void fusedTransitionK<128, 4, false, 1, 16, zs::T, 2, 3>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
+#endif
 template __global__ void fusedTransitionK<128, 4, false, 1, 32, __nv_bfloat16, 2, 1>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
 template __global__ void fusedTransitionK<128, 4, false, 1, 32, float, 2, 1>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void fusedTransitionK<128, 4, false, 1, 32, zs::T, 2, 1>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
+#endif
 template __global__ void fusedTransitionK<128, 4, false, 2, 16, __nv_bfloat16, 2, 1>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
 template __global__ void fusedTransitionK<128, 4, false, 2, 16, float, 2, 1>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void fusedTransitionK<128, 4, false, 2, 16, zs::T, 2, 1>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
+#endif
 template __global__ void fusedTransitionK<128, 8, false, 1, 32, __nv_bfloat16, 2, 1>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
 template __global__ void fusedTransitionK<128, 8, false, 1, 32, float, 2, 1>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void fusedTransitionK<128, 8, false, 1, 32, zs::T, 2, 1>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
+#endif
 template __global__ void fusedTransitionK<64, 4, false, 1, 16, __nv_bfloat16, 2, 3>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
 template __global__ void fusedTransitionK<64, 4, false, 1, 16, float, 2, 3>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void fusedTransitionK<64, 4, false, 1, 16, zs::T, 2, 3>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
+#endif
 template __global__ void fusedTransitionSK<128, 4, 2, __nv_bfloat16, false>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
 template __global__ void fusedTransitionSK<128, 4, 2, float, false>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void fusedTransitionSK<128, 4, 2, zs::T, false>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
+#endif
 template __global__ void fusedTransitionSplitK<256, 4, __nv_bfloat16>(float*, float const*, float const*, __half const*, __half const*, unsigned long, int, float const*, float const*);
 #endif

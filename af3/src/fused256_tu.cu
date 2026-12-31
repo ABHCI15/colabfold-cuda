@@ -79,239 +79,357 @@ template __global__ void transitionUpK<64, 8, 32, 1, __nv_bfloat16, __nv_bfloat1
 template __global__ void transitionUpK<64, 8, 32, 1, float, __half, 2>(float const*, float const*, float const*, __half const*, __half*, unsigned long, int);
 template __global__ void triIn256K<128, 16, __half, 8, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<128, 16, __half, 8, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<128, 16, __half, 8, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<128, 16, __nv_bfloat16, 8, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<128, 16, __nv_bfloat16, 8, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<128, 16, __nv_bfloat16, 8, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<128, 16, __nv_fp8_e4m3, 8, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<128, 16, __nv_fp8_e4m3, 8, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<128, 16, __nv_fp8_e4m3, 8, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<128, 4, __half, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<128, 4, __half, 1, false, __nv_bfloat16, 2, 4, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<128, 4, __half, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<128, 4, __half, 1, false, float, 2, 4, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<128, 4, __half, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<128, 4, __half, 1, false, zs::T, 2, 4, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<128, 4, __nv_bfloat16, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<128, 4, __nv_bfloat16, 1, false, __nv_bfloat16, 2, 4, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<128, 4, __nv_bfloat16, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<128, 4, __nv_bfloat16, 1, false, float, 2, 4, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<128, 4, __nv_bfloat16, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<128, 4, __nv_bfloat16, 1, false, zs::T, 2, 4, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<128, 4, __nv_fp8_e4m3, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<128, 4, __nv_fp8_e4m3, 1, false, __nv_bfloat16, 2, 4, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<128, 4, __nv_fp8_e4m3, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<128, 4, __nv_fp8_e4m3, 1, false, float, 2, 4, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<128, 4, __nv_fp8_e4m3, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<128, 4, __nv_fp8_e4m3, 1, false, zs::T, 2, 4, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<128, 8, __half, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<128, 8, __half, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<128, 8, __half, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<128, 8, __nv_bfloat16, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<128, 8, __nv_bfloat16, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<128, 8, __nv_bfloat16, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<128, 8, __nv_fp8_e4m3, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<128, 8, __nv_fp8_e4m3, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<128, 8, __nv_fp8_e4m3, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<256, 16, __half, 8, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<256, 16, __half, 8, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<256, 16, __half, 8, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<256, 16, __nv_bfloat16, 8, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<256, 16, __nv_bfloat16, 8, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<256, 16, __nv_bfloat16, 8, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<256, 16, __nv_fp8_e4m3, 8, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<256, 16, __nv_fp8_e4m3, 8, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<256, 16, __nv_fp8_e4m3, 8, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<256, 4, __half, 1, false, __nv_bfloat16, 1, 4, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<256, 4, __half, 1, false, __nv_bfloat16, 2, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<256, 4, __half, 1, false, float, 1, 4, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<256, 4, __half, 1, false, float, 2, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<256, 4, __half, 1, false, zs::T, 1, 4, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<256, 4, __half, 1, false, zs::T, 2, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<256, 4, __nv_bfloat16, 1, false, __nv_bfloat16, 1, 4, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<256, 4, __nv_bfloat16, 1, false, __nv_bfloat16, 2, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<256, 4, __nv_bfloat16, 1, false, float, 1, 4, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<256, 4, __nv_bfloat16, 1, false, float, 2, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<256, 4, __nv_bfloat16, 1, false, zs::T, 1, 4, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<256, 4, __nv_bfloat16, 1, false, zs::T, 2, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<256, 4, __nv_fp8_e4m3, 1, false, __nv_bfloat16, 1, 4, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<256, 4, __nv_fp8_e4m3, 1, false, __nv_bfloat16, 2, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<256, 4, __nv_fp8_e4m3, 1, false, float, 1, 4, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<256, 4, __nv_fp8_e4m3, 1, false, float, 2, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<256, 4, __nv_fp8_e4m3, 1, false, zs::T, 1, 4, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<256, 4, __nv_fp8_e4m3, 1, false, zs::T, 2, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<256, 8, __half, 1, false, __nv_bfloat16, 1, 2, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<256, 8, __half, 1, false, float, 1, 2, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<256, 8, __half, 1, false, zs::T, 1, 2, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<256, 8, __nv_bfloat16, 1, false, __nv_bfloat16, 1, 2, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<256, 8, __nv_bfloat16, 1, false, float, 1, 2, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<256, 8, __nv_bfloat16, 1, false, zs::T, 1, 2, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<256, 8, __nv_fp8_e4m3, 1, false, __nv_bfloat16, 1, 2, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<256, 8, __nv_fp8_e4m3, 1, false, float, 1, 2, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<256, 8, __nv_fp8_e4m3, 1, false, zs::T, 1, 2, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<320, 4, __half, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<320, 4, __half, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<320, 4, __half, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<320, 4, __nv_bfloat16, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<320, 4, __nv_bfloat16, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<320, 4, __nv_bfloat16, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<320, 4, __nv_fp8_e4m3, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<320, 4, __nv_fp8_e4m3, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<320, 4, __nv_fp8_e4m3, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<384, 4, __half, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<384, 4, __half, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<384, 4, __half, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<384, 4, __nv_bfloat16, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<384, 4, __nv_bfloat16, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<384, 4, __nv_bfloat16, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<384, 4, __nv_fp8_e4m3, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<384, 4, __nv_fp8_e4m3, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<384, 4, __nv_fp8_e4m3, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<448, 4, __half, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<448, 4, __half, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<448, 4, __half, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<448, 4, __nv_bfloat16, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<448, 4, __nv_bfloat16, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<448, 4, __nv_bfloat16, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<448, 4, __nv_fp8_e4m3, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<448, 4, __nv_fp8_e4m3, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<448, 4, __nv_fp8_e4m3, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<512, 4, __half, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<512, 4, __half, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<512, 4, __half, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<512, 4, __nv_bfloat16, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<512, 4, __nv_bfloat16, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<512, 4, __nv_bfloat16, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<512, 4, __nv_fp8_e4m3, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<512, 4, __nv_fp8_e4m3, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<512, 4, __nv_fp8_e4m3, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<64, 16, __half, 8, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<64, 16, __half, 8, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<64, 16, __half, 8, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<64, 16, __nv_bfloat16, 8, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<64, 16, __nv_bfloat16, 8, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<64, 16, __nv_bfloat16, 8, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<64, 16, __nv_fp8_e4m3, 8, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<64, 16, __nv_fp8_e4m3, 8, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<64, 16, __nv_fp8_e4m3, 8, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<64, 4, __half, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<64, 4, __half, 1, false, __nv_bfloat16, 2, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<64, 4, __half, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<64, 4, __half, 1, false, float, 2, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<64, 4, __half, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<64, 4, __half, 1, false, zs::T, 2, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<64, 4, __nv_bfloat16, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<64, 4, __nv_bfloat16, 1, false, __nv_bfloat16, 2, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<64, 4, __nv_bfloat16, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<64, 4, __nv_bfloat16, 1, false, float, 2, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<64, 4, __nv_bfloat16, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<64, 4, __nv_bfloat16, 1, false, zs::T, 2, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<64, 4, __nv_fp8_e4m3, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<64, 4, __nv_fp8_e4m3, 1, false, __nv_bfloat16, 2, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<64, 4, __nv_fp8_e4m3, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<64, 4, __nv_fp8_e4m3, 1, false, float, 2, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<64, 4, __nv_fp8_e4m3, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<64, 4, __nv_fp8_e4m3, 1, false, zs::T, 2, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<64, 8, __half, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<64, 8, __half, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<64, 8, __half, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __half*, __half*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<64, 8, __nv_bfloat16, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<64, 8, __nv_bfloat16, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<64, 8, __nv_bfloat16, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triIn256K<64, 8, __nv_fp8_e4m3, 1, false, __nv_bfloat16, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
 template __global__ void triIn256K<64, 8, __nv_fp8_e4m3, 1, false, float, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triIn256K<64, 8, __nv_fp8_e4m3, 1, false, zs::T, 1, 1, __half>(float const*, float const*, float const*, float const*, __half const*, __nv_fp8_e4m3*, __nv_fp8_e4m3*, __half*, int, int, unsigned long, float const*, RectMap);
+#endif
 template __global__ void triInSK<128, 4, 2, __nv_bfloat16, __nv_bfloat16, false>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
 template __global__ void triInSK<128, 4, 2, __nv_bfloat16, __nv_bfloat16, true>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
 template __global__ void triInSK<128, 4, 2, __nv_bfloat16, float, false>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
 template __global__ void triInSK<128, 4, 2, __nv_bfloat16, float, true>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triInSK<128, 4, 2, __nv_bfloat16, zs::T, false>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
 template __global__ void triInSK<128, 4, 2, __nv_bfloat16, zs::T, true>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
+#endif
 template __global__ void triInSK<128, 4, 4, __nv_bfloat16, __nv_bfloat16, false>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
 template __global__ void triInSK<128, 4, 4, __nv_bfloat16, __nv_bfloat16, true>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
 template __global__ void triInSK<128, 4, 4, __nv_bfloat16, float, false>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
 template __global__ void triInSK<128, 4, 4, __nv_bfloat16, float, true>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triInSK<128, 4, 4, __nv_bfloat16, zs::T, false>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
 template __global__ void triInSK<128, 4, 4, __nv_bfloat16, zs::T, true>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
+#endif
 template __global__ void triangleOutK<128, 4, __nv_bfloat16, 16, __nv_bfloat16, false, __nv_bfloat16, 4, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<128, 4, __nv_bfloat16, 16, __nv_bfloat16, false, __nv_bfloat16, 4, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<128, 4, __nv_bfloat16, 16, __nv_bfloat16, false, float, 4, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<128, 4, __nv_bfloat16, 16, __nv_bfloat16, false, float, 4, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triangleOutK<128, 4, __nv_bfloat16, 16, __nv_bfloat16, false, zs::T, 4, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<128, 4, __nv_bfloat16, 16, __nv_bfloat16, false, zs::T, 4, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
+#endif
 template __global__ void triangleOutK<128, 4, __nv_bfloat16, 16, __nv_bfloat16, true, __nv_bfloat16, 4, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<128, 4, __nv_bfloat16, 16, __nv_bfloat16, true, __nv_bfloat16, 4, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<128, 4, __nv_bfloat16, 16, __nv_bfloat16, true, float, 4, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<128, 4, __nv_bfloat16, 16, __nv_bfloat16, true, float, 4, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triangleOutK<128, 4, __nv_bfloat16, 16, __nv_bfloat16, true, zs::T, 4, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<128, 4, __nv_bfloat16, 16, __nv_bfloat16, true, zs::T, 4, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
+#endif
 template __global__ void triangleOutK<128, 4, __nv_bfloat16, 16, float, false, __nv_bfloat16, 4, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<128, 4, __nv_bfloat16, 16, float, false, float, 4, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triangleOutK<128, 4, __nv_bfloat16, 16, float, false, zs::T, 4, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
+#endif
 template __global__ void triangleOutK<128, 4, float, 32, float, true, __nv_bfloat16, 2, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<128, 4, float, 32, float, true, float, 2, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triangleOutK<128, 4, float, 32, float, true, zs::T, 2, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
+#endif
 template __global__ void triangleOutK<256, 4, __nv_bfloat16, 16, __nv_bfloat16, false, __nv_bfloat16, 3, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<256, 4, __nv_bfloat16, 16, __nv_bfloat16, false, __nv_bfloat16, 3, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<256, 4, __nv_bfloat16, 16, __nv_bfloat16, false, float, 3, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<256, 4, __nv_bfloat16, 16, __nv_bfloat16, false, float, 3, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triangleOutK<256, 4, __nv_bfloat16, 16, __nv_bfloat16, false, zs::T, 3, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<256, 4, __nv_bfloat16, 16, __nv_bfloat16, false, zs::T, 3, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
+#endif
 template __global__ void triangleOutK<256, 4, __nv_bfloat16, 16, float, false, __nv_bfloat16, 3, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<256, 4, __nv_bfloat16, 16, float, false, float, 3, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triangleOutK<256, 4, __nv_bfloat16, 16, float, false, zs::T, 3, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
+#endif
 template __global__ void triangleOutK<320, 4, __nv_bfloat16, 16, __nv_bfloat16, false, __nv_bfloat16, 1, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<320, 4, __nv_bfloat16, 16, __nv_bfloat16, false, __nv_bfloat16, 1, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<320, 4, __nv_bfloat16, 16, __nv_bfloat16, false, float, 1, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<320, 4, __nv_bfloat16, 16, __nv_bfloat16, false, float, 1, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triangleOutK<320, 4, __nv_bfloat16, 16, __nv_bfloat16, false, zs::T, 1, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<320, 4, __nv_bfloat16, 16, __nv_bfloat16, false, zs::T, 1, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
+#endif
 template __global__ void triangleOutK<320, 4, __nv_bfloat16, 16, float, false, __nv_bfloat16, 1, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<320, 4, __nv_bfloat16, 16, float, false, float, 1, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triangleOutK<320, 4, __nv_bfloat16, 16, float, false, zs::T, 1, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
+#endif
 template __global__ void triangleOutK<384, 4, __nv_bfloat16, 16, __nv_bfloat16, false, __nv_bfloat16, 1, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<384, 4, __nv_bfloat16, 16, __nv_bfloat16, false, __nv_bfloat16, 1, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<384, 4, __nv_bfloat16, 16, __nv_bfloat16, false, float, 1, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<384, 4, __nv_bfloat16, 16, __nv_bfloat16, false, float, 1, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triangleOutK<384, 4, __nv_bfloat16, 16, __nv_bfloat16, false, zs::T, 1, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<384, 4, __nv_bfloat16, 16, __nv_bfloat16, false, zs::T, 1, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
+#endif
 template __global__ void triangleOutK<384, 4, __nv_bfloat16, 16, float, false, __nv_bfloat16, 1, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<384, 4, __nv_bfloat16, 16, float, false, float, 1, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triangleOutK<384, 4, __nv_bfloat16, 16, float, false, zs::T, 1, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
+#endif
 template __global__ void triangleOutK<448, 4, __nv_bfloat16, 16, __nv_bfloat16, false, __nv_bfloat16, 1, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<448, 4, __nv_bfloat16, 16, __nv_bfloat16, false, __nv_bfloat16, 1, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<448, 4, __nv_bfloat16, 16, __nv_bfloat16, false, float, 1, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<448, 4, __nv_bfloat16, 16, __nv_bfloat16, false, float, 1, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triangleOutK<448, 4, __nv_bfloat16, 16, __nv_bfloat16, false, zs::T, 1, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<448, 4, __nv_bfloat16, 16, __nv_bfloat16, false, zs::T, 1, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
+#endif
 template __global__ void triangleOutK<448, 4, __nv_bfloat16, 16, float, false, __nv_bfloat16, 1, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<448, 4, __nv_bfloat16, 16, float, false, float, 1, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triangleOutK<448, 4, __nv_bfloat16, 16, float, false, zs::T, 1, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
+#endif
 template __global__ void triangleOutK<512, 4, __nv_bfloat16, 16, __nv_bfloat16, false, __nv_bfloat16, 1, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<512, 4, __nv_bfloat16, 16, __nv_bfloat16, false, __nv_bfloat16, 1, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<512, 4, __nv_bfloat16, 16, __nv_bfloat16, false, float, 1, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<512, 4, __nv_bfloat16, 16, __nv_bfloat16, false, float, 1, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triangleOutK<512, 4, __nv_bfloat16, 16, __nv_bfloat16, false, zs::T, 1, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<512, 4, __nv_bfloat16, 16, __nv_bfloat16, false, zs::T, 1, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
+#endif
 template __global__ void triangleOutK<512, 4, __nv_bfloat16, 16, float, false, __nv_bfloat16, 1, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<512, 4, __nv_bfloat16, 16, float, false, float, 1, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triangleOutK<512, 4, __nv_bfloat16, 16, float, false, zs::T, 1, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
+#endif
 template __global__ void triangleOutK<64, 4, __nv_bfloat16, 16, __nv_bfloat16, false, __nv_bfloat16, 8, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<64, 4, __nv_bfloat16, 16, __nv_bfloat16, false, __nv_bfloat16, 8, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<64, 4, __nv_bfloat16, 16, __nv_bfloat16, false, float, 8, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<64, 4, __nv_bfloat16, 16, __nv_bfloat16, false, float, 8, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triangleOutK<64, 4, __nv_bfloat16, 16, __nv_bfloat16, false, zs::T, 8, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<64, 4, __nv_bfloat16, 16, __nv_bfloat16, false, zs::T, 8, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
+#endif
 template __global__ void triangleOutK<64, 4, __nv_bfloat16, 16, __nv_bfloat16, true, __nv_bfloat16, 4, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<64, 4, __nv_bfloat16, 16, __nv_bfloat16, true, __nv_bfloat16, 4, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<64, 4, __nv_bfloat16, 16, __nv_bfloat16, true, float, 4, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<64, 4, __nv_bfloat16, 16, __nv_bfloat16, true, float, 4, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triangleOutK<64, 4, __nv_bfloat16, 16, __nv_bfloat16, true, zs::T, 4, __half>(__nv_bfloat16 const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<64, 4, __nv_bfloat16, 16, __nv_bfloat16, true, zs::T, 4, __nv_fp8_e4m3>(__nv_bfloat16 const*, float const*, float const*, __half const*, __nv_fp8_e4m3 const*, float*, int, int, float const*, RectMap);
+#endif
 template __global__ void triangleOutK<64, 4, __nv_bfloat16, 16, float, false, __nv_bfloat16, 8, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<64, 4, __nv_bfloat16, 16, float, false, float, 8, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triangleOutK<64, 4, __nv_bfloat16, 16, float, false, zs::T, 8, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
+#endif
 template __global__ void triangleOutK<64, 4, float, 32, float, true, __nv_bfloat16, 2, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
 template __global__ void triangleOutK<64, 4, float, 32, float, true, float, 2, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
+#if AF3_Z_F16   // (with -DAF3_Z_F16=0 zs::T is __nv_bfloat16 and these are the bf16 lines above, named twice)
 template __global__ void triangleOutK<64, 4, float, 32, float, true, zs::T, 2, __half>(float const*, float const*, float const*, __half const*, __half const*, float*, int, int, float const*, RectMap);
+#endif
 #endif
