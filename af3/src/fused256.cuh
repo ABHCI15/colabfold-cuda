@@ -433,6 +433,9 @@ template <class T2> __device__ __forceinline__ void t2Dec4(G4<T2> w, float2& g01
 #ifndef OPUS_C64_MINB_OUT
 #define OPUS_C64_MINB_OUT 8
 #endif
+#ifndef LF_CHAI_PING_SM89
+#define LF_CHAI_PING_SM89 0
+#endif
 template <int C, int WARPS, class TT = float, int NC = 32, class TP = float, bool BIAS = false, class PT = float,
           int MINB = (C == 64 && WARPS == 4 && NC == 16 && !BIAS) ? OPUS_C64_MINB_OUT : (C <= 128 && WARPS == 4 && NC == 16) ? 4 : (C == 256 && WARPS == 4 && NC == 16) ? 3 : (C <= 128 && WARPS == 4) ? 2 : 1,
           class T2 = half, bool VST = false, bool LIVE = false>
@@ -824,6 +827,13 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     static_assert(!BIAS && NC == 32 && std::is_same_v<PT, P16> && (std::is_same_v<T2, half> || std::is_same_v<T2, __nv_fp8_e4m3>), "the A100/Blackwell VST form");
     using G8 = std::conditional_t<sizeof(T2) == 1, uint2, uint4>;
     const PT* pr2[2]; const T2* gr2[2]; bool live[2];           // rows g and g + 8, columns 8 tig on
+#if LF_CHAI_PING_SM89 && defined(LF_AF3_MAIN_TU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    // VST has no bias. Chai's first update passes the input pair in that slot.
+    const PT* src = reinterpret_cast<const PT*>(pair);
+    if constexpr (C == 256 && !LIVE && std::is_same_v<T2, half>) {
+      if (ob) src = reinterpret_cast<const PT*>(ob);
+    }
+#endif
 #pragma unroll
     for (int h = 0; h < 2; ++h) {
       const size_t row = row0 + warp * 16 + g + 8 * h, pr = pairAt(row);
@@ -838,7 +848,11 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
       for (int h = 0; h < 2; ++h)                                // (before the MMAs, which cover their latency)
         if (live[h]) {
           gw[h] = *reinterpret_cast<const G8*>(gr2[h] + n * NC);
+#if LF_CHAI_PING_SM89 && defined(LF_AF3_MAIN_TU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+          pw[h] = *reinterpret_cast<const uint4*>(src + (pr2[h] - reinterpret_cast<const PT*>(pair)) + n * NC);
+#else
           pw[h] = *reinterpret_cast<const uint4*>(pr2[h] + n * NC);
+#endif
         }
       cpWait<0>();
       __syncthreads();
