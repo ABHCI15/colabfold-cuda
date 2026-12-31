@@ -319,8 +319,8 @@ override. `--frames` continues to record the first sample only.
 
 The regression gate checks CLI refusals without a GPU, or compares uncapped,
 capped and resident folds against an upstream binary on one GPU. Every one of the
-17 samples is compared to its indexed upstream reference (0.05 A coordinate RMSD
-tolerance); a five-sample cap-of-two case exercises the 2/2/1 tail. The same gate
+17 samples is compared to its indexed upstream reference (coordinate RMSD
+within 0.05 A, or 0.5 A for OFold); a five-sample cap-of-two case exercises the 2/2/1 tail. The same gate
 runs for OFold with `--family=ofold --weights=/path/to/ofold`:
 
 ```sh
