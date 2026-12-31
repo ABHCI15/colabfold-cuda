@@ -1845,6 +1845,12 @@ FL16_4X4_UNIT(64, true, run16_4x4L64Rh)
 #else
 #error "unsupported (FL16_4X4_LAST, FL16_4X4_RH)"
 #endif
+#elif defined(LF_BUILD_NO_FL90_TAILS) && LF_BUILD_NO_FL90_TAILS
+// No sm_90a image in this build. Fail visibly on an unexpected dispatch.
+void launchStreamRows16_4x4TU(const Params&, int, int, bool, int, int, cudaStream_t, bool) {
+  fprintf(stderr, "flash90_4x4: 16-bit Hopper attention requires an sm_90a build\n");
+  exit(1);
+}
 #else
 static_assert(BK == 64, "the l64 unit instantiates LAST = BK");
 void run16_4x4L16Rh(const Params&, int, cudaStream_t, bool);

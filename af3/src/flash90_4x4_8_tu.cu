@@ -6093,6 +6093,12 @@ FL8_4X4_UNIT_E1(64, true, run8_4x4L64E1R1)
 #else
 #error "unsupported (FL8_4X4_LAST, FL8_4X4_E5, FL8_4X4_RH)"
 #endif
+#elif defined(LF_BUILD_NO_FL90_TAILS) && LF_BUILD_NO_FL90_TAILS
+// No sm_90a image in this build. Fail visibly on an unexpected dispatch.
+void launchStreamRows8_4x4TU(const Params&, int, int, bool, int, int, cudaStream_t, bool, bool) {
+  fprintf(stderr, "flash90_4x4: 8-bit Hopper attention requires an sm_90a build\n");
+  exit(1);
+}
 #else
 static_assert(BK == 64, "the l64 unit instantiates LAST = BK");
 void run8_4x4L16E0R0(const Params&, int, bool, cudaStream_t, bool);

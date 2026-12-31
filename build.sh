@@ -134,6 +134,13 @@ fi
 if [ "$arch" = sm_90a ] && [ ${#arch_list[@]} -eq 0 ]; then
   archflags="-gencode arch=compute_90a,code=sm_90a"
 fi
+# Only sm_90a has bodies for the 4x4 Hopper attention tails. Keep the
+# dispatch and hot units on every card (including the Blackwell selectors).
+# External nvcc options can add targets that archflags does not describe.
+omit_fl90_tails=""
+if [[ "$archflags" != *sm_90* && "$archflags" != *compute_90* && -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" ]]; then
+  omit_fl90_tails=1
+fi
 # Splitting a large driver produces small device images that fatbinary can leave uncompressed.
 # Keep the toolkit's native format. archflags also enters the executable and object stamps.
 if [ -n "$uncompressed" ]; then
@@ -710,6 +717,11 @@ for port in "${ports[@]}"; do
   if [ ${#others[@]} -gt 1 ]; then
     heavy=(); med=(); rest=(); shards=()
     for x in "${others[@]}"; do
+      if [ -n "$omit_fl90_tails" ]; then
+        case "${x##*/}" in
+          flash90_4x4_16_l[0-9]*_tu.cu|flash90_4x4_16_rh_tu.cu|flash90_4x4_8_l[0-9]*_tu.cu|flash90_4x4_8_e[01]_r[01]_tu.cu) continue ;;
+        esac
+      fi
       case "$(basename "$x")" in
         kshard*_tu.cu) shards+=("$x") ;;
         ofold_driver_tu.cu|diffusion_driver_tu.cu) heavy=("$x" ${heavy[@]+"${heavy[@]}"}) ;;
@@ -759,6 +771,11 @@ for port in "${ports[@]}"; do
         opt=-O1; case "$port:$x" in af2:*/af3/src/*) inc=(-DLF_TLS=thread_local ${af2_only_flag[@]+"${af2_only_flag[@]}"}) ;; *:*/kshard*_tu.cu) inc=(${gstub[@]+"${gstub[@]}"}); case "$archflags" in *sm_7[0-9]*) opt=-O0 ;; esac ;; af3:*/diffusion_driver_tu.cu) inc=(${gstub[@]+"${gstub[@]}"}) ;; esac
         cmd=($prio nvcc $opt -std=c++17 $archflags ${ptxsplit[@]+"${ptxsplit[@]}"} --default-stream per-thread $fast
           ${cupti[@]+"${cupti[@]}"} ${defines[@]+"${defines[@]}"})
+        if [ -n "$omit_fl90_tails" ]; then
+          case "${x##*/}" in
+            flash90_4x4_16_tu.cu|flash90_4x4_8_tu.cu) cmd+=(-DLF_BUILD_NO_FL90_TAILS=1) ;;
+          esac
+        fi
         obj="$out.$(basename "$x" .cu).o"; how=compile_obj
         if [ -n "$share_key" ] && [ "$share_key" = "$unit_key" ] && [[ $x == "$here"/af3/src/flash90*.cu ]]; then
           case "$port" in
