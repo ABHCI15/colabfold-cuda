@@ -9,6 +9,8 @@ chains), as Protenix's sampler hands one over, at crop sizes from 16 to past the
 import random
 import sys
 
+from _nan_guard import read_f64_bin
+
 import biotite.structure as struc
 import numpy as np
 import torch
@@ -17,7 +19,7 @@ import protenix.utils.cropping as cropping
 from protenix.data.tokenizer import Token, TokenArray
 
 D = sys.argv[1]
-tk = np.fromfile(f"{D}/tokens.bin", dtype=np.float64).reshape(-1, 7)
+tk = read_f64_bin(f"{D}/tokens.bin", np).reshape(-1, 7)
 n = len(tk)
 
 # the atoms: each token's own, its centre its first (only the centre's position, resolution and space are read)

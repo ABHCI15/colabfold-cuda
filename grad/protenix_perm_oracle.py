@@ -13,7 +13,7 @@ same namings the C++ was handed - and random.choice replayed with the anchor the
 import os
 import sys
 
-from _nan_guard import worst_of
+from _nan_guard import read_f64_bin, worst_of
 
 import biotite.structure as struc
 import numpy as np
@@ -26,7 +26,7 @@ from protenix.utils.permutation import atom_permutation, chain_permutation
 from protenix.utils.permutation.chain_permutation import heuristic
 
 D = sys.argv[1]
-rd = lambda path: np.fromfile(path, dtype=np.float64)
+rd = lambda path: read_f64_bin(path, np)
 n, dense = (int(v) for v in rd(f"{D}/dims.bin"))
 tok = rd(f"{D}/tok.bin").reshape(n, 9)
 asym, ent, ri, lig, dna, rna, aat, moltok, csl = (tok[:, i].astype(int) for i in range(9))
