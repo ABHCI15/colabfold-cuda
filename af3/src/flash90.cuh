@@ -3369,7 +3369,13 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         p.outSc = 1.f / GATE_OUT.vScale; p.e8Sc = outSc;
         p.gate8 = reinterpret_cast<const uint8_t*>(qkvg + at * n * 4 * W);
         if (GATE_OUT.kvPack) {
-          if (at || r != rows || r != (size_t)n || !(p.approx || vsmoothWideOn())) { fprintf(stderr, "flash90: packed keys and values for a part of the rows\n"); lfExit(1); }
+          if (at || r != rows ||
+#if defined(LF_AF2_ROWPACK) && LF_AF2_ROWPACK
+              (r != (size_t)n && !(GATE_OUT.msaRows && heads == 8)) ||
+#else
+              r != (size_t)n ||
+#endif
+              !(p.approx || vsmoothWideOn())) { fprintf(stderr, "flash90: packed keys and values for a part of the rows\n"); lfExit(1); }
           p.vCorr = vCorr;
           const uint64_t KT = ((uint64_t)n + 63) / 64;
           p.mq8 = map3L2p(CU_TENSOR_MAP_DATA_TYPE_UINT8, qkvg, { (uint64_t)2 * W, (uint64_t)n, r }, { (uint64_t)2 * W, (uint64_t)n * 2 * W }, { 32, 64, 4 },
@@ -3466,6 +3472,9 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
           continue;
       }
 #endif
+#endif
+#if defined(LF_AF2_ROWPACK) && LF_AF2_ROWPACK
+      if (GATE_OUT.kvPack) { fprintf(stderr, "flash90: packed keys and values reached the unscaled gated kernels (n=%d)\n", n); lfExit(1); }
 #endif
       static const bool mixedGOn8 = true;
       if (mixedGOn8 && rb && sms >= 114 && (n - 1) % BK < 16 && (qt1 == 5 || qt1 == 7 || qt1 == 9)) {
