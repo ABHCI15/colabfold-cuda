@@ -28,10 +28,10 @@
 #define LF_GRID_IN_P12_ADA_EXT 1
 #endif
 #ifndef LF_GRID_IN_P12_ADA_EXT_SMS
-#define LF_GRID_IN_P12_ADA_EXT_SMS 128   // gate bias in either form, and H16 above 448 (140 restores prior gate)
+#define LF_GRID_IN_P12_ADA_EXT_SMS 34    // gate bias in either form, and H16 above 448 (verified on 34-SM RTX 4060 Ti sm_89; 140 restores prior gate)
 #endif
 #ifndef LF_GRID_IN_P12_ADA_QB_SMS
-#define LF_GRID_IN_P12_ADA_QB_SMS 128    // gate bias in runGatedQ8 (all n) and runGatedQ8H (n <= 448)
+#define LF_GRID_IN_P12_ADA_QB_SMS 34     // gate bias in runGatedQ8 (all n) and runGatedQ8H (n <= 448)
 #endif
 #ifndef LF_GRID_LINES_HI_SM12
 #define LF_GRID_LINES_HI_SM12 1          // 1: enable LF_GRID_LINES (gridInPK + flash8LinesRun) on high-SM sm_120 (sms >= 170) plain --fp8
