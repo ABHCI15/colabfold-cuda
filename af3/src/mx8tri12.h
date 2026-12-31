@@ -23,16 +23,21 @@
 #if LF_MX8TRI12_BK128 != 0 && LF_MX8TRI12_BK128 != 1
 #error "LF_MX8TRI12_BK128 must be 0 or 1"
 #endif
+// Keep BK=128 first. For the remaining BK=64 launches an odd count of
+// 128-wide tiles can leave half of the last 256-wide tile empty. Reuse
+// the existing 128-wide kernel there. Preserve the old BK=64-only control.
 #ifndef LF_MX8TRI12_ODD128_SM12
+#if LF_MX8TRI12 && LF_MX8TRI12_BK128
+#define LF_MX8TRI12_ODD128_SM12 1
+#else
 #define LF_MX8TRI12_ODD128_SM12 0
+#endif
 #endif
 #if LF_MX8TRI12_ODD128_SM12 != 0 && LF_MX8TRI12_ODD128_SM12 != 1
 #error "LF_MX8TRI12_ODD128_SM12 must be 0 or 1"
 #endif
 #if LF_MX8TRI12_ODD128_SM12 == 1 && !LF_MX8TRI12
 #warning "LF_MX8TRI12_ODD128_SM12=1 has no effect when LF_MX8TRI12=0"
-#elif LF_MX8TRI12_ODD128_SM12 == 1 && LF_MX8TRI12_BK128
-#warning "LF_MX8TRI12_ODD128_SM12=1 only applies on the BK=64 path; LF_MX8TRI12_BK128=1 takes precedence when READY_96K is set"
 #endif
 
 namespace mx8tri12 {
