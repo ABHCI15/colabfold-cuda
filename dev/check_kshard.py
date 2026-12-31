@@ -17,6 +17,8 @@ import os, re, sys
 
 root = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), ".."))
 DRIVERS = [f"{p}/src/{p}.cu" for p in ("af3", "af2", "ef2", "bioemu2", "rfd4p", "plm", "msap")]
+# AF3's driver no longer includes diffusion.cuh or sampler.cuh directly.
+DRIVERS.append("af3/src/diffusion_driver_tu.cu")
 
 
 def blank(t):   # comments blanked, every offset kept
@@ -32,6 +34,26 @@ def owned(b):   # the lines that stand behind a condition on the part
             elif m[1] == "endif" and stack: stack.pop()
         out.append(any(stack))
     return out
+
+
+def wrong_offset_owner(text):
+    # Part zero can be a worker. Only the diffusion owner sees the driver's
+    # device copy of LF_DT_OFF. Include both loads and the sampler's writes.
+    if "LF_DT_OFF" not in text: return
+    stack = []
+    for n, line in enumerate(blank(text).splitlines(), 1):
+        directive = re.match(r"\s*#\s*(ifdef|ifndef|if|elif|else|endif)\b(.*)", line)
+        if directive:
+            op, cond = directive.groups()
+            if op in ("elif", "else", "endif") and stack: stack.pop()
+            if op != "endif": stack.append(op in ("if", "elif") and cond.strip() == "LF_OWN_DIFF")
+            continue
+        if "LF_DT_OFF" not in line or any(stack): continue
+        line = re.sub(r'"(?:\\.|[^"\\])*"', '', line)
+        if not re.search(r"\bLF_DT_OFF\b", line): continue
+        if re.search(r"\b__device__\b[^;{}]*\bLF_DT_OFF\s*\[\s*2\s*\]\s*;", line): continue
+        if re.search(r"\bcuda(?:MemcpyToSymbol(?:Async)?|GetSymbolAddress)\s*\([^;]*\bLF_DT_OFF\b", line): continue
+        yield n
 
 
 def unguarded(text):
@@ -60,7 +82,7 @@ def unguarded(text):
         yield text.count("\n", 0, m.start()) + 1, name
 
 
-bad = []; seen = set()
+bad = []; offsets = []; seen = set()
 for d in DRIVERS:
     todo = [os.path.join(root, d)]; own = set()
     while todo:
@@ -74,6 +96,9 @@ for d in DRIVERS:
             todo += [os.path.join(p, inc) for p in (os.path.dirname(f), os.path.join(root, "af3/src")) if os.path.exists(os.path.join(p, inc))][:1]
     for f in own - seen:
         seen.add(f)
-        for line, name in unguarded(open(f, errors="replace").read()): bad.append((os.path.relpath(f, root), line, name))
+        source = open(f, errors="replace").read()
+        for line, name in unguarded(source): bad.append((os.path.relpath(f, root), line, name))
+        for line in wrong_offset_owner(source): offsets.append((os.path.relpath(f, root), line))
 for f, line, name in sorted(bad): print(f"{f}:{line}: {name} has no owner (af3/src/kshard.h)")
-print(f"{len(seen)} files, {len(bad)} kernels without an owner"); sys.exit(bool(bad))
+for f, line in sorted(offsets): print(f"{f}:{line}: LF_DT_OFF needs #if LF_OWN_DIFF (af3/src/kshard.h)")
+print(f"{len(seen)} files, {len(bad)} kernels without an owner"); sys.exit(bool(bad or offsets))
