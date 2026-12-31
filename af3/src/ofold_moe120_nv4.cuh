@@ -24,6 +24,12 @@
 #if LF_OFOLD_MOE120_COMBINE_DUALLN < 0 || LF_OFOLD_MOE120_COMBINE_DUALLN > 1
 #error "LF_OFOLD_MOE120_COMBINE_DUALLN must be 0 or 1"
 #endif
+#ifndef LF_OFOLD_MOE120_SHARED_BF16
+#define LF_OFOLD_MOE120_SHARED_BF16 0
+#endif
+#if LF_OFOLD_MOE120_SHARED_BF16 < 0 || LF_OFOLD_MOE120_SHARED_BF16 > 1
+#error "LF_OFOLD_MOE120_SHARED_BF16 must be 0 or 1"
+#endif
 
 #if LF_OFOLD_MOE120_COMBINE_DUALLN
 struct CombineDualLnHook {
@@ -32,12 +38,19 @@ struct CombineDualLnHook {
   Fn fn = nullptr;
   void* ctx = nullptr;
   size_t rowsDone = 0;
+#if LF_OFOLD_MOE120_SHARED_BF16
+  bool opIsBf16 = false;
+#endif
 };
 inline CombineDualLnHook& cdlHook() { static LF_TLS CombineDualLnHook h; return h; }
 struct ScopedCombineDualLn {
   CombineDualLnHook prev;
   explicit ScopedCombineDualLn(CombineDualLnHook::Fn fn, void* ctx) : prev(cdlHook()) {
+#if LF_OFOLD_MOE120_SHARED_BF16
+    cdlHook() = {fn, ctx, 0u, false};
+#else
     cdlHook() = {fn, ctx, 0u};
+#endif
   }
   size_t rowsDone() const { return cdlHook().rowsDone; }
   ~ScopedCombineDualLn() { cdlHook() = prev; }
@@ -660,7 +673,7 @@ groupedUp120Nv4K(const uint8_t* __restrict__ AQ, const uint8_t* __restrict__ ASc
 }
 
 // Native sm_120a NVFP4(4X) Down<64, 128, 2, 3> (62.0 us!) emitting MXFP8 Yb (64.9MB < 96MB L2!) or FP32 shared out.
-template <bool SHARED, bool SPLIT128, bool OUT_MX8>
+template <bool SHARED, bool SPLIT128, bool OUT_MX8, bool OUT_BF16 = false>
 __global__ void __launch_bounds__(128, 3)
 groupedDown120Nv4Y8K(const uint8_t* __restrict__ HbQ, const uint8_t* __restrict__ HbSc,
                      const int* __restrict__ slotPos,
@@ -817,6 +830,30 @@ groupedDown120Nv4Y8K(const uint8_t* __restrict__ HbQ, const uint8_t* __restrict_
         *reinterpret_cast<uint4*>(dstQ + (sBase + (size_t)r) * (size_t)N + (size_t)(n0 + c)) =
             *reinterpret_cast<const uint4*>(&smQ[r * BN + c]);
     }
+  } else if constexpr (OUT_BF16) {
+#if LF_OFOLD_MOE120_SHARED_BF16
+    // Single-pass BF16 epilogue: 64x128x2 = 16 KB (fits inside 24 KB dynSmem), uint4 coalesced stores!
+    __nv_bfloat16* epiB = reinterpret_cast<__nv_bfloat16*>(dynSmem);
+#pragma unroll
+    for (int mi = 0; mi < MI; ++mi) {
+      const int rA = wm * (MI * 16) + mi * 16 + g, rB = rA + 8;
+#pragma unroll
+      for (int nj = 0; nj < 2 * NJ; ++nj) {
+        const int col = wn * (NJ * 16) + nj * 8 + tig * 2;
+        *reinterpret_cast<__nv_bfloat162*>(&epiB[rA * BN + col]) = __floats2bfloat162_rn(acc[mi][nj][0], acc[mi][nj][1]);
+        *reinterpret_cast<__nv_bfloat162*>(&epiB[rB * BN + col]) = __floats2bfloat162_rn(acc[mi][nj][2], acc[mi][nj][3]);
+      }
+    }
+    __syncthreads();
+    __nv_bfloat16* outB = reinterpret_cast<__nv_bfloat16*>(outQ);
+    constexpr int VPR = BN / 8;
+    for (int q = tid; q < BM * VPR; q += NTHR) {
+      const int r = q / VPR, c = (q % VPR) * 8;
+      if (rows[r] >= 0 && n0 + c < N)
+        *reinterpret_cast<uint4*>(outB + (sBase + (size_t)r) * (size_t)N + (size_t)(n0 + c)) =
+            *reinterpret_cast<const uint4*>(&epiB[r * BN + c]);
+    }
+#endif
   } else {
     float* epiPtr = reinterpret_cast<float*>(dynSmem);
 #pragma unroll
@@ -1194,6 +1231,9 @@ struct Nv4State {
 #endif
         probeKernel120(groupedDown120Nv4Y8K<false, true,  true>,  pr, 128, 2 * 12288, 120) &&
         probeKernel120(groupedDown120Nv4Y8K<true,  false, false>, pr, 128, 2 * 12288, 120) &&
+#if LF_OFOLD_MOE120_SHARED_BF16 && LF_OFOLD_MOE120_COMBINE_DUALLN
+        probeKernel120(groupedDown120Nv4Y8K<true,  false, false, true>, pr, 128, 2 * 12288, 120) &&
+#endif
 #if LF_OFOLD_MOE120_NV4_BM32 && LF_OFOLD_MOE120_NV4_MODE == 2
         probeKernel120(groupedUp120Nv4Bm32K<false>, pr, 128, 0, 120) &&
         probeKernel120(groupedUp120Nv4Bm32K<true>,  pr, 128, 0, 120) &&
@@ -1353,6 +1393,9 @@ inline bool moeSwiglu120Nv4(const L& ff, const float* x, float* out, size_t P, i
     const int bm = 128;
 #endif
     const unsigned tiles = (unsigned)((np * TOPK + (size_t)NE * bm) / bm);
+#if LF_OFOLD_MOE120_SHARED_BF16 && LF_OFOLD_MOE120_COMBINE_DUALLN
+    bool useSharedBf16 = false;
+#endif
 #if LF_OFOLD_TRI_ROUTE_FUSE
     if (pre) {
       const size_t subIdx = p0 / page;
@@ -1392,6 +1435,14 @@ inline bool moeSwiglu120Nv4(const L& ff, const float* x, float* out, size_t P, i
 #else
       groupedUp120Nv4K<true><<<dim3(sTiles128, (unsigned)(Hd / 64)), 256, 2 * 16384, STREAM>>>(xQ, xSc, nullptr, psw1->q, psw1->sc, psw2->q, psw2->sc, 0, 0, Hd, C, nullptr, nullptr, np, HbQ, HbSc);
 #endif
+#if LF_OFOLD_MOE120_SHARED_BF16 && LF_OFOLD_MOE120_COMBINE_DUALLN
+      useSharedBf16 = (cdlHook().fn && C == 512 && cdlHook().rowsDone == p0 &&
+                                  (p0 & 127u) == 0 && (p0 + np == P || (np & 127u) == 0) &&
+                                  (((uintptr_t)op | (uintptr_t)YbQ) & 15u) == 0);
+      if (useSharedBf16) {
+        groupedDown120Nv4Y8K<true, false, false, true><<<dim3((unsigned)(C / 128), sTiles64), 128, 2 * 12288, STREAM>>>(HbQ, HbSc, nullptr, psw3->q, psw3->sc, 0, 0, C, Hd, nullptr, nullptr, np, op, nullptr);
+      } else
+#endif
       groupedDown120Nv4Y8K<true, false, false><<<dim3((unsigned)(C / 128), sTiles64), 128, 2 * 12288, STREAM>>>(HbQ, HbSc, nullptr, psw3->q, psw3->sc, 0, 0, C, Hd, nullptr, nullptr, np, op, nullptr);
 #if LF_OFOLD_MOE120_NV4_MODE == 1
       groupedUp120Mx8ToNv4K<false><<<dim3(tiles, (unsigned)(Hd / 64)), 256, 2 * 16384, STREAM>>>(xQ, xSc, slotPos, pw1->q, pw1->sc, pw2->q, pw2->sc, wUpSt, wsUpSt, Hd, C, tileExpert, nTiles, 0, HbQ, HbSc);
@@ -1403,6 +1454,16 @@ inline bool moeSwiglu120Nv4(const L& ff, const float* x, float* out, size_t P, i
 #if LF_OFOLD_MOE120_COMBINE_DUALLN
     {
       auto& ch = cdlHook();
+#if LF_OFOLD_MOE120_SHARED_BF16
+      if (useSharedBf16) {
+        ch.opIsBf16 = true;
+        const bool okCdl = ch.fn(ch.ctx, p0, np, P, op, YbQ, YbSc, sel, wsel, vp);
+        ch.opIsBf16 = false;
+        if (!okCdl) lfFailJob("ofold: cdlHook declined after BF16 shared expert write");
+        ch.rowsDone += np;
+        continue;
+      }
+#endif
       if (ch.fn && C == 512 && ch.rowsDone == p0 &&
           ch.fn(ch.ctx, p0, np, P, op, YbQ, YbSc, sel, wsel, vp)) {
         ch.rowsDone += np;
