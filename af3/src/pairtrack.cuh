@@ -5623,6 +5623,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         uint8_t* mlaQ8 = nullptr;
         half* mlaG16 = nullptr;
 #endif
+#if LF_TOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && LF_TRIOUT_G8 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+        bool consumedRowGin8h12 = false;
+#else
+        constexpr bool consumedRowGin8h12 = false;
+#endif
 #if LF_VSMOOTH_SM100
         const float* sm100VCorrUsed = nullptr;
 #endif
@@ -5732,6 +5737,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                    !GRID_Q8.done) {
           go12::GATE_OUT12.in = true;
           vtDone = true;
+          consumedRowGin8h12 = true;
 #if defined(LF_GIN8H_SEER_SM12) && LF_GIN8H_SEER_SM12 && LF_FL8_SP_SEER_SM12 && LF_FL_SP_PASSES != 0 && LF_FL_SP_SEER != 0 && LF_FL_SEER_MEAN64
           if (toutgin8h12::FUSE.seerDone) {
             BW_SELECTOR.fusedQkvg = qkvgOut;
@@ -6233,7 +6239,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         }
 #endif
 #if LF_GOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
-        if (!outFused80 && !fl90::GATE_OUT.in && into(pair) == pair && !tr && whole && !fusedGin && !g128I8 &&
+        if (!outFused80 && !fl90::GATE_OUT.in && into(pair) == pair && !tr && whole &&
+            (!fusedGin || (consumedRowGin8h12 && go12::GATE_OUT12.in)) && !g128I8 &&
             C == 128 && Wd == 128 && f8 && vtDone && !q8 && !lines &&
 #if LF_GRID_QG_PACK
             !qgPack && qStrideAlloc == 4 * Wd &&
