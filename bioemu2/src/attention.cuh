@@ -606,6 +606,328 @@ tokenAttention48MMAK(const half* __restrict__ qkvg, const float* __restrict__ qB
 ;
 #endif
 
+// Device images below sm_75 use mma.m8n8k4 on a 16x16 accumulator layout for both QK and PV.
+// XOR 2 assembles the four adjacent keys of an A fragment. XOR 8 exchanges the eight-key halves.
+// The same lane groups reduce the row sums in FP32. Other images keep the kernels above.
+// Only a masked score has zero weight unconditionally. A live NaN must survive even in the first block.
+
+__global__ void __launch_bounds__(64, 6)
+windowAttentionMMAKM8(const half* __restrict__ qkvg, const float* __restrict__ qBias,
+                      const float* __restrict__ bias, const int* __restrict__ pad,
+                      half* __restrict__ out, int N, int H)
+#if LF_OWN(0)
+{
+#if LF_M8N8K4
+  static_assert(WQ == 32 && WK == 128 && CTX == 48, "windowAttentionMMAKM8 tile shape");
+  constexpr int LD = 32;
+  __shared__ __align__(16) half Ks[WK * LD];
+  __shared__ __align__(16) half Vt[LD * WK];
+  const int wg = blockIdx.x, h = blockIdx.y, D = H * 32;
+  const unsigned NW = (unsigned)(N / WQ), smp = (unsigned)wg / NW, w = (unsigned)wg - smp * NW;
+  const size_t base = (size_t)smp * N;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int low2 = lane & 3, rb = (lane >> 2) & 1, cbc = (lane >> 3) & 1, hi = lane >> 4;
+  const int odd2 = (lane >> 1) & 1, bit3 = (lane >> 3) & 1;
+  const int c0 = 8 * cbc + 2 * odd2;
+  const int bcol = 8 * cbc + low2 + 4 * hi;
+  const int arow = 8 * rb + low2 + 4 * hi;
+  const int r0 = 8 * rb + (lane & 1) + 4 * hi, r2 = r0 + 2;
+  const int kaBase = (int)w * WQ - CTX;
+  auto kOff = [](int key, int col) { return key * LD + (col ^ (((key >> 1) & 3) << 3)); };
+  auto vtOff = [](int dim, int key) { return dim * WK + ((((key >> 2) ^ ((dim >> 2) & 3)) << 2) | (key & 3)); };
+  auto cl = [](float v) { return clampHalf(v); };
+  // stage K [key][dim] (swizzled) and V transposed [dim][key]
+  #pragma unroll
+  for (int i = 0; i < WK / 16; ++i) {
+    int key = i * 16 + (threadIdx.x >> 2), c = (threadIdx.x & 3) * 8;
+    int ka = kaBase + key;
+    bool live = ((unsigned)ka < (unsigned)N && __ldg(pad + ka) != 0);
+    const half* kv = qkvg + (base + (live ? ka : 0)) * 4 * D + h * 32 + c;
+    uint4 k4 = live ? __ldg(reinterpret_cast<const uint4*>(kv + D)) : make_uint4(0u, 0u, 0u, 0u);
+    *reinterpret_cast<uint4*>(Ks + kOff(key, c)) = k4;
+    uint4 v4 = live ? __ldg(reinterpret_cast<const uint4*>(kv + 2 * D)) : make_uint4(0u, 0u, 0u, 0u);
+    const half* vh = reinterpret_cast<const half*>(&v4);
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) Vt[vtOff(c + j, key)] = vh[j];
+  }
+  // Q into m8 A fragments (per warp 16 query rows)
+  const float qs = (1.f / sqrtf(32.f)) * LOG2E;
+  uint32_t qma[8][2];
+  {
+    const size_t i = base + w * WQ + warp * 16 + arow;
+    const half* qp = qkvg + i * 4 * D + h * 32;
+    const float* qb = qBias + h * 32;
+    #pragma unroll
+    for (int k4 = 0; k4 < 8; ++k4) {
+      int e = 4 * k4;
+      float2 q0 = __half22float2(__ldg(reinterpret_cast<const half2*>(qp + e)));
+      float2 q1 = __half22float2(__ldg(reinterpret_cast<const half2*>(qp + e + 2)));
+      float2 b0 = __ldg(reinterpret_cast<const float2*>(qb + e));
+      float2 b1 = __ldg(reinterpret_cast<const float2*>(qb + e + 2));
+      qma[k4][0] = pack2(cl((q0.x + b0.x) * qs), cl((q0.y + b0.y) * qs));
+      qma[k4][1] = pack2(cl((q1.x + b1.x) * qs), cl((q1.y + b1.y) * qs));
+    }
+  }
+  __syncthreads();
+  const float* biasTile = bias + ((size_t)w * H + h) * WQ * WK;
+  const int dcol = bcol;
+  float m0 = -INFINITY, m1 = -INFINITY, sOwn0 = 0.f, sOwn1 = 0.f;
+  float o8[2][8] = {};
+  #pragma unroll
+  for (int blk = 0; blk < WK / 16; ++blk) {
+    const int kbase = blk * 16;
+    const float* brow0 = biasTile + (warp * 16 + r0) * WK + kbase;
+    const float* brow2 = biasTile + (warp * 16 + r2) * WK + kbase;
+    float2 b0a = __ldg(reinterpret_cast<const float2*>(brow0 + c0));
+    float2 b0b = __ldg(reinterpret_cast<const float2*>(brow0 + c0 + 4));
+    float2 b2a = __ldg(reinterpret_cast<const float2*>(brow2 + c0));
+    float2 b2b = __ldg(reinterpret_cast<const float2*>(brow2 + c0 + 4));
+    float d8[8] = {b0a.x * LOG2E, b0a.y * LOG2E, b2a.x * LOG2E, b2a.y * LOG2E,
+                   b0b.x * LOG2E, b0b.y * LOG2E, b2b.x * LOG2E, b2b.y * LOG2E};
+    #pragma unroll
+    for (int k4 = 0; k4 < 8; ++k4) {
+      uint2 bb = *reinterpret_cast<const uint2*>(Ks + kOff(kbase + bcol, 4 * k4));
+      mmaM8N8K4(d8, qma[k4][0], qma[k4][1], bb.x, bb.y);
+    }
+    const int key0 = kaBase + kbase + c0;
+    bool l0 = ((unsigned)key0 < (unsigned)N) && __ldg(pad + key0) != 0;
+    bool l1 = ((unsigned)(key0 + 1) < (unsigned)N) && __ldg(pad + key0 + 1) != 0;
+    bool l4 = ((unsigned)(key0 + 4) < (unsigned)N) && __ldg(pad + key0 + 4) != 0;
+    bool l5 = ((unsigned)(key0 + 5) < (unsigned)N) && __ldg(pad + key0 + 5) != 0;
+    if (!l0) { d8[0] = -INFINITY; d8[2] = -INFINITY; }
+    if (!l1) { d8[1] = -INFINITY; d8[3] = -INFINITY; }
+    if (!l4) { d8[4] = -INFINITY; d8[6] = -INFINITY; }
+    if (!l5) { d8[5] = -INFINITY; d8[7] = -INFINITY; }
+    float t0 = fmaxf(fmaxf(d8[0], d8[1]), fmaxf(d8[4], d8[5]));
+    float t1 = fmaxf(fmaxf(d8[2], d8[3]), fmaxf(d8[6], d8[7]));
+    t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 8));
+    t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 8));
+    if (t0 > m0) {
+      float f = (m0 == -INFINITY) ? 0.f : exp2f(m0 - t0);
+      m0 = t0; sOwn0 *= f;
+      #pragma unroll
+      for (int dg = 0; dg < 2; ++dg) { o8[dg][0] *= f; o8[dg][1] *= f; o8[dg][4] *= f; o8[dg][5] *= f; }
+    }
+    if (t1 > m1) {
+      float f = (m1 == -INFINITY) ? 0.f : exp2f(m1 - t1);
+      m1 = t1; sOwn1 *= f;
+      #pragma unroll
+      for (int dg = 0; dg < 2; ++dg) { o8[dg][2] *= f; o8[dg][3] *= f; o8[dg][6] *= f; o8[dg][7] *= f; }
+    }
+    auto esafe = [](float v, float mx) { return v == -INFINITY ? 0.f : exp2f(v - mx); };
+    float p0 = esafe(d8[0], m0), p1 = esafe(d8[1], m0), p2 = esafe(d8[2], m1), p3 = esafe(d8[3], m1);
+    float p4 = esafe(d8[4], m0), p5 = esafe(d8[5], m0), p6 = esafe(d8[6], m1), p7 = esafe(d8[7], m1);
+    sOwn0 += (p0 + p1) + (p4 + p5); sOwn1 += (p2 + p3) + (p6 + p7);
+    uint32_t u0 = pack2(p0, p1), u1 = pack2(p2, p3), u2 = pack2(p4, p5), u3 = pack2(p6, p7);
+    uint32_t su0 = __shfl_xor_sync(~0u, u0, 2), su1 = __shfl_xor_sync(~0u, u1, 2);
+    uint32_t su2 = __shfl_xor_sync(~0u, u2, 2), su3 = __shfl_xor_sync(~0u, u3, 2);
+    uint32_t a0lo = odd2 ? su1 : u0, a0hi = odd2 ? u1 : su0;
+    uint32_t a1lo = odd2 ? su3 : u2, a1hi = odd2 ? u3 : su2;
+    uint32_t x0lo = __shfl_xor_sync(~0u, a0lo, 8), x0hi = __shfl_xor_sync(~0u, a0hi, 8);
+    uint32_t x1lo = __shfl_xor_sync(~0u, a1lo, 8), x1hi = __shfl_xor_sync(~0u, a1hi, 8);
+    uint32_t Aop[4][2] = {{bit3 ? x0lo : a0lo, bit3 ? x0hi : a0hi}, {bit3 ? x1lo : a1lo, bit3 ? x1hi : a1hi},
+                          {bit3 ? a0lo : x0lo, bit3 ? a0hi : x0hi}, {bit3 ? a1lo : x1lo, bit3 ? a1hi : x1hi}};
+    #pragma unroll
+    for (int kc = 0; kc < 4; ++kc) {
+      #pragma unroll
+      for (int dg = 0; dg < 2; ++dg) {
+        uint2 bb = *reinterpret_cast<const uint2*>(&Vt[vtOff(dcol + 16 * dg, kbase + 4 * kc)]);
+        mmaM8N8K4(o8[dg], Aop[kc][0], Aop[kc][1], bb.x, bb.y);
+      }
+    }
+  }
+  sOwn0 += __shfl_xor_sync(~0u, sOwn0, 2); sOwn0 += __shfl_xor_sync(~0u, sOwn0, 8);
+  sOwn1 += __shfl_xor_sync(~0u, sOwn1, 2); sOwn1 += __shfl_xor_sync(~0u, sOwn1, 8);
+  float inv0 = !(sOwn0 <= 0.f) ? 1.f / sOwn0 : 0.f, inv1 = !(sOwn1 <= 0.f) ? 1.f / sOwn1 : 0.f;
+  const int qRow0 = (int)w * WQ + warp * 16 + r0, qRow2 = (int)w * WQ + warp * 16 + r2;
+  #pragma unroll
+  for (int dg = 0; dg < 2; ++dg) {
+    int e = dg * 16 + c0;
+    const half* gp0 = qkvg + (base + qRow0) * 4 * D + 3 * D + h * 32 + e;
+    const half* gp2 = qkvg + (base + qRow2) * 4 * D + 3 * D + h * 32 + e;
+    half* op0 = out + (base + qRow0) * D + h * 32 + e;
+    half* op2 = out + (base + qRow2) * D + h * 32 + e;
+    float2 g0a = __half22float2(__ldg(reinterpret_cast<const half2*>(gp0)));
+    float2 g0b = __half22float2(__ldg(reinterpret_cast<const half2*>(gp0 + 4)));
+    float2 g2a = __half22float2(__ldg(reinterpret_cast<const half2*>(gp2)));
+    float2 g2b = __half22float2(__ldg(reinterpret_cast<const half2*>(gp2 + 4)));
+    *reinterpret_cast<half2*>(op0) = __floats2half2_rn(cl((o8[dg][0] * inv0) * fastSigm(g0a.x)), cl((o8[dg][1] * inv0) * fastSigm(g0a.y)));
+    *reinterpret_cast<half2*>(op0 + 4) = __floats2half2_rn(cl((o8[dg][4] * inv0) * fastSigm(g0b.x)), cl((o8[dg][5] * inv0) * fastSigm(g0b.y)));
+    *reinterpret_cast<half2*>(op2) = __floats2half2_rn(cl((o8[dg][2] * inv1) * fastSigm(g2a.x)), cl((o8[dg][3] * inv1) * fastSigm(g2a.y)));
+    *reinterpret_cast<half2*>(op2 + 4) = __floats2half2_rn(cl((o8[dg][6] * inv1) * fastSigm(g2b.x)), cl((o8[dg][7] * inv1) * fastSigm(g2b.y)));
+  }
+#endif
+}
+#else
+;
+#endif
+
+template <int BQ>
+__global__ void __launch_bounds__(2 * BQ, 256 / BQ)
+tokenAttention48MMAKM8(const half* __restrict__ qkvg, const float* __restrict__ qBias,
+                       const float* __restrict__ bias, const int* __restrict__ keyMask,
+                       half* __restrict__ out, int T, int heads)
+#if LF_OWN(0)
+{
+#if LF_M8N8K4
+  static_assert(BQ == 32 || BQ == 64);
+  constexpr int BK = 32, HD = 48, LD = 56;
+  __shared__ __align__(16) half Ks[BK * LD];
+  __shared__ __align__(16) half Vt[HD * BK];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int low2 = lane & 3, rb = (lane >> 2) & 1, cbc = (lane >> 3) & 1, hi = lane >> 4;
+  const int odd2 = (lane >> 1) & 1, bit3 = (lane >> 3) & 1;
+  const int c0 = 8 * cbc + 2 * odd2, bcol = 8 * cbc + low2 + 4 * hi, arow = 8 * rb + low2 + 4 * hi;
+  const int r0 = 8 * rb + (lane & 1) + 4 * hi, r2 = r0 + 2;
+  const int q0 = blockIdx.x * BQ + warp * 16;
+  const int h = blockIdx.y, smp = blockIdx.z, D = heads * HD;
+  const float qs = (1.f / sqrtf(48.f)) * LOG2E;
+  auto vtOff = [](int dim, int key) { return dim * BK + ((((key >> 2) ^ ((dim >> 2) & 3)) << 2) | (key & 3)); };
+  auto cl = [](float v) { return clampHalf(v); };
+  uint32_t qma[12][2];
+  {
+    int row = q0 + arow;
+    if (row < T) {
+      const half* qp = qkvg + ((size_t)(smp * T + row) * 4 * D + h * HD);
+      const float* qb = qBias + h * HD;
+      #pragma unroll
+      for (int k4 = 0; k4 < 12; ++k4) {
+        int e = 4 * k4;
+        float2 q0v = __half22float2(__ldg(reinterpret_cast<const half2*>(qp + e)));
+        float2 q1v = __half22float2(__ldg(reinterpret_cast<const half2*>(qp + e + 2)));
+        float2 b0 = __ldg(reinterpret_cast<const float2*>(qb + e));
+        float2 b1 = __ldg(reinterpret_cast<const float2*>(qb + e + 2));
+        qma[k4][0] = pack2(cl((q0v.x + b0.x) * qs), cl((q0v.y + b0.y) * qs));
+        qma[k4][1] = pack2(cl((q1v.x + b1.x) * qs), cl((q1v.y + b1.y) * qs));
+      }
+    } else {
+      #pragma unroll
+      for (int k4 = 0; k4 < 12; ++k4) { qma[k4][0] = 0u; qma[k4][1] = 0u; }
+    }
+  }
+  float m0 = -INFINITY, m1 = -INFINITY, sOwn0 = 0.f, sOwn1 = 0.f;
+  float o8[3][8] = {};
+  for (int k0 = 0; k0 < T; k0 += BK) {
+    for (int idx = threadIdx.x; idx < BK * (HD / 8); idx += blockDim.x) {
+      int kj = idx / (HD / 8), c = (idx - kj * (HD / 8)) * 8;
+      int ka = k0 + kj;
+      bool live = (ka < T && __ldg(keyMask + ka) != 0);
+      const half* kv = qkvg + ((size_t)(smp * T + (live ? ka : 0)) * 4 * D + h * HD + c);
+      uint4 k4 = live ? __ldg(reinterpret_cast<const uint4*>(kv + D)) : make_uint4(0u, 0u, 0u, 0u);
+      *reinterpret_cast<uint4*>(Ks + kj * LD + c) = k4;
+      uint4 v4 = live ? __ldg(reinterpret_cast<const uint4*>(kv + 2 * D)) : make_uint4(0u, 0u, 0u, 0u);
+      const half* vh = reinterpret_cast<const half*>(&v4);
+      #pragma unroll
+      for (int j = 0; j < 8; ++j) Vt[vtOff(c + j, kj)] = vh[j];
+    }
+    __syncthreads();
+    if (q0 < T) {
+      const int row0 = q0 + r0, row2 = q0 + r2;
+      const float* bRow0 = (row0 < T) ? (bias + ((size_t)h * T + row0) * T) : nullptr;
+      const float* bRow2 = (row2 < T) ? (bias + ((size_t)h * T + row2) * T) : nullptr;
+      auto bv = [&](const float* br, int col, int keyBase) -> float {
+        return (br && keyBase + col < T) ? __ldg(br + keyBase + col) : 0.f;
+      };
+      #pragma unroll
+      for (int tb = 0; tb < 2; ++tb) {
+        const int keyBase = k0 + tb * 16;
+        if (keyBase >= T) break;
+        const int kl = tb * 16;
+        float d8[8] = {bv(bRow0, c0, keyBase) * LOG2E, bv(bRow0, c0 + 1, keyBase) * LOG2E,
+                       bv(bRow2, c0, keyBase) * LOG2E, bv(bRow2, c0 + 1, keyBase) * LOG2E,
+                       bv(bRow0, c0 + 4, keyBase) * LOG2E, bv(bRow0, c0 + 5, keyBase) * LOG2E,
+                       bv(bRow2, c0 + 4, keyBase) * LOG2E, bv(bRow2, c0 + 5, keyBase) * LOG2E};
+        #pragma unroll
+        for (int k4 = 0; k4 < 12; ++k4) {
+          uint2 bb = *reinterpret_cast<const uint2*>(Ks + (kl + bcol) * LD + 4 * k4);
+          mmaM8N8K4(d8, qma[k4][0], qma[k4][1], bb.x, bb.y);
+        }
+        const int key0 = keyBase + c0;
+        bool l0 = (key0 < T && __ldg(keyMask + key0) != 0);
+        bool l1 = (key0 + 1 < T && __ldg(keyMask + key0 + 1) != 0);
+        bool l4 = (key0 + 4 < T && __ldg(keyMask + key0 + 4) != 0);
+        bool l5 = (key0 + 5 < T && __ldg(keyMask + key0 + 5) != 0);
+        if (!l0) { d8[0] = -INFINITY; d8[2] = -INFINITY; }
+        if (!l1) { d8[1] = -INFINITY; d8[3] = -INFINITY; }
+        if (!l4) { d8[4] = -INFINITY; d8[6] = -INFINITY; }
+        if (!l5) { d8[5] = -INFINITY; d8[7] = -INFINITY; }
+        float t0 = fmaxf(fmaxf(d8[0], d8[1]), fmaxf(d8[4], d8[5]));
+        float t1 = fmaxf(fmaxf(d8[2], d8[3]), fmaxf(d8[6], d8[7]));
+        t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 8));
+        t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 8));
+        if (t0 > m0) {
+          float f = (m0 == -INFINITY) ? 0.f : exp2f(m0 - t0);
+          m0 = t0; sOwn0 *= f;
+          #pragma unroll
+          for (int dg = 0; dg < 3; ++dg) { o8[dg][0] *= f; o8[dg][1] *= f; o8[dg][4] *= f; o8[dg][5] *= f; }
+        }
+        if (t1 > m1) {
+          float f = (m1 == -INFINITY) ? 0.f : exp2f(m1 - t1);
+          m1 = t1; sOwn1 *= f;
+          #pragma unroll
+          for (int dg = 0; dg < 3; ++dg) { o8[dg][2] *= f; o8[dg][3] *= f; o8[dg][6] *= f; o8[dg][7] *= f; }
+        }
+        auto esafe = [](float v, float mx) { return v == -INFINITY ? 0.f : exp2f(v - mx); };
+        float p0 = esafe(d8[0], m0), p1 = esafe(d8[1], m0), p2 = esafe(d8[2], m1), p3 = esafe(d8[3], m1);
+        float p4 = esafe(d8[4], m0), p5 = esafe(d8[5], m0), p6 = esafe(d8[6], m1), p7 = esafe(d8[7], m1);
+        sOwn0 += (p0 + p1) + (p4 + p5); sOwn1 += (p2 + p3) + (p6 + p7);
+        uint32_t u0 = pack2(p0, p1), u1 = pack2(p2, p3), u2 = pack2(p4, p5), u3 = pack2(p6, p7);
+        uint32_t su0 = __shfl_xor_sync(~0u, u0, 2), su1 = __shfl_xor_sync(~0u, u1, 2);
+        uint32_t su2 = __shfl_xor_sync(~0u, u2, 2), su3 = __shfl_xor_sync(~0u, u3, 2);
+        uint32_t a0lo = odd2 ? su1 : u0, a0hi = odd2 ? u1 : su0;
+        uint32_t a1lo = odd2 ? su3 : u2, a1hi = odd2 ? u3 : su2;
+        uint32_t x0lo = __shfl_xor_sync(~0u, a0lo, 8), x0hi = __shfl_xor_sync(~0u, a0hi, 8);
+        uint32_t x1lo = __shfl_xor_sync(~0u, a1lo, 8), x1hi = __shfl_xor_sync(~0u, a1hi, 8);
+        uint32_t Aop[4][2] = {{bit3 ? x0lo : a0lo, bit3 ? x0hi : a0hi}, {bit3 ? x1lo : a1lo, bit3 ? x1hi : a1hi},
+                              {bit3 ? a0lo : x0lo, bit3 ? a0hi : x0hi}, {bit3 ? a1lo : x1lo, bit3 ? a1hi : x1hi}};
+        #pragma unroll
+        for (int kc = 0; kc < 4; ++kc) {
+          #pragma unroll
+          for (int dg = 0; dg < 3; ++dg) {
+            uint2 bb = *reinterpret_cast<const uint2*>(&Vt[vtOff(bcol + 16 * dg, kl + 4 * kc)]);
+            mmaM8N8K4(o8[dg], Aop[kc][0], Aop[kc][1], bb.x, bb.y);
+          }
+        }
+      }
+    }
+    __syncthreads();
+  }
+  if (q0 < T) {
+    sOwn0 += __shfl_xor_sync(~0u, sOwn0, 2); sOwn0 += __shfl_xor_sync(~0u, sOwn0, 8);
+    sOwn1 += __shfl_xor_sync(~0u, sOwn1, 2); sOwn1 += __shfl_xor_sync(~0u, sOwn1, 8);
+    float inv0 = !(sOwn0 <= 0.f) ? 1.f / sOwn0 : 0.f, inv1 = !(sOwn1 <= 0.f) ? 1.f / sOwn1 : 0.f;
+    const int row0 = q0 + r0, row2 = q0 + r2;
+    if (row0 < T) {
+      const half* gp0 = qkvg + ((size_t)(smp * T + row0) * 4 * D + 3 * D + h * HD);
+      half* op0 = out + ((size_t)(smp * T + row0) * D + h * HD);
+      #pragma unroll
+      for (int dg = 0; dg < 3; ++dg) {
+        int e = dg * 16 + c0;
+        float2 ga = __half22float2(__ldg(reinterpret_cast<const half2*>(gp0 + e)));
+        float2 gb = __half22float2(__ldg(reinterpret_cast<const half2*>(gp0 + e + 4)));
+        *reinterpret_cast<half2*>(op0 + e) = __floats2half2_rn(cl((o8[dg][0] * inv0) * fastSigm(ga.x)), cl((o8[dg][1] * inv0) * fastSigm(ga.y)));
+        *reinterpret_cast<half2*>(op0 + e + 4) = __floats2half2_rn(cl((o8[dg][4] * inv0) * fastSigm(gb.x)), cl((o8[dg][5] * inv0) * fastSigm(gb.y)));
+      }
+    }
+    if (row2 < T) {
+      const half* gp2 = qkvg + ((size_t)(smp * T + row2) * 4 * D + 3 * D + h * HD);
+      half* op2 = out + ((size_t)(smp * T + row2) * D + h * HD);
+      #pragma unroll
+      for (int dg = 0; dg < 3; ++dg) {
+        int e = dg * 16 + c0;
+        float2 ga = __half22float2(__ldg(reinterpret_cast<const half2*>(gp2 + e)));
+        float2 gb = __half22float2(__ldg(reinterpret_cast<const half2*>(gp2 + e + 4)));
+        *reinterpret_cast<half2*>(op2 + e) = __floats2half2_rn(cl((o8[dg][2] * inv1) * fastSigm(ga.x)), cl((o8[dg][3] * inv1) * fastSigm(ga.y)));
+        *reinterpret_cast<half2*>(op2 + e + 4) = __floats2half2_rn(cl((o8[dg][6] * inv1) * fastSigm(gb.x)), cl((o8[dg][7] * inv1) * fastSigm(gb.y)));
+      }
+    }
+  }
+#endif
+}
+#else
+;
+#endif
+
 // Fused token attention for HD == 48: 16 queries per block (64 threads, 4 threads per query owning 12 channels = 3 float4s),
 // shared-memory key/value tiles of BK = 32 keys, chunked online softmax across key tiles, and fused sigm(g) gating + TY output.
 template <class TY = float>
@@ -856,8 +1178,13 @@ inline void condLayerHalf(const CondLayer& L, float* x, int R, int D, const floa
                                  perSample, L.heads, S, ccOf(), STREAM)) {
     } else
 #endif
-    windowAttentionMMAK<<<dim3(R / WQ, L.heads), 64, 0, STREAM>>>(qkvg, lw(L, a + "proj_q_bias"), bias,
-                                                                  Idev("atom_pad_mask"), hh, perSample, L.heads);
+    if (m8Runnable()) {
+      windowAttentionMMAKM8<<<dim3(R / WQ, L.heads), 64, 0, STREAM>>>(qkvg, lw(L, a + "proj_q_bias"), bias,
+                                                                    Idev("atom_pad_mask"), hh, perSample, L.heads);
+    } else {
+      windowAttentionMMAK<<<dim3(R / WQ, L.heads), 64, 0, STREAM>>>(qkvg, lw(L, a + "proj_q_bias"), bias,
+                                                                    Idev("atom_pad_mask"), hh, perSample, L.heads);
+    }
   }
 #if LF_BE2_ATTN_SM80
   else if (ccOf() >= 80 && ccOf() < 89 && D == L.heads * 48 && perSample > 0 && (R % perSample) == 0 &&
@@ -871,13 +1198,23 @@ inline void condLayerHalf(const CondLayer& L, float* x, int R, int D, const floa
     // Require two pairs of nonempty 32-query tiles per SM even on a 148-SM card.
     if ((size_t)(grid.x / 2) * grid.y * grid.z >= 2 * 148) {
       grid.x = (grid.x + 1) / 2;
-      tokenAttention48MMAK<64><<<grid, 128, 0, STREAM>>>(qkvg, lw(L, a + "proj_q_bias"), bias,
-                                                        Idev("token_pad_mask"), hh, perSample, L.heads);
+      if (m8Runnable()) {
+        tokenAttention48MMAKM8<64><<<grid, 128, 0, STREAM>>>(qkvg, lw(L, a + "proj_q_bias"), bias,
+                                                             Idev("token_pad_mask"), hh, perSample, L.heads);
+      } else {
+        tokenAttention48MMAK<64><<<grid, 128, 0, STREAM>>>(qkvg, lw(L, a + "proj_q_bias"), bias,
+                                                           Idev("token_pad_mask"), hh, perSample, L.heads);
+      }
     } else
 #endif
     {
-      tokenAttention48MMAK<32><<<grid, 64, 0, STREAM>>>(qkvg, lw(L, a + "proj_q_bias"), bias,
-                                                       Idev("token_pad_mask"), hh, perSample, L.heads);
+      if (m8Runnable()) {
+        tokenAttention48MMAKM8<32><<<grid, 64, 0, STREAM>>>(qkvg, lw(L, a + "proj_q_bias"), bias,
+                                                            Idev("token_pad_mask"), hh, perSample, L.heads);
+      } else {
+        tokenAttention48MMAK<32><<<grid, 64, 0, STREAM>>>(qkvg, lw(L, a + "proj_q_bias"), bias,
+                                                          Idev("token_pad_mask"), hh, perSample, L.heads);
+      }
     }
   }
   float* h = scratch<float>("be2.cl.h", (size_t)R * D);

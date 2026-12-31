@@ -33,6 +33,8 @@ template __global__ void be2::toHalfRowsK<__nv_bfloat16>(float const*, __nv_bflo
 template __global__ void be2::tokenAttention48K<float>(float const*, float const*, float const*, int const*, float*, int, int);
 template __global__ void be2::tokenAttention48MMAK<32>(__half const*, float const*, float const*, int const*, __half*, int, int);
 template __global__ void be2::tokenAttention48MMAK<64>(__half const*, float const*, float const*, int const*, __half*, int, int);
+template __global__ void be2::tokenAttention48MMAKM8<32>(__half const*, float const*, float const*, int const*, __half*, int, int);
+template __global__ void be2::tokenAttention48MMAKM8<64>(__half const*, float const*, float const*, int const*, __half*, int, int);
 template __global__ void be2::windowAttention4K<32, float>(float const*, float const*, float const*, int const*, float*, int, int);
 template __global__ void centerNormHK<__half>(float const*, __half*, unsigned long, int, float const*, float const*, int, int);
 template __global__ void centerNormHK<float>(float const*, float*, unsigned long, int, float const*, float const*, int, int);
