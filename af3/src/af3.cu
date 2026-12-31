@@ -1917,7 +1917,8 @@ static int foldMain(int argc, char** argv) {
       double c = distogramChange(t, pass);
       changes.push_back(c);
       size_t k = changes.size();
-      if (k < 3 || changes[k - 1] >= recycleTolerance || changes[k - 2] >= recycleTolerance) return false;
+      if (!std::isfinite(c) || k < 3 || !std::isfinite(changes[k - 1]) || !std::isfinite(changes[k - 2]) ||
+          changes[k - 1] >= recycleTolerance || changes[k - 2] >= recycleTolerance) return false;
       printf("trunk: converged at %.2f A after %d passes\n", changes[k - 1], pass + 1);
       passesRun = pass + 1;
       return true;

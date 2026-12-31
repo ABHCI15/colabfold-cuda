@@ -5647,45 +5647,87 @@ __global__ void contactProbsK(const float* logits, const int* contactBins, const
 // --recycle-tolerance: the RMS change of the distance each pair's distogram predicts, the page's criterion
 // (shared/af3/feature-convergence.js, expectedDistances and distanceChange): the expectation over the bin centres - the
 // open first and last bins at their breaks - written over `prev`, the squared change summed into acc
-__global__ void distogramChangeK(const float* logits, float* prev, double* acc, size_t pairs, int bins, bool first)
+__global__ void distogramChangeK(const float* logits, float* prev, double* acc, unsigned long long* nonFinite,
+                                 size_t pairs, int bins, bool first)
 #if LF_OWN(0)
 {
   size_t ij = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   float sq = 0.f;
+  bool bad = false;
   if (ij < pairs) {
-    const float* l = logits + ij * bins;
+    const float* l = logits + ij * (size_t)bins;
     const bool dde = bins == 96;   // OpenDDE (v1 and v2): 96 bins over [2.25, 25.75] A
     const float fb = dde ? 2.25f : 2.3125f, lb = dde ? 25.75f : 21.6875f;
     float mx = -INFINITY;
-    for (int b = 0; b < bins; ++b) mx = fmaxf(mx, l[b]);
-    float total = 0.f, weighted = 0.f;
     for (int b = 0; b < bins; ++b) {
-      float centre = b == 0 ? fb : b == bins - 1 ? lb : fb + (lb - fb) * (b - 0.5f) / (bins - 2);
-      float p = expf(l[b] - mx); total += p; weighted += p * centre;
+      float v = l[b];
+      if (!isfinite(v)) bad = true;
+      else mx = fmaxf(mx, v);
     }
-    float d = total > 0.f ? weighted / total : 0.f;
-    if (!first) { float dd = d - prev[ij]; sq = dd * dd; }
+    float d = NAN;
+    if (!bad && isfinite(mx)) {
+      float total = 0.f, weighted = 0.f;
+      for (int b = 0; b < bins; ++b) {
+        float centre = b == 0 ? fb : b == bins - 1 ? lb : fb + (lb - fb) * (b - 0.5f) / (bins - 2);
+        float p = expf(l[b] - mx);
+        if (!isfinite(p)) { bad = true; break; }
+        total += p; weighted += p * centre;
+      }
+      if (!bad && isfinite(total) && total > 0.f && isfinite(weighted)) {
+        float q = weighted / total;
+        if (isfinite(q)) d = q;
+        else bad = true;
+      } else {
+        bad = true;
+      }
+    } else {
+      bad = true;
+    }
+    if (!first) {
+      float pv = prev[ij];
+      if (!isfinite(pv) || bad) {
+        bad = true;
+      } else {
+        float dd = d - pv;
+        float dd2 = dd * dd;
+        if (isfinite(dd2)) sq = dd2;
+        else bad = true;
+      }
+    }
     prev[ij] = d;
   }
+  const unsigned int badMask = __ballot_sync(~0u, bad);
+  if ((threadIdx.x & 31) == 0 && badMask) atomicAdd(nonFinite, (unsigned long long)__popc(badMask));
   for (int o = 16; o; o >>= 1) sq += __shfl_xor_sync(~0u, sq, o);
   if ((threadIdx.x & 31) == 0 && sq > 0.f) atomicAdd(acc, (double)sq);
 }
 #else
 ;
 #endif
-// this pass's change in angstroms (pass 0: none, -1), the pair's distogram computed again
+// this pass's change in angstroms (pass 0: none, -1; INFINITY on non-finite or invalid geometry)
 inline double distogramChange(Trunk& t, int pass) {
   int bins = (int)M.meta("trunk.distogram.bins");
-  size_t pairs = (size_t)t.n * t.n;
-  float* logits = scratch<float>("disto.logits", pairs * bins);
+  if (t.n <= 0 || bins <= 2) return INFINITY;
+  if ((size_t)t.n > SIZE_MAX / (size_t)t.n) return INFINITY;
+  size_t pairs = (size_t)t.n * (size_t)t.n;
+  if (pairs == 0 || pairs > SIZE_MAX / (size_t)bins) return INFINITY;
+  float* logits = scratch<float>("disto.logits", pairs * (size_t)bins);
   distogram(t, logits);
   float* prev = scratch<float>("disto.expected", pairs);
   double* acc = scratch<double>("disto.change", 1);
+  unsigned long long* nonFinite = scratch<unsigned long long>("disto.nonfinite", 1);
   CK(cudaMemsetAsync(acc, 0, sizeof(double), STREAM));
-  distogramChangeK<<<blocks(pairs), 256, 0, STREAM>>>(logits, prev, acc, pairs, bins, pass == 0);
-  double sum; CK(cudaMemcpyAsync(&sum, acc, sizeof(double), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaMemsetAsync(nonFinite, 0, sizeof(unsigned long long), STREAM));
+  distogramChangeK<<<blocks(pairs), 256, 0, STREAM>>>(logits, prev, acc, nonFinite, pairs, bins, pass == 0);
+  double sum = 0.0;
+  unsigned long long badPairs = 0ull;
+  CK(cudaMemcpyAsync(&sum, acc, sizeof(double), cudaMemcpyDeviceToHost, STREAM));
+  CK(cudaMemcpyAsync(&badPairs, nonFinite, sizeof(unsigned long long), cudaMemcpyDeviceToHost, STREAM));
   CK(cudaStreamSynchronize(STREAM));
-  return pass == 0 ? -1 : std::sqrt(sum / pairs);
+  if (badPairs != 0ull || !std::isfinite(sum) || sum < 0.0) return INFINITY;
+  if (pass == 0) return -1.0;
+  const double rms = std::sqrt(sum / (double)pairs);
+  return std::isfinite(rms) ? rms : INFINITY;
 }
 // 🔴 THE CONTACT THRESHOLDS, CUT AGAINST THIS MODEL'S OWN DISTOGRAM. The exporter sends each token's contact
 // class (shared/af3/featurise/contact-classes.js) and the bins are counted here, by the page's rule
