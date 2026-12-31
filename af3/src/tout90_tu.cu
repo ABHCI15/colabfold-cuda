@@ -179,7 +179,7 @@ static void launchToutGinImpl(bool k8q8, bool tgHacc, int lm, bool k136, bool go
     if (qkvE8 && lm == 3 && goE8) {
 #if LF_TOUTGIN_HSUM
       // (the gate's factor as a normal f16 number)
-      if (pm == 2 && 32.f * p.e8hg >= 6.2e-5f) {
+      if ((!LF_AF2_TIN_PROD8 || tgHacc) && pm == 2 && 32.f * p.e8hg >= 6.2e-5f) {
         if (prodE8 && useR3) { static LF_TLS bool a = false; goQ3(toutHotK<FTG<true, true, 3, true, 2, false, true, true, false, true, 3, true, false, SEER>>(), a, "tout90::toutGin90K8<3,P2,QE8,PE8,R3,GH>"); }
         else if (prodE8)     { static LF_TLS bool a = false; goQ(toutHotK<FTG<true, true, 3, true, 2, false, true, true, false, true, 2, true, false, SEER>>(), a, "tout90::toutGin90K8<3,P2,QE8,PE8,GH>"); }
         else                 { static LF_TLS bool a = false; goQ(toutHotK<FTG<true, true, 3, true, 2, false, true, true, false, false, 2, true, false, SEER>>(), a, "tout90::toutGin90K8<3,P2,QE8,GH>"); }

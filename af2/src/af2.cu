@@ -35,6 +35,9 @@
 #ifndef LF_AF2_MULTI_VSMOOTH
 #define LF_AF2_MULTI_VSMOOTH 0 // opt-in V-Smooth (deferVBias + V8T=2) for AF2 Multimer dense --fp8 (8a0/8a2)
 #endif
+#ifndef LF_AF2_TIN_PROD8
+#define LF_AF2_TIN_PROD8 0     // (build.sh af2 --define=LF_AF2_TIN_PROD8=1: opt in to FP32-accum dynamic-QKV8 3-WG toutGin90K8 + pass-0 E4M3 incoming prod at L>528)
+#endif
 #ifndef LF_AF2_SP
 #define LF_AF2_SP 0
 #endif
@@ -917,8 +920,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       checkOracle("embed msa", t.msa, (size_t)t.N * L * 256, "o/embed/msa");
       checkOracle("embed pair", t.pair, pairs * 128, "o/embed/pair");
     }
-#if LF_AF2_TOUT_TIN8_E8
-    const bool allowProd8 = LF_AF2_TOUT_TIN8 && !warm && !check && !dropout.enabled && hopperKernels() && fp8TriHopper() &&
+#if LF_AF2_TOUT_TIN8_E8 || LF_AF2_TIN_PROD8
+    const bool allowProd8 = ((LF_AF2_TOUT_TIN8_E8 && LF_AF2_TOUT_TIN8) || (LF_AF2_TIN_PROD8 && LF_AF2_PAIR_FUSE)) &&
+                            !warm && !check && !dropout.enabled && hopperKernels() && fp8TriHopper() &&
                             approxAllowed(2) && lfmath::allowApprox() && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
                             !AF2_TIGHT && AF2_P16;
     af2_prod8::STATE.beginPass(pass, allowProd8, L);
@@ -975,7 +979,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       MSA16 = false; t.msa16 = nullptr;
     }
     // a bf16 pair converted once into the recycled pair, which every reader after the stacks takes
-#if LF_AF2_TOUT_TIN8_E8
+#if LF_AF2_TOUT_TIN8_E8 || LF_AF2_TIN_PROD8
     af2_prod8::STATE.end();
 #endif
     if (AF2_P16) pairBf16ToF32K<<<blocks((pairs * 128 + 3) / 4), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(t.pair), prevPair, pairs * 128);
@@ -1953,6 +1957,8 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_AF2_TOUT_TIN8_E8
         tout90::FUSE_TIN8 = {};
+#endif
+#if LF_AF2_TOUT_TIN8_E8 || LF_AF2_TIN_PROD8
         af2_prod8::STATE.end();
 #endif
 #if LF_AF2_PAIRFUSE80
