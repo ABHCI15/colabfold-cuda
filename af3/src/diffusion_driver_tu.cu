@@ -3,6 +3,12 @@
 // Also included by kshard1..7_tu.cu (kshard1..6 with LF_DIFF_OWNER=0; kshard7 with LF_DIFF_OWNER=1).
 #if !defined(LF_KSHARD) && defined(__CUDA_ARCH__)
 // Empty device pass: every kernel launched here belongs to kshard1..7.
+#elif LF_KSHARD_EXPLICIT && defined(LF_KSHARD) && LF_KSHARD >= 1 && LF_KSHARD <= 6
+// Only part 1 has an explicit form from diffusion.cuh outside part 7.
+// tokw8.cuh's part-1 guard is inside LF_TOKW8_TU (a separate file).
+#if LF_KSHARD == 1
+#include "pairmega90.cuh"
+#endif
 #else
 #ifndef LF_KSHARD
 #define LF_KSHARD -1

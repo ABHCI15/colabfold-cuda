@@ -45,6 +45,9 @@
 #endif
 #include "trim16_mode.h"
 #include "atom.cuh"
+// A part with an explicit list needs no launches from foldMain. Parts 1-5
+// already have their kernels after atom.cuh. Part 6 owns the remaining heads.
+#if !LF_KSHARD_EXPLICIT || LF_KSHARD == 0 || LF_KSHARD == 6
 #include "diffusion_driver.h"
 #include "difflse16.h"
 #include "frames.cuh"
@@ -56,6 +59,8 @@
 #include "confidence.cuh"
 #include "affinity.cuh"
 #include "structural.cuh"
+#endif
+#if !LF_KSHARD_EXPLICIT || LF_KSHARD == 0
 #include "../../cpp/featurise/af3_weights.h"   // the weight walk: the bundle read as published, no map
 #include "profile.cuh"
 #include "ofold_driver.h"
@@ -4460,4 +4465,5 @@ int main(int argc, char** argv) {
   return foldMain(argc, argv);
 }
 #endif
+#endif  // driver and parts compiled without explicit lists
 #endif  // (the device pass of the driver)
