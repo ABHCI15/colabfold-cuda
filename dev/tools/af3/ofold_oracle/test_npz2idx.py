@@ -234,6 +234,155 @@ class Npz2IdxTests(unittest.TestCase):
                     else:
                         self.assertEqual(list(out.iterdir()), [])
 
+    def _unbatched_arrays(self, T=2, A=3, S=2):
+        return {
+            "token_mask": np.ones((T,), dtype=np.bool_),
+            "residue_index": np.arange(T, dtype=np.int64),
+            "chain_index": np.zeros((T,), dtype=np.int32),
+            "entity_index": np.zeros((T,), dtype=np.int32),
+            "symmetry_index": np.zeros((T,), dtype=np.int32),
+            "token_index": np.arange(T, dtype=np.int32),
+            "atom_features": np.ones((A, 4), dtype=np.float32),
+            "atom_to_token": np.zeros((A,), dtype=np.int32),
+            "atom_mask": np.ones((A,), dtype=np.bool_),
+            "reference_positions": np.zeros((A, 3), dtype=np.float32),
+            "reference_space_id": np.zeros((A,), dtype=np.int32),
+            "atom_token_index": np.zeros((A,), dtype=np.int32),
+            "token_representative_atom_index": np.zeros((T,), dtype=np.int32),
+            "frame_atom_index": np.zeros((T, 3), dtype=np.int32),
+            "frame_mask": np.ones((T,), dtype=np.bool_),
+            "token_features": np.ones((T, 5), dtype=np.float32),
+            "reference_mask": np.ones((A,), dtype=np.bool_),
+            "reference_charges": np.zeros((A,), dtype=np.float32),
+            "token_bonds": np.zeros((T, T), dtype=np.int32),
+            "msa_tokens": np.zeros((S, T), dtype=np.int32),
+            "msa_deletion_counts": np.zeros((S, T), dtype=np.float32),
+            "atom_is_polymer": np.ones((A,), dtype=np.bool_),
+        }
+
+    def _parse_idx(self, idx_path):
+        entries, metas = {}, {}
+        for line in idx_path.read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if parts[0] == "m":
+                metas[parts[1]] = parts[2]
+            else:
+                entries[parts[1]] = (parts[0], int(parts[2]), int(parts[3]))
+        return entries, metas
+
+    def test_unbatched_single_msa_preserves_msa_rows(self):
+        mod = _load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "in.npz"
+            out = Path(tmp) / "out"
+            _write_npz(src, self._unbatched_arrays(T=3, A=4, S=1))
+
+            T, A = mod.convert(src, out)
+            self.assertEqual((T, A), (3, 4))
+            entries, metas = self._parse_idx(out / "model.idx")
+            self.assertEqual(metas["ofold.tokens"], "3")
+            self.assertEqual(metas["ofold.atoms"], "4")
+            self.assertEqual(metas["ofold.msaRows"], "1")
+            self.assertEqual(entries["ofold.msa_tokens"][2], 3)
+            self.assertEqual(entries["ofold.msa_deletion_counts"][2], 3)
+
+    def test_unbatched_single_template_and_unknown_template_key(self):
+        mod = _load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "in.npz"
+            out = Path(tmp) / "out"
+            T, NT = 3, 1
+            arrs = self._unbatched_arrays(T=T, A=4, S=2)
+            arrs["template/residue_type_ids"] = np.ones((NT, T), dtype=np.int32)
+            arrs["template/pseudo_beta_mask"] = np.ones((NT, T, T), dtype=np.float32)
+            arrs["template/backbone_frame_mask"] = np.ones((NT, T, T), dtype=np.float32)
+            arrs["template/distogram"] = np.zeros((NT, T, T, 39), dtype=np.float32)
+            arrs["template/unit_vector"] = np.zeros((NT, T, T, 3), dtype=np.float32)
+            arrs["template/custom"] = np.arange(T, dtype=np.int32).reshape(NT, T)
+            _write_npz(src, arrs)
+
+            mod.convert(src, out)
+            entries, metas = self._parse_idx(out / "model.idx")
+            self.assertEqual(metas["ofold.templateSlots"], "1")
+            self.assertEqual(entries["ofold.template.residue_type_ids"][2], NT * T)
+            self.assertEqual(entries["ofold.template.pseudo_beta_mask"][2], NT * T * T)
+            self.assertEqual(entries["ofold.template.backbone_frame_mask"][2], NT * T * T)
+            self.assertEqual(entries["ofold.template.distogram"][2], NT * T * T * 39)
+            self.assertEqual(entries["ofold.template.unit_vector"][2], NT * T * T * 3)
+            self.assertEqual(entries["ofold.template.custom"][2], NT * T)
+
+            # Batched unknown template/* key must strip leading batch=1 and reject batch>1.
+            b_src = Path(tmp) / "batched.npz"
+            b_out = Path(tmp) / "batched_out"
+            b_arrs = _base_arrays()
+            b_arrs["template/residue_type_ids"] = np.ones((1, 1, 2), dtype=np.int32)
+            b_arrs["template/custom"] = np.zeros((1, 1, 2), dtype=np.int32)
+            _write_npz(b_src, b_arrs)
+            mod.convert(b_src, b_out)
+            b_entries, b_metas = self._parse_idx(b_out / "model.idx")
+            self.assertEqual(b_metas["ofold.templateSlots"], "1")
+            self.assertEqual(b_entries["ofold.template.custom"][2], 2)
+
+            b_arrs["template/custom"] = np.zeros((2, 1, 2), dtype=np.int32)
+            _write_npz(b_src, b_arrs)
+            with self.assertRaises(ValueError):
+                mod.convert(b_src, Path(tmp) / "batched_bad")
+
+    def test_unbatched_single_token_preserves_rank(self):
+        mod = _load_module()
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "in.npz"
+            out = Path(tmp) / "out"
+            _write_npz(src, self._unbatched_arrays(T=1, A=1, S=1))
+
+            T, A = mod.convert(src, out)
+            self.assertEqual((T, A), (1, 1))
+            entries, metas = self._parse_idx(out / "model.idx")
+            self.assertEqual(metas["ofold.tokens"], "1")
+            self.assertEqual(metas["ofold.atoms"], "1")
+            self.assertEqual(metas["ofold.msaRows"], "1")
+            self.assertEqual(entries["ofold.token_mask"][2], 1)
+
+    def test_rejects_batch_gt_one_and_bad_rank(self):
+        mod = _load_module()
+        cases = []
+        a1 = _base_arrays()
+        a1["token_mask"] = np.ones((2, 2), dtype=np.bool_)
+        cases.append(("batch2_token_mask", a1))
+
+        a2 = _base_arrays()
+        a2["msa_tokens"] = np.zeros((2, 2, 2), dtype=np.int32)
+        cases.append(("batch2_msa_tokens", a2))
+
+        a3 = _base_arrays()
+        a3["template/residue_type_ids"] = np.ones((2, 1, 2), dtype=np.int32)
+        cases.append(("batch2_template", a3))
+
+        a4 = _base_arrays()
+        a4["token_mask"] = np.ones((1, 1, 2), dtype=np.bool_)
+        cases.append(("rank3_token_mask", a4))
+
+        a5 = _base_arrays()
+        a5["token_mask"] = np.array(True, dtype=np.bool_)
+        cases.append(("rank0_token_mask", a5))
+
+        for label, arrs in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    src = Path(tmp) / "in.npz"
+                    out = Path(tmp) / "out"
+                    out.mkdir()
+                    orig_bin = b"KEEPBIN!"
+                    orig_idx = "m sentinel 1\n"
+                    (out / "model.bin").write_bytes(orig_bin)
+                    (out / "model.idx").write_text(orig_idx, encoding="utf-8", newline="\n")
+                    _write_npz(src, arrs)
+
+                    with self.assertRaises(ValueError):
+                        mod.convert(src, out)
+                    self.assertEqual((out / "model.bin").read_bytes(), orig_bin)
+                    self.assertEqual((out / "model.idx").read_text(encoding="utf-8"), orig_idx)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,9 +18,48 @@ FIELDS = ['token_mask', 'residue_index', 'chain_index', 'entity_index', 'symmetr
 INT32_MIN = -(1 << 31)
 INT32_MAX = (1 << 31) - 1
 
+EXPECTED_NDIM = {
+    'token_mask': 1,
+    'residue_index': 1,
+    'chain_index': 1,
+    'entity_index': 1,
+    'symmetry_index': 1,
+    'token_index': 1,
+    'atom_features': 2,
+    'atom_to_token': 1,
+    'atom_mask': 1,
+    'reference_positions': 2,
+    'reference_space_id': 1,
+    'atom_token_index': 1,
+    'token_representative_atom_index': 1,
+    'frame_atom_index': 2,
+    'frame_mask': 1,
+    'token_features': 2,
+    'reference_mask': 1,
+    'reference_charges': 1,
+    'token_bonds': 2,
+    'msa_tokens': 2,
+    'msa_deletion_counts': 2,
+    'atom_is_polymer': 1,
+    'template/residue_type_ids': 2,
+    'template/pseudo_beta_mask': 3,
+    'template/backbone_frame_mask': 3,
+    'template/distogram': 4,
+    'template/unit_vector': 4,
+}
 
-def un(v):
-    return v[0] if v.ndim and v.shape[0] == 1 else v
+
+def un(v, expected_ndim=None, name='array'):
+    v = np.asarray(v)
+    if expected_ndim is None:
+        return v[0] if v.ndim and v.shape[0] == 1 else v
+    if v.ndim == expected_ndim:
+        return v
+    if v.ndim == expected_ndim + 1:
+        if v.shape[0] != 1:
+            raise ValueError(f'{name}: expected batch size 1, got shape {v.shape}')
+        return v[0]
+    raise ValueError(f'{name}: expected {expected_ndim}D or batched {expected_ndim + 1}D array, got shape {v.shape}')
 
 
 def convert(src, out):
@@ -66,21 +105,37 @@ def convert(src, out):
                 off += flat.size
                 return a
 
-            T = un(d['token_mask']).shape[0]
-            A = un(d['atom_mask']).shape[0]
+            token_mask = un(d['token_mask'], EXPECTED_NDIM['token_mask'], 'token_mask')
+            batched = np.asarray(d['token_mask']).ndim == 2
+            T = token_mask.shape[0]
+            A = un(d['atom_mask'], EXPECTED_NDIM['atom_mask'], 'atom_mask').shape[0]
             idx.append('m ofold 1')
             idx.append(f'm ofold.tokens {T}')
             idx.append(f'm ofold.atoms {A}')
-            idx.append(f"m ofold.msaRows {un(d['msa_tokens']).shape[0]}")
-            idx.append(f"m ofold.atomFeatureWidth {un(d['atom_features']).shape[-1]}")
-            idx.append(f"m ofold.tokenFeatureWidth {un(d['token_features']).shape[-1]}")
+            idx.append(f"m ofold.msaRows {un(d['msa_tokens'], EXPECTED_NDIM['msa_tokens'], 'msa_tokens').shape[0]}")
+            idx.append(f"m ofold.atomFeatureWidth {un(d['atom_features'], EXPECTED_NDIM['atom_features'], 'atom_features').shape[-1]}")
+            idx.append(f"m ofold.tokenFeatureWidth {un(d['token_features'], EXPECTED_NDIM['token_features'], 'token_features').shape[-1]}")
             idx.append('m ofold.seed 1')
             for k in FIELDS:
-                put('ofold.' + k, un(d[k]))
+                put('ofold.' + k, un(d[k], EXPECTED_NDIM[k], k))
             if tk:
-                idx.append(f"m ofold.templateSlots {un(d['template/residue_type_ids']).shape[0]}")
+                tmpl_rt = un(
+                    d['template/residue_type_ids'],
+                    EXPECTED_NDIM['template/residue_type_ids'],
+                    'template/residue_type_ids',
+                )
+                idx.append(f"m ofold.templateSlots {tmpl_rt.shape[0]}")
                 for k in tk:
-                    put('ofold.template.' + k.split('/', 1)[1], un(d[k]))
+                    if k in EXPECTED_NDIM:
+                        tv = un(d[k], EXPECTED_NDIM[k], k)
+                    elif batched:
+                        arr = np.asarray(d[k])
+                        if arr.ndim == 0 or arr.shape[0] != 1:
+                            raise ValueError(f'{k}: expected batch size 1, got shape {arr.shape}')
+                        tv = arr[0]
+                    else:
+                        tv = np.asarray(d[k])
+                    put('ofold.template.' + k.split('/', 1)[1], tv)
             for k, v in d.items():
                 if k in FIELDS or k.startswith('template/') or k == 'atom_index':
                     continue
