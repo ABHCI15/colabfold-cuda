@@ -1,12 +1,16 @@
-// Standalone 0-ULP differential parity (all 4 IEEE rounding modes), edge-case stress,
+// Standalone differential parity (all 4 IEEE rounding modes), edge-case stress,
 // and warm benchmark test for SoA + runtime SIMD LDDT/diffusion/pLDDT grids in grad/of3loss.h.
 //
 // Build & run:
 //   g++ -std=c++20 -O3 -pthread -Wall -Wextra -Igrad grad/of3loss_lddt_grid_perf_parity_test.cpp -o /tmp/of3_lddt_grid_test
-//   /tmp/of3_lddt_grid_test                      # self-contained 0-ULP parity vs scalar oracle across all 4 rounding modes
+//   /tmp/of3_lddt_grid_test                      # parity vs scalar oracle across all 4 rounding modes
 //   /tmp/of3_lddt_grid_test --ref-digest <hex>   # fail non-zero if FNV-1a bit-pattern digest differs
 //   /tmp/of3_lddt_grid_test --dump <path>        # write raw uint64 bit patterns for unpatched vs patched binary comparison
 //   /tmp/of3_lddt_grid_test --bench              # warm benchmark at crop=384 (3,072 atoms) and crop=768 (6,144 atoms)
+// To compare against a checkout preceding #2046, copy only this file next
+// to its grad/of3loss.h. Add -DOF3_GRID_TEST_PARENT=1 to that build only.
+// Use -ffp-contract=off in both builds for a strict scalar baseline.
+// The candidate additionally checks its FMA detector in each rounding mode.
 #include "of3loss.h"
 
 #include <algorithm>
@@ -306,7 +310,16 @@ uint64_t verifyCase(const TestCase& tc, bool checkOracle, bool isFallbackCase, D
   // Under -mfma with -ffp-contract=fast, GCC can contract the untouched M<64 scalar fallback
   // differently from refDiffusionLoss by 1-2 ULPs (identical on unpatched baseline); grid cases
   // and --dump/--ref-digest cross-binary comparisons remain strictly 0-ULP in all build flags.
+#if defined(OF3_GRID_TEST_PARENT) && OF3_GRID_TEST_PARENT
+  (void)isFallbackCase;
+  const bool strictFallbackOracle = true;
+#else
   const bool strictFallbackOracle = !(isFallbackCase && of3::detail::distSq3UsesFma());
+#endif
+  auto matches = [&](double ref, double got) {
+    return sameBits(ref, got) || (!strictFallbackOracle && std::isfinite(ref) &&
+                                std::isfinite(got) && std::fabs(ref - got) <= 1e-13);
+  };
 
   for (bool rf3 : {false, true}) {
     of3::DiffusionWeights W{};
@@ -322,19 +335,18 @@ uint64_t verifyCase(const TestCase& tc, bool checkOracle, bool isFallbackCase, D
     dig.addVec(dxOpt);
     if (checkOracle) {
       const of3::Diffusion dRef = refDiffusionLoss(tc.L, tc.x, tc.xt, tc.gm, 1.3, W, &dxRef, 0.75, lossAtomPtr);
-      if (!sameBits(dRef.mse, dOpt.mse) || !sameBits(dRef.bond, dOpt.bond) ||
-          !sameBits(dRef.lddt, dOpt.lddt) || !sameBits(dRef.total, dOpt.total)) {
-        if (strictFallbackOracle || std::fabs(dRef.total - dOpt.total) > 1e-13) {
-          ++diffs;
-          std::fprintf(stderr, "DIFF diffusionLoss(%s, rf3=%d) scalar: ref=%.17g opt=%.17g\n",
-                       tc.name.c_str(), (int)rf3, dRef.lddt, dOpt.lddt);
-        }
+      // A matching total cannot compensate for different components.
+      if (!matches(dRef.mse, dOpt.mse) || !matches(dRef.bond, dOpt.bond) ||
+          !matches(dRef.lddt, dOpt.lddt) || !matches(dRef.total, dOpt.total)) {
+        ++diffs;
+        std::fprintf(stderr, "DIFF diffusionLoss(%s, rf3=%d) scalar: ref=%.17g opt=%.17g\n",
+                     tc.name.c_str(), (int)rf3, dRef.total, dOpt.total);
       }
       for (size_t i = 0; i < dxOpt.size(); ++i) {
         if (!sameBits(dxRef[i], dxOpt[i])) {
           const uint64_t aBits = bitsOf(dxRef[i]), bBits = bitsOf(dxOpt[i]);
           const uint64_t ulp = aBits > bBits ? (aBits - bBits) : (bBits - aBits);
-          if (strictFallbackOracle || ulp > 4u) {
+          if (strictFallbackOracle || !std::isfinite(dxRef[i]) || !std::isfinite(dxOpt[i]) || ulp > 4u) {
             if (diffs < 10) {
               std::fprintf(stderr, "DIFF diffusionLoss(%s, rf3=%d) dx[%zu]: ref=%.17g opt=%.17g\n",
                            tc.name.c_str(), (int)rf3, i, dxRef[i], dxOpt[i]);
@@ -508,6 +520,12 @@ int main(int argc, char** argv) {
       return 1;
     }
     uint64_t modeDiffs = 0;
+#if !defined(OF3_GRID_TEST_PARENT) || !OF3_GRID_TEST_PARENT
+    if (of3::detail::probeDistSq3UsesFma() != of3::detail::distSq3UsesFma()) {
+      std::fprintf(stderr, "DIFF FMA detection in %s disagrees with cached result\n", modeNames[mi]);
+      ++modeDiffs;
+    }
+#endif
     for (size_t ci = 0; ci < oracleCases.size(); ++ci) {
       modeDiffs += verifyCase(oracleCases[ci], true, ci == 0, dig);
     }
