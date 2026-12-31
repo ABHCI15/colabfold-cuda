@@ -72,6 +72,15 @@ inline const half* lookupPacked(const std::string& pre, int C) {
   return (cit != s.entries.end()) ? cit->second : nullptr;
 }
 
+inline bool rangesOverlap(const void* a, size_t aBytes, const void* b, size_t bBytes) {
+  if (!a || !b || aBytes == 0 || bBytes == 0) return false;
+  const uintptr_t a0 = reinterpret_cast<uintptr_t>(a);
+  const uintptr_t b0 = reinterpret_cast<uintptr_t>(b);
+  const uintptr_t a1 = (a0 <= UINTPTR_MAX - aBytes) ? (a0 + aBytes) : UINTPTR_MAX;
+  const uintptr_t b1 = (b0 <= UINTPTR_MAX - bBytes) ? (b0 + bBytes) : UINTPTR_MAX;
+  return a0 < b1 && b0 < a1;
+}
+
 // Pre-packs all eligible wide C in {384, 448, 512} triangle blocks into one contiguous heldPool() slab
 // outside CUDA graph capture. Called at load time in af3.cu, after FORGET_HOOKS, and per input.
 inline void prepareModel(bool forceRescan = false) {
@@ -101,7 +110,6 @@ inline void prepareModel(bool forceRescan = false) {
 
   for (const auto& kv : M.index) {
     const std::string& projName = kv.first;
-    if (!weightOnDevice(projName, kv.second)) continue;
     if (projName.size() <= kProj.size() ||
         projName.compare(projName.size() - kProj.size(), kProj.size(), kProj) != 0)
       continue;
@@ -118,7 +126,12 @@ inline void prepareModel(bool forceRescan = false) {
     }
     if (!C) continue;
     const int wi = hostWidthIdx(C);
-    if (!eligibleWidth(C) || hasW(pre + ".projectionBias") ||
+    const auto itGate = M.index.find(gateName);
+    const auto itGl   = M.index.find(glName);
+    const bool onDevice = weightOnDevice(projName, kv.second) &&
+                          (itGate == M.index.end() || weightOnDevice(gateName, itGate->second)) &&
+                          (itGl   == M.index.end() || weightOnDevice(glName, itGl->second));
+    if (!onDevice || !eligibleWidth(C) || hasW(pre + ".projectionBias") ||
         lenW(projName) != (size_t)2 * (size_t)C * (size_t)C ||
         lenW(gateName) != (size_t)2 * (size_t)C * (size_t)C) {
       if (wi >= 0) nextSkipped[wi] = true;
@@ -189,7 +202,7 @@ inline void prepareModel(bool forceRescan = false) {
 // without allocating tri.lnplane (eliminating the ~0.6..0.9 GB standalone LayerNorm plane).
 inline bool willRun(const std::string& pre, int C, int n, int np) {
   if (!PAIR16 || !eligibleCard() || !eligibleWidth(C)) return false;
-  if (n <= 0 || np <= 0 || (np & 7) != 0) return false;
+  if (n <= 0 || np <= 0 || n > np || (np & 7) != 0) return false;
   const size_t pp = (size_t)np * (size_t)np;
   if (pp == 0 || pp > (size_t)UINT32_MAX) return false;
   const State& s = state();
@@ -207,7 +220,7 @@ inline bool run(const float* pair, const float* mask, const float* sc, const flo
   if (!PAIR16 || !eligibleCard() || !eligibleWidth(C)) return false;
   const size_t pp = (size_t)np * (size_t)np;
   if (!pair || !sc || !of || !a || !b || !t2) return false;
-  if (n <= 0 || np <= 0 || (np & 7) != 0 || cs != pp || pp == 0 || pp > (size_t)UINT32_MAX) return false;
+  if (n <= 0 || np <= 0 || n > np || (np & 7) != 0 || cs != pp || pp == 0 || pp > (size_t)UINT32_MAX) return false;
   if (products <= 0 || products > C) return false;
   if ((((uintptr_t)pair | (uintptr_t)sc | (uintptr_t)of | (uintptr_t)a | (uintptr_t)b | (uintptr_t)t2) & 15u) != 0)
     return false;
@@ -218,6 +231,23 @@ inline bool run(const float* pair, const float* mask, const float* sc, const flo
     pw = lookupPacked(pre, C);
   }
   if (!pw) return false;
+
+  const size_t pairBytes = pp * (size_t)C * sizeof(half);
+  const size_t maskBytes = mask ? pp * sizeof(float) : 0;
+  const size_t normBytes = (size_t)C * sizeof(float);
+  const size_t abBytes   = (size_t)products * cs * sizeof(__nv_bfloat16);
+  const size_t t2Bytes   = pp * (size_t)C * sizeof(half);
+  const size_t pwBytes   = packedBytes(C);
+  const void* outs[3]    = {a, b, t2};
+  const size_t outSz[3]  = {abBytes, abBytes, t2Bytes};
+  const void* ins[5]     = {pair, mask, sc, of, pw};
+  const size_t inSz[5]   = {pairBytes, maskBytes, normBytes, normBytes, pwBytes};
+  for (int i = 0; i < 3; ++i) {
+    for (int j = i + 1; j < 3; ++j)
+      if (rangesOverlap(outs[i], outSz[i], outs[j], outSz[j])) return false;
+    for (int j = 0; j < 5; ++j)
+      if (rangesOverlap(outs[i], outSz[i], ins[j], inSz[j])) return false;
+  }
 
   launch(C, pair, mask, sc, of, pw, a, b, t2, n, np, cs, products, STREAM);
   CK(cudaGetLastError());
