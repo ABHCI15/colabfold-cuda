@@ -1,6 +1,8 @@
 """The plugin against stock OpenMM: forces and energy at the starting positions (against PME at --ref-tolerance in double
 precision), then a short NVT run's speed.
-  run omm/openmm/test_plugin.py --system=dhfr|apoa1|jac|cellulose|stmv [--amber-suite=<dir>] [--steps=2000]"""
+  run omm/openmm/test_plugin.py --system=dhfr|apoa1|jac|cellulose|stmv [--amber-suite=<dir>] [--steps=2000]
+Each force comparison prints ok or FAIL against --force-tolerance (the bar test_parity.py holds omm to at this
+tolerance and precision); the exit status is 1 if any of them fails, 0 otherwise."""
 import argparse, os, sys, time
 import numpy as np
 import openmm as mm, openmm.unit as u
@@ -9,8 +11,15 @@ import omm_openmm, systems
 ap = argparse.ArgumentParser()
 ap.add_argument('--system', default='dhfr'); ap.add_argument('--amber-suite', default=None); ap.add_argument('--steps', type=int, default=2000)
 ap.add_argument('--ref-tolerance', type=float, default=1e-6); ap.add_argument('--dt', type=float, default=2.0); ap.add_argument('--hmass', type=float, default=None)
+ap.add_argument('--force-tolerance', type=float, default=5e-4, help="the force rel RMS each comparison must stay under (test_parity.py's bar for omm in mixed precision)")
 a = ap.parse_args()
 CUDA = mm.Platform.getPlatformByName('CUDA')
+fails = []
+def bar(name, rel):
+    """rel against --force-tolerance, as a verdict for the line it is printed on (a non-finite rel is a failure)"""
+    ok = bool(np.isfinite(rel) and rel < a.force_tolerance)
+    if not ok: fails.append(name)
+    return 'ok' if ok else 'FAIL'
 
 def forces(s, pos, prec):
     c = mm.Context(s, mm.VerletIntegrator(0.001), CUDA, {'Precision': prec}); c.setPositions(pos)
@@ -28,7 +37,7 @@ for f in ref.getForces():
 Fr, Er, c0 = forces(ref, pos, 'double'); del c0
 F, E, c = forces(s, pos, 'mixed'); del c
 rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr)
-print(f'{a.system}: {s.getNumParticles()} atoms; omm plugin vs OpenMM PME {a.ref_tolerance:g} (double): energy {E:.2f} vs {Er:.2f} (diff {E-Er:+.2f}), force rel RMS {rel:.2e}', flush=True)
+print(f'{a.system}: {s.getNumParticles()} atoms; omm plugin vs OpenMM PME {a.ref_tolerance:g} (double): energy {E:.2f} vs {Er:.2f} (diff {E-Er:+.2f}), force rel RMS {rel:.2e} {bar("start", rel)}', flush=True)
 integ = mm.LangevinMiddleIntegrator(300*u.kelvin, 1/u.picosecond, a.dt*1e-3*u.picoseconds)
 c = mm.Context(s, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(pos); c.setVelocitiesToTemperature(300*u.kelvin)
 # a barostat's move kept the list: 50 steps, then box and positions scaled by 1.002 (molecules' centres, as
@@ -42,8 +51,11 @@ for sc in (1.002, 1.0):
     cr = mm.Context(ref, mm.VerletIntegrator(0.001), CUDA, {'Precision': 'double'}); cr.setPeriodicBoxVectors(*B); cr.setPositions(P0 * sc)
     sr = cr.getState(getForces=True, getEnergy=True); del cr
     Fr2 = sr.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole/u.nanometer); Er2 = sr.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
-    print(f'  box scaled by {sc}: energy {E2:.2f} vs {Er2:.2f} (diff {E2-Er2:+.2f}), force rel RMS {np.linalg.norm(F2-Fr2)/np.linalg.norm(Fr2):.2e}', flush=True)
+    rel2 = np.linalg.norm(F2 - Fr2) / np.linalg.norm(Fr2)
+    print(f'  box scaled by {sc}: energy {E2:.2f} vs {Er2:.2f} (diff {E2-Er2:+.2f}), force rel RMS {rel2:.2e} {bar(f"box {sc}", rel2)}', flush=True)
 
 integ.step(200); c.getState(getEnergy=True)
 t = time.perf_counter(); integ.step(a.steps); st = c.getState(getEnergy=True); dt = time.perf_counter() - t
 print(f'  {a.steps} steps {dt:.2f} s -> {a.steps*a.dt*1e-6/dt*86400:.1f} ns/day (NVT, {a.dt:g} fs); potential {st.getPotentialEnergy()}', flush=True)
+if fails: print(f'  FAIL: force rel RMS past {a.force_tolerance:g} ({", ".join(fails)})', flush=True)
+sys.exit(1 if fails else 0)
