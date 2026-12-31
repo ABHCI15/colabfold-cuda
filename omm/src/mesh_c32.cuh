@@ -78,11 +78,11 @@ spreadRoll(int ncx, int ncy, int cg, int TW, int nbz, int Hn, int RS,
 #endif
     const int nCh = (total + SPCH - 1) / SPCH;
     const bool useMask = (nCh <= 64 && Hn >= 1 && nbz <= 32);
-    if (threadIdx.x == 0) { lo[0] = lo[1] = 0x7fffffff; hi[0] = hi[1] = -0x7fffffff; }
+    if (threadIdx.x == 0) { lo[0] = lo[1] = 0x7fffffff; hi[0] = hi[1] = -0x7fffffff - 1; }
     if (threadIdx.x < 64) cbMask[threadIdx.x] = 0u;
     __syncthreads();
 
-    int l0 = 0x7fffffff, l1 = 0x7fffffff, h0 = -0x7fffffff, h1 = -0x7fffffff;
+    int l0 = 0x7fffffff, l1 = 0x7fffffff, h0 = -0x7fffffff - 1, h1 = -0x7fffffff - 1;
     for (int f = threadIdx.x; f < total; f += blockDim.x) {
         const int s = slotAt(f); if (slotAtom[s] < 0) continue;
         const float4 p = spos[s]; if ((wt ? wt[s] : p.w) == 0.f) continue;
@@ -92,8 +92,7 @@ spreadRoll(int ncx, int ncy, int cg, int TW, int nbz, int Hn, int RS,
         l0 = min(l0, mx); h0 = max(h0, mx);
         l1 = min(l1, my); h1 = max(h1, my);
         if (useMask) {
-            int mz = (int)floorf(t.z - 0.5f * P) + 1;
-            mz %= n; if (mz < 0) mz += n;
+            const int mz = wrapIndex((int)floorf(t.z - 0.5f * P) + 1, 2);
             uint32_t m = 0u;
             int zc = mz;
 #pragma unroll
@@ -116,14 +115,20 @@ spreadRoll(int ncx, int ncy, int cg, int TW, int nbz, int Hn, int RS,
     }
     __syncthreads();
     if (hi[0] < lo[0]) return;
-    const int bx = lo[0], by = lo[1], Wx = hi[0] - bx + P, Wy = hi[1] - by + P;
-    if (Wx > TW || Wy > TW) {
+    const int bx = lo[0], by = lo[1];
+    const unsigned dx = (unsigned)hi[0] - (unsigned)bx;
+    const unsigned dy = (unsigned)hi[1] - (unsigned)by;
+    if (TW < P || dx > (unsigned)(TW - P) || dy > (unsigned)(TW - P)) {
         if (threadIdx.x == 0) {
-            atomicMax(overflow, 300000 + max(Wx, Wy));
+            const unsigned dm = dx > dy ? dx : dy;
+            const int ov = dm > (unsigned)(1000000 - P) ? 1300000 : 300000 + (int)(dm + (unsigned)P);
+            atomicMax(overflow, ov);
             spill[1 + atomicAdd(spill, 1)] = blockIdx.x;
         }
         return;
     }
+    const int Wx = (int)dx + P, Wy = (int)dy + P;
+    const int bx0 = wrapIndex(bx, 0), by0 = wrapIndex(by, 1);
     const int per = blockDim.x / (P * P), lk = threadIdx.x / (P * P);
     const int lline = threadIdx.x - lk * (P * P), la = lline / P, lb = lline - la * P;
 
@@ -143,8 +148,7 @@ spreadRoll(int ncx, int ncy, int cg, int TW, int nbz, int Hn, int RS,
                 const int s = slotAt(f); if (slotAtom[s] < 0) continue;
                 const float4 p = spos[s]; const float w = wt ? wt[s] : p.w; if (w == 0.f) continue;
                 const float3 t = meshT(p);
-                int mz = (int)floorf(t.z - 0.5f * P) + 1;
-                mz %= n; if (mz < 0) mz += n;
+                const int mz = wrapIndex((int)floorf(t.z - 0.5f * P) + 1, 2);
                 const int mzHi = mz + P - 1;
                 const bool hits = (mz < z0 + hb && mzHi >= z0) || (mzHi >= n && (mzHi - n) >= z0);
                 if (!hits) continue;
@@ -187,7 +191,7 @@ spreadRoll(int ncx, int ncy, int cg, int TW, int nbz, int Hn, int RS,
         }
         for (int line = threadIdx.x >> 5; line < Wx * Wy; line += blockDim.x >> 5) {
             const int lx = line / Wy, ly = line - lx * Wy;
-            float* out = grid + ((size_t)wrapIndex(bx + lx, 0) * MC.n[1] + wrapIndex(by + ly, 1)) * n + z0;
+            float* out = grid + ((size_t)wrapIndex(bx0 + lx, 0) * MC.n[1] + wrapIndex(by0 + ly, 1)) * n + z0;
             const int* in = rtile + line * RS;
             for (int lz = threadIdx.x & 31; lz < hb; lz += 32) {
                 const int vi = in[lz];
