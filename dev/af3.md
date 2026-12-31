@@ -3490,3 +3490,46 @@ passed on Boltz-2 and RoseTTAFold3. See #1153 in FASTER.md for the intervals. Op
 even at this scale and stays on bf16. Both output kernels report nonfinite row sums before normalization. On
 overflow the driver discards the failed attempt and repeats the seed group once with wide accumulators. Later
 groups in the same fold stay wide. A new job resets the flag. Jobs that cannot retry keep the wide path.
+
+## Checking an sm_89 switch: find the gate before you build (2026-12-31)
+
+Four Ada switches were checked on a 128-SM RTX 4090 in one day. **Every one of the four was a
+reachability result, not a performance result**, and in each the gate sat somewhere other than the
+switch's own definition. The pattern is worth writing down because the cost falls on the verifier,
+not on the author: all four PRs were correctly scoped.
+
+| switch | where the gate is | what it requires | on a 4090 |
+|---|---|---|---|
+| `LF_DIFFLSE16` / `_V2` | `difflse16.h`, `eligible()` | `cc == 70` | never runs |
+| `LF_CHAI_PING_SM89` | `trunk.cuh`, the dispatch `if` | `tri90::smCount() == 142` | never runs |
+| `LF_ATOM80_SAMPLE_LOADS_EXT` | `atom80.cuh`, `useSact` | 165,888 B in one SM | runs, but only the `!SACT` variant |
+| `LF_TRI8_WIDE_SM89` hoist | `pairtrack.cuh`, `inPlanes89` | pair width in {320,384,448,512} | no-op at `C == 256` |
+
+Two of the four are gated on something other than the architecture -- an SM count and a
+shared-memory budget -- so `ccOf() == 89` being true says very little. `LF_SM_SMEM` groups 86, 89,
+120 and 121 at 100 KB, against 164 KB for 80 and 87, which is why a gate written for an A100 can be
+unreachable on every consumer Ada part while looking architecture-neutral.
+
+**The trap is that an unreachable switch and a neutral switch look identical.** A build with
+`LF_DIFFLSE16_V2=1` on sm_89 produces output byte-identical to stock, because the kernels never
+launch. Timing it gives a clean null with tight error bars. Both readings are wrong in the same
+direction, and neither the output nor the wall clock can tell them apart.
+
+What distinguishes them, cheapest first:
+
+1. **Read the dispatch condition.** One `git grep` for the macro, then read the `if` it guards --
+   not the `#define`, which carries the default rather than the gate.
+2. **Profile for the kernel by name.** `prepBEff48K` and `selectDiffLse48K` appearing zero times
+   settles it. Grep the profile for the specific symbol: a loose pattern matches `false` inside
+   every template name and tells you nothing.
+3. **Compare the launched specialization's SASS**, when the change reuses loads or reschedules
+   inside one kernel. Launch counts and kernel names cannot see such a change: identical counts are
+   what it predicts, so they are not evidence against it.
+
+Only once the code is known to run is a timing worth taking, and only then does an identical result
+mean the change is neutral.
+
+Two smaller instrument notes from the same day. A CIF carries `--out`'s basename in `data_` and
+`_entry.id`, so two folds written to different paths always differ: write both arms to one path, or
+normalise before hashing. And a package file's mtime is its build date, not its install date, which
+matters when dating a driver change against a run.
