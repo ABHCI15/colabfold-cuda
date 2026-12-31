@@ -6261,8 +6261,12 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   }
 #if LF_MOL1_NARROW_GRAPH
   // (Protenix-2: the drawn MSA and MC dropout keep its full pass out of a graph, but every pairformer block has
-  // fixed shapes, so the 48 blocks replay as one graph, as Mol-1's narrow blocks do above)
+  // fixed shapes, so the 48 blocks replay as one graph, as Mol-1's narrow blocks do above. Each call starts from
+  // the same block: a capture records the loop without running it, and a refused instantiation runs it again
+  // eagerly - from k == blocks_ it would skip every block. KITE)
+  const int kStart = k;
   auto pfBlocks = [&] {
+    k = kStart;
 #endif
 #if LF_ADA384_ON
   ada384::loopStart();
