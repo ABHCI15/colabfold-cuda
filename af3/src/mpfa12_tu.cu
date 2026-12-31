@@ -745,7 +745,7 @@ mpfa64Mq2Rr3K(const uint8_t* __restrict__ qPack, const uint8_t* __restrict__ qSf
 }
 #endif  // LF_MPFA12_RR3_SM12
 
-bool geforce12(cudaStream_t stream) {
+bool geforce12(cudaStream_t stream, bool workstationOnly) {
   static std::array<std::atomic<int>, 64> cache{};
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) {
@@ -753,8 +753,10 @@ bool geforce12(cudaStream_t stream) {
     return false;
   }
   if (dev < 0 || dev >= 64) return false;
-  const int v = cache[dev].load(std::memory_order_acquire) - 1;
-  if (v >= 0) return v != 0;
+  // 0 means unknown. Cache the actual card class, never the caller's
+  // filter. An early workstation probe must not rule out a later GeForce job.
+  const int cached = cache[dev].load(std::memory_order_acquire);
+  if (cached) return cached == 188 || (!workstationOnly && cached == 170);
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess) {
     (void)cudaGetLastError();
@@ -766,16 +768,16 @@ bool geforce12(cudaStream_t stream) {
     (void)cudaGetLastError();
     return false;
   }
+  int card = -1;
+  if (p.major == 12 && p.minor == 0) {
+    if (p.multiProcessorCount == 170 && std::strstr(p.name, "GeForce")) card = 170;
 #if LF_IF2_PRO188_SM12
-  const bool ok = p.major == 12 && p.minor == 0 &&
-                  ((p.multiProcessorCount == 170 && std::strstr(p.name, "GeForce") != nullptr) ||
-                   (p.multiProcessorCount == 188 && std::strstr(p.name, "RTX PRO 6000 Blackwell Workstation Edition") != nullptr));
-#else
-  const bool ok = p.major == 12 && p.minor == 0 && p.multiProcessorCount == 170 &&
-                  std::strstr(p.name, "GeForce") != nullptr;
+    if (p.multiProcessorCount == 188 && std::strstr(p.name, "PRO 6000") &&
+        std::strstr(p.name, "Workstation")) card = 188;
 #endif
-  cache[dev].store(ok ? 2 : 1, std::memory_order_release);
-  return ok;
+  }
+  cache[dev].store(card, std::memory_order_release);
+  return card == 188 || (!workstationOnly && card == 170);
 }
 
 bool ready(cudaStream_t stream) {

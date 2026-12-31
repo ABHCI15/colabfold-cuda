@@ -26,6 +26,14 @@
 #error "LF_MPFA12_RR3_SM12 must be 0 or 1"
 #endif
 
+// Without an explicit #1856 experiment, use both changes together only
+// for the R21 mode and card. Defining either switch retains the old matrix.
+#if !defined(LF_MPFA_STATIC_PRIO_SM12) && !defined(LF_IF2_PRO188_SM12) && LF_MPFA12_SM12 && !LF_MPFA12_RR3_SM12
+#define LF_IF2_R21_DEFAULT 1
+#else
+#define LF_IF2_R21_DEFAULT 0
+#endif
+
 #ifndef LF_MPFA_STATIC_PRIO_SM12
 #define LF_MPFA_STATIC_PRIO_SM12 0
 #endif
@@ -34,7 +42,7 @@
 #endif
 
 #ifndef LF_IF2_PRO188_SM12
-#define LF_IF2_PRO188_SM12 0
+#define LF_IF2_PRO188_SM12 LF_IF2_R21_DEFAULT
 #endif
 #if LF_IF2_PRO188_SM12 != 0 && LF_IF2_PRO188_SM12 != 1
 #error "LF_IF2_PRO188_SM12 must be 0 or 1"
@@ -86,8 +94,9 @@ struct Buffers {
   float biasScale = 1.f;
 };
 
-// GeForce sm_120 (RTX 5090, 170 SMs) capability check. Non-caching under capture.
-LF_SM120_FALSE(bool geforce12(cudaStream_t stream));
+// Shared card check for the 170-SM GeForce and the 188-SM workstation.
+// Cache device properties only. The model and mode are selected per job.
+LF_SM120_FALSE(bool geforce12(cudaStream_t stream, bool workstationOnly = false));
 LF_SM120_FALSE(bool ready(cudaStream_t stream));
 LF_SM120_FALSE(bool producerReady(cudaStream_t stream));
 

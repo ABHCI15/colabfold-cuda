@@ -1064,10 +1064,15 @@ static int foldMain(int argc, char** argv) {
     if (tri90::TRANS256_MODEL && hopperKernels() && !fp8Asked90() && lfmath::allowApprox()) (void)fl90::pvOvfDev();
 #endif
     fl90::PV_HACC_REFUSED = !LF_IF2_HACC && m == "intellifold2" && ccMajor() == 9;
-#if LF_IF2_PRO188_SM12
-    NV4_C512_MODEL = m == "intellifold2" && ccOf() == 120 && (gemm16Sms() == 170 || gemm16Sms() == 188);
-#else
-    NV4_C512_MODEL = m == "intellifold2" && ccOf() == 120 && gemm16Sms() == 170;     // (the RTX 5090, where the steps were scored together)
+    NV4_C512_MODEL = m == "intellifold2" && ccOf() == 120 && gemm16Sms() == 170;
+#if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
+    // R21 compared the dense, explicit 8-bit mode. Use MPFA's own card
+    // check before enabling the other four paths on the workstation.
+    mpfa12::PRO188_ON = LF_IF2_PRO188_SM12 && m == "intellifold2" && ccOf() == 120 && !NV4_C512_MODEL &&
+                        (!LF_IF2_R21_DEFAULT || (proc().fp8Asked && !proc().f32 && proc().approx == 2 &&
+                         !sparseAllowed() && lfmath::allowApprox() && fp8Tensor())) &&
+                        mpfa12::geforce12(STREAM, /*workstationOnly=*/true);
+    NV4_C512_MODEL = NV4_C512_MODEL || mpfa12::PRO188_ON;
 #endif
     MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1"
 #if LF_GOUT_IF2_SM12
@@ -1082,7 +1087,7 @@ static int foldMain(int argc, char** argv) {
 #endif
     atom80::boltzW10Ready();
 #if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
-    mpfa12::MODEL_ON = (m == "intellifold2");
+    mpfa12::MODEL_ON = NV4_C512_MODEL;
     if (!proc().f32 && mpfa12::MODEL_ON && mpfa12::ready(STREAM) && mpfa12::producerReady(STREAM)) (void)fl90::pvOvfDev();
 #endif
 #if LF_FG2R_SM86

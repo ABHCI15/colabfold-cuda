@@ -26,6 +26,8 @@
 namespace mpfa12 {
 inline LF_TLS bool IN_CONF_HEAD = false;
 inline LF_TLS bool MODEL_ON = false;
+inline LF_TLS bool PRO188_ON = false;
+inline bool staticPriority() { return LF_MPFA_STATIC_PRIO_SM12 || (LF_IF2_R21_DEFAULT && PRO188_ON); }
 struct Conf16Scope {
   bool was;
   Conf16Scope() : was(IN_CONF_HEAD) { IN_CONF_HEAD = true; }
@@ -33,7 +35,7 @@ struct Conf16Scope {
 };
 }  // namespace mpfa12
 #endif
-inline LF_TLS bool NV4_C512_MODEL = false;     // IntelliFold-2 on an RTX 5090: the one 512-channel model and card whose NVFP4 steps are scored
+inline LF_TLS bool NV4_C512_MODEL = false;     // IntelliFold-2 on the scored 512-channel paths
 #include "multigpu.cuh"
 #include "liveunits.cuh"      // the wide models' hidden channels that add nothing
 #include "gout_trans8h_ada.h"
@@ -5365,7 +5367,7 @@ struct GridWideBias {
 };
 #endif
 
-#if LF_MPFA_STATIC_PRIO_SM12 && LF_MPFA12_SM12 && LF_MXFP8_GRID_SM12 && LF_MXFP8_GRID_BIAS_SM12 && defined(LF_AF3_MAIN_TU)
+#if LF_MPFA12_SM12 && LF_MXFP8_GRID_SM12 && LF_MXFP8_GRID_BIAS_SM12 && defined(LF_AF3_MAIN_TU)
 inline bool mpfaGridStaticEligible(const std::string& gPre, const float* pair,
                                    int n, int C, int Wd, int heads, int D, int stride) {
   return LF_GRID_DIRECT && PAIR16 && fp8Tensor() && approxAllowed(2) && lfmath::allowApprox() &&
@@ -7126,43 +7128,45 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       }
 #endif
 #if LF_MXFP8_GRID_BIAS_SM12
-#if LF_MPFA_STATIC_PRIO_SM12 && LF_MPFA12_SM12
-      const bool canFb =
+#if LF_MPFA12_SM12
+      if (mpfa12::staticPriority()) {
+        const bool canFb =
 #if LF_MOL1_F8L128_SM12 && !LF_PAIR_FP16 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
     LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12
-          !mol1F8Static &&
+            !mol1F8Static &&
 #endif
-          mx8g12::canFuseBias(pre, C, heads, n, stride, bias);
-      const bool mpfaStatic = allowMpfa && !gFused && !anyFused80 && !gridWaFull &&
-                              mpfaGridStaticEligible(pre, pair, n, C, Wd, heads, D, stride) && canFb;
-      // Yield mx8FuseBias to mpfaStatic regardless of shortPair so 96 GB and 32 GB select the same path.
-      mx8FuseBias = !mpfaStatic && !shortPair(pairs, C) && (LF_LNH_MOL1 || (C != 320 && C != 448)) && canFb;
-      if (mpfaStatic && mx8g12::mpfaWholeFits(n, C, Wd, heads)) {
-        mpfaFuseBias = true;
-        biasFused = true;
+            mx8g12::canFuseBias(pre, C, heads, n, stride, bias);
+        const bool mpfaStatic = allowMpfa && !gFused && !anyFused80 && !gridWaFull &&
+                                mpfaGridStaticEligible(pre, pair, n, C, Wd, heads, D, stride) && canFb;
+        // Yield mx8FuseBias to mpfaStatic regardless of shortPair so 96 GB and 32 GB select the same path.
+        mx8FuseBias = !mpfaStatic && !shortPair(pairs, C) && (LF_LNH_MOL1 || (C != 320 && C != 448)) && canFb;
+        mpfaFuseBias = mpfaStatic && mx8g12::mpfaWholeFits(n, C, Wd, heads);
       } else
-#else
-      // (not on a card short of room: there the rows a chunk takes, and with them this choice, follow the free memory)
+#endif
+      {
+        // (not on a card short of room: there the rows a chunk takes, and with them this choice, follow the free memory)
 #if LF_MOL1_F8L128_SM12 && !LF_PAIR_FP16 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12 && \
     LF_MXFP8_GRID_1PBIG_SM12 && LF_MXFP8_GRID_1PBIG_EXT_SM12
-      mx8FuseBias = !mol1F8Static && !shortPair(pairs, C) && (LF_LNH_MOL1 || (C != 320 && C != 448)) && mx8g12::canFuseBias(pre, C, heads, n, stride, bias);
+        mx8FuseBias = !mol1F8Static && !shortPair(pairs, C) && (LF_LNH_MOL1 || (C != 320 && C != 448)) && mx8g12::canFuseBias(pre, C, heads, n, stride, bias);
 #else
-      mx8FuseBias = !shortPair(pairs, C) && (LF_LNH_MOL1 || (C != 320 && C != 448)) && mx8g12::canFuseBias(pre, C, heads, n, stride, bias);
+        mx8FuseBias = !shortPair(pairs, C) && (LF_LNH_MOL1 || (C != 320 && C != 448)) && mx8g12::canFuseBias(pre, C, heads, n, stride, bias);
 #endif
 #if LF_MPFA12_SM12
-      if (allowMpfa && !mx8FuseBias && LF_GRID_DIRECT && approxAllowed(2) && lfmath::allowApprox() &&
-          mpfa12::MODEL_ON && !mpfa12::IN_CONF_HEAD && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
-          ccOf() == 120 && C == 512 && Wd == 512 && heads == 8 && D == 64 &&
-          PAIR16 && !hasW(pre + ".outputProjectionBias") && MASK_ALL_ONES && !FLASH_QHI && !mg::splitting(pair) &&
-          !gFused && !anyFused80 && !gridWaFull && !GRID_JOIN.want && !RESIDUAL_UNTRANSPOSED &&
-          (size_t)n >= flashGrid2RDirectMinRows(n, heads, D) &&
-          n > 0 && n <= 4096 && (stride & 7) == 0 && mx8g12::canFuseBias(pre, C, heads, n, stride, bias) &&
-          mx8g12::mpfaWholeFits(n, C, Wd, heads) &&
-          mpfa12::ready(STREAM) && mpfa12::producerReady(STREAM)) {
-        mpfaFuseBias = true;
+        mpfaFuseBias = allowMpfa && !mx8FuseBias && LF_GRID_DIRECT && approxAllowed(2) && lfmath::allowApprox() &&
+            mpfa12::MODEL_ON && !mpfa12::IN_CONF_HEAD && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+            ccOf() == 120 && C == 512 && Wd == 512 && heads == 8 && D == 64 &&
+            PAIR16 && !hasW(pre + ".outputProjectionBias") && MASK_ALL_ONES && !FLASH_QHI && !mg::splitting(pair) &&
+            !gFused && !anyFused80 && !gridWaFull && !GRID_JOIN.want && !RESIDUAL_UNTRANSPOSED &&
+            (size_t)n >= flashGrid2RDirectMinRows(n, heads, D) &&
+            n > 0 && n <= 4096 && (stride & 7) == 0 && mx8g12::canFuseBias(pre, C, heads, n, stride, bias) &&
+            mx8g12::mpfaWholeFits(n, C, Wd, heads) &&
+            mpfa12::ready(STREAM) && mpfa12::producerReady(STREAM);
+#endif
+      }
+#if LF_MPFA12_SM12
+      if (mpfaFuseBias) {
         biasFused = true;
       } else
-#endif
 #endif
       if (mx8FuseBias) {
         biasFused = true;
@@ -7441,23 +7445,18 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       mx8FuseBias = false;
     }
 #if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
-#if LF_MPFA_STATIC_PRIO_SM12
-    if (mpfaFuseBias && (glo != 0 || ghi != n || R < (size_t)n || !mpfaWhole)) {
+    if (mpfaFuseBias && (glo != 0 || ghi != n || R < (size_t)n || (mpfa12::staticPriority() && !mpfaWhole))) {
       emitFallbackBias();
       mpfaFuseBias = false;
+      if (mpfa12::staticPriority()) {
 #if LF_MXFP8_GOUT_SM12 && defined(LF_GOUT_IF2_SM12) && LF_GOUT_IF2_SM12
-      mx8go12::ROW_COL_IN = {};
+        mx8go12::ROW_COL_IN = {};
 #endif
 #if LF_MXFP8_TRIOUT_SM12 && defined(LF_TRIOUT_ROWIN_SM12) && LF_TRIOUT_ROWIN_SM12
-      mx8to12::TRI_ROW_IN = {};
+        mx8to12::TRI_ROW_IN = {};
 #endif
+      }
     }
-#else
-    if (mpfaFuseBias && (glo != 0 || ghi != n || R < (size_t)n)) {
-      emitFallbackBias();
-      mpfaFuseBias = false;
-    }
-#endif
 #endif
   }
 #endif
@@ -7594,18 +7593,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       mpfaBuf = {};
       if (leverRows("grid.rows", perRow, maxR, baseSpare + tailOutReserve) >= (size_t)n) return false;
 #if LF_MXFP8_GOUT_SM12 && defined(LF_GOUT_IF2_SM12) && LF_GOUT_IF2_SM12
-#if LF_MPFA_STATIC_PRIO_SM12
-      mx8go12::ROW_COL_IN = {};
-#else
-      if (tr) mx8go12::ROW_COL_IN = {};
-#endif
+      if (tr || mpfa12::staticPriority()) mx8go12::ROW_COL_IN = {};
 #endif
 #if LF_MXFP8_TRIOUT_SM12 && defined(LF_TRIOUT_ROWIN_SM12) && LF_TRIOUT_ROWIN_SM12
-#if LF_MPFA_STATIC_PRIO_SM12
-      mx8to12::TRI_ROW_IN = {};
-#else
-      if (!tr) mx8to12::TRI_ROW_IN = {};
-#endif
+      if (!tr || mpfa12::staticPriority()) mx8to12::TRI_ROW_IN = {};
 #endif
       gridAttention<T>(pair, mask, n, C, heads, D, pre, tr, swapBias, haveTgQkvg
 #if LF_PAIR_ROW90
@@ -7659,14 +7650,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       if (mpfaFuseBias && !mpfaWant) {
         emitFallbackBias();
         mpfaFuseBias = false;
-#if LF_MPFA_STATIC_PRIO_SM12
+        if (mpfa12::staticPriority()) {
 #if LF_MXFP8_GOUT_SM12 && defined(LF_GOUT_IF2_SM12) && LF_GOUT_IF2_SM12
-        mx8go12::ROW_COL_IN = {};
+          mx8go12::ROW_COL_IN = {};
 #endif
 #if LF_MXFP8_TRIOUT_SM12 && defined(LF_TRIOUT_ROWIN_SM12) && LF_TRIOUT_ROWIN_SM12
-        mx8to12::TRI_ROW_IN = {};
+          mx8to12::TRI_ROW_IN = {};
 #endif
-#endif
+        }
       }
 #endif
     }
@@ -7945,9 +7936,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
             mpfaBuf.qScale = scale * LOG2E; mpfaBuf.useFp4 = 1; mpfaBuf.useRht = 1;
             cudaError_t mpfaErr = cudaSuccess;
 #if LF_MXFP8_GRID_BIAS_SM12
-#if LF_MPFA_STATIC_PRIO_SM12
             T* const origBias = bias;
-#endif
             if (mpfaFuseBias && r0 == 0) {
               const uint8_t* preX8 = nullptr; const uint16_t* preSfX8 = nullptr;
               const uint32_t* preSfX4 = nullptr; const float* preInvAX4 = nullptr;
@@ -7998,21 +7987,19 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
               if (!qkvgOut && retryChunkedFromMpfa()) return;
 #if LF_MXFP8_GRID_BIAS_SM12
               if (mpfaFuseBias) {
-#if LF_MPFA_STATIC_PRIO_SM12
-                bias = origBias;
-#endif
+                if (mpfa12::staticPriority()) bias = origBias;
                 emitFallbackBias();
                 mpfaFuseBias = false;
               }
 #endif
-#if LF_MPFA_STATIC_PRIO_SM12
+              if (mpfa12::staticPriority()) {
 #if LF_MXFP8_GOUT_SM12 && defined(LF_GOUT_IF2_SM12) && LF_GOUT_IF2_SM12
-              mx8go12::ROW_COL_IN = {};
+                mx8go12::ROW_COL_IN = {};
 #endif
 #if LF_MXFP8_TRIOUT_SM12 && defined(LF_TRIOUT_ROWIN_SM12) && LF_TRIOUT_ROWIN_SM12
-              mx8to12::TRI_ROW_IN = {};
+                mx8to12::TRI_ROW_IN = {};
 #endif
-#endif
+              }
               if (!qkvgOut) qkvgOut = scratch<T>("grid.qkvg", (prs + 128) * 4 * Wd);
             }
           }
@@ -9391,35 +9378,29 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #if LF_MXFP8_TRIOUT_SM12 && LF_TRIOUT_ROWIN_SM12 && LF_MPFA12_SM12 && LF_MXFP8_GRID_BIAS_SM12 && defined(LF_AF3_MAIN_TU)
   if constexpr (std::is_same_v<T, half>) {
     mx8to12::TRI_ROW_IN = {};
-#if LF_MPFA_STATIC_PRIO_SM12 && LF_MXFP8_GRID_SM12
-    const std::string rp = pre + ".pairAttention1";
+    const std::string rp = mpfa12::MODEL_ON ? pre + ".pairAttention1" : std::string{};
     const int strR = gridBiasStride(n);
-    if (MXFP8_WIDE_MODEL && !RESIDUAL_INTO &&
+    const bool packRow = mpfa12::staticPriority()
+      ? MXFP8_WIDE_MODEL && !RESIDUAL_INTO &&
         !isDeadTriangle(pre + ".triangleMultiplicationIncoming") && M.has(rp + ".heads") &&
         !isDeadGridAttention(rp) && !hasW(rp + ".gatingQueryBias") &&
         (int)M.meta(rp + ".heads") == 8 && (int)M.meta(rp + ".dimension") == 64 &&
         mpfaGridStaticEligible(rp, pair, n, C, 512, 8, 64, strR) &&
         mx8g12::mpfaWholeFits(n, 512, 512, 8) &&
-        mx8g12::canPairIn(rp, pair, n, 512, 512, 8, (size_t)n * (size_t)n)) {
-      const int nPadR = (n + 31) & ~31;
-      const int rcR = mx8g12::mpfaRChunkFor(n, nPadR, 512, 512), apR = (rcR + 127) & ~127;
-      unsigned* ovfR = nullptr;
-      if (mx8g12::ensureReady(ovfR) && (size_t)n * (size_t)nPadR <= (size_t)0x7FFFFFFFu) {
-#else
-    if (PAIR16 && C == 512 && fp8Tensor() && approxAllowed(2) && lfmath::allowApprox() &&
+        mx8g12::canPairIn(rp, pair, n, 512, 512, 8, (size_t)n * (size_t)n)
+      : PAIR16 && C == 512 && fp8Tensor() && approxAllowed(2) && lfmath::allowApprox() &&
         mpfa12::MODEL_ON && !mpfa12::IN_CONF_HEAD && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
         ccOf() == 120 && MXFP8_WIDE_MODEL && MASK_ALL_ONES && !mg::splitting(pair) && !RESIDUAL_INTO &&
         n > 0 && n <= 4096 && mpfa12::ready(STREAM) && mpfa12::producerReady(STREAM) &&
-        !isDeadTriangle(pre + ".triangleMultiplicationIncoming") && M.has(pre + ".pairAttention1.heads") &&
-        !isDeadGridAttention(pre + ".pairAttention1") && !hasW(pre + ".pairAttention1.outputProjectionBias") &&
-        !M.flag("trunk.dialect.bf16TriAttBias") && !hasW(pre + ".pairAttention1.gatingQueryBias") &&
-        (int)M.meta(pre + ".pairAttention1.heads") == 8 && (int)M.meta(pre + ".pairAttention1.dimension") == 64) {
-      const std::string rp = pre + ".pairAttention1";
-      const int nPadR = (n + 31) & ~31, strR = gridBiasStride(n);
+        !isDeadTriangle(pre + ".triangleMultiplicationIncoming") && M.has(rp + ".heads") &&
+        !isDeadGridAttention(rp) && !hasW(rp + ".outputProjectionBias") &&
+        !M.flag("trunk.dialect.bf16TriAttBias") && !hasW(rp + ".gatingQueryBias") &&
+        (int)M.meta(rp + ".heads") == 8 && (int)M.meta(rp + ".dimension") == 64;
+    if (packRow) {
+      const int nPadR = (n + 31) & ~31;
       const int rcR = mx8g12::mpfaRChunkFor(n, nPadR, 512, 512), apR = (rcR + 127) & ~127;
       unsigned* ovfR = nullptr;
       if (mx8g12::ensureReady(ovfR) && (strR & 7) == 0 && (size_t)n * (size_t)nPadR <= (size_t)0x7FFFFFFFu) {
-#endif
         const auto* pbR = mx8g12::packedBiasWeights(rp + ".mx8gb12", Wh(rp + ".pairBiasProjection"), 512, 8, ovfR);
         uint8_t* px8 = nullptr; uint16_t* psf8 = nullptr; half* pbOut = nullptr;
         uint32_t* psf4 = nullptr; float* pinv4 = nullptr;
@@ -9757,33 +9738,26 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
     if constexpr (std::is_same_v<T, half>) {
       mx8go12::ROW_COL_IN = {};
       const std::string colPre = pre + ".pairAttention2";
-#if LF_MPFA_STATIC_PRIO_SM12 && LF_MXFP8_GRID_SM12
       const int strC = gridBiasStride(n);
-      if (MXFP8_GOUT_MODEL && MXFP8_WIDE_MODEL &&
+      const bool packCol = mpfa12::staticPriority()
+        ? MXFP8_GOUT_MODEL && MXFP8_WIDE_MODEL &&
           !isDeadGridAttention(pre + ".pairAttention1") && !isDeadGridAttention(colPre) &&
           !hasW(pre + ".pairAttention1.outputProjectionBias") &&
           mpfaGridStaticEligible(colPre, pair, n, C, heads * D, heads, D, strC) &&
           mx8g12::mpfaWholeFits(n, 512, 512, 8) &&
-          mx8g12::canPairIn(colPre, pair, n, 512, 512, 8, (size_t)n * (size_t)n)) {
-        const int nPadC = (n + 31) & ~31;
-        const int rcC = mx8g12::mpfaRChunkFor(n, nPadC, 512, 512);
-        const int apC = (rcC + 127) & ~127;
-        unsigned* ovfB = nullptr;
-        if (mx8g12::ensureReady(ovfB) && (size_t)n * (size_t)nPadC <= (size_t)0x7FFFFFFFu) {
-#else
-      if (PAIR16 && C == 512 && heads == 8 && D == 64 && fp8Tensor() && approxAllowed(2) && lfmath::allowApprox() &&
+          mx8g12::canPairIn(colPre, pair, n, 512, 512, 8, (size_t)n * (size_t)n)
+        : PAIR16 && C == 512 && heads == 8 && D == 64 && fp8Tensor() && approxAllowed(2) && lfmath::allowApprox() &&
           mpfa12::MODEL_ON && !mpfa12::IN_CONF_HEAD && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
           ccOf() == 120 && MXFP8_GOUT_MODEL && MXFP8_WIDE_MODEL && MASK_ALL_ONES && !mg::splitting(pair) &&
           n > 0 && n <= 4096 && mpfa12::ready(STREAM) && mpfa12::producerReady(STREAM) &&
           !isDeadGridAttention(pre + ".pairAttention1") && !isDeadGridAttention(colPre) &&
-          !hasW(colPre + ".outputProjectionBias") && !hasW(pre + ".pairAttention1.outputProjectionBias")) {
+          !hasW(colPre + ".outputProjectionBias") && !hasW(pre + ".pairAttention1.outputProjectionBias");
+      if (packCol) {
         const int nPadC = (n + 31) & ~31;
-        const int strC = gridBiasStride(n);
         const int rcC = mx8g12::mpfaRChunkFor(n, nPadC, 512, 512);
         const int apC = (rcC + 127) & ~127;
         unsigned* ovfB = nullptr;
         if (mx8g12::ensureReady(ovfB) && (strC & 7) == 0 && (size_t)n * (size_t)nPadC <= (size_t)0x7FFFFFFFu) {
-#endif
           const auto* pbC = mx8g12::packedBiasWeights(colPre + ".mx8gb12", Wh(colPre + ".pairBiasProjection"), 512, 8, ovfB);
           uint8_t* px8 = nullptr; uint16_t* psf8 = nullptr; half* pbOut = nullptr;
           uint32_t* psf4 = nullptr; float* pinv4 = nullptr;
