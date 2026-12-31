@@ -931,7 +931,7 @@ for port in "${ports[@]}"; do
         af[23]:flash90_short_gated_tu.cu|af[23]:flash90_short_gated_hacc_tu.cu|af[23]:flash90_short_nogate_tu.cu|\
         af[23]:gout90_tu.cu|af[23]:gout90_hot_tu.cu|af[23]:gout90_bias_tu.cu|af[23]:gout90_gin_tu.cu|af[23]:gout90_gin_bias_tu.cu|\
         af[23]:tout90_tu.cu|af[23]:tout90_hot_tu.cu|\
-        af3:ginw90_tu.cu|af3:tinw90_tu.cu|af3:toutw90_tu.cu|af3:atom90_tu.cu|af3:upswiglu90_tu.cu|\
+        af3:ginw90_tu.cu|af3:ginw90_many_tu.cu|af3:tinw90_tu.cu|af3:toutw90_tu.cu|af3:atom90_tu.cu|af3:upswiglu90_tu.cu|\
         af3:tok90_tu.cu|af3:tok90_e8_tu.cu|af3:tok90_vt8_tu.cu|af3:tok90_hot_tu.cu|af3:tok90_hot_vt8_tu.cu)
           [ -z "$omit_h90_attn" ] || continue ;;
       esac
@@ -943,7 +943,7 @@ for port in "${ports[@]}"; do
         *:flash90_4x4_8_hot_tu.cu|*:flash90_4x4_16_hot_tu.cu) med+=("$x") ;;
         *:flash90_4x4_8*_tu.cu|*:flash90_4x4_16*_tu.cu|*:flash90_long.cu|*:flash90_long_*_tu.cu) heavy+=("$x") ;;
         *:mx8grid12_tu.cu|*:mx8triin12_tu.cu) heavy+=("$x") ;;      # (the longest of an RTX 50 build after the drivers)
-        *:denoisegemm90_tu.cu|*:tok90_tu.cu|*:tok90_e8_tu.cu|*:tok90_hot_tu.cu|*:tok90_vt8_tu.cu|*:tok90_hot_vt8_tu.cu|*:gout90_tu.cu|*:gout90_bias_tu.cu|*:gout90_gin_tu.cu|*:gout90_gin_bias_tu.cu|*:tout90_tu.cu|*:flash90_keepkv_tu.cu|*:flash90_4x2_16_tu.cu|*:opmfused90_tu.cu|*:ofold_flash80_tu.cu)
+        *:denoisegemm90_tu.cu|*:denoisegemm90_b_tu.cu|*:tok90_tu.cu|*:tok90_e8_tu.cu|*:tok90_hot_tu.cu|*:tok90_vt8_tu.cu|*:tok90_hot_vt8_tu.cu|*:gout90_tu.cu|*:gout90_bias_tu.cu|*:gout90_gin_tu.cu|*:gout90_gin_bias_tu.cu|*:tout90_tu.cu|*:flash90_keepkv_tu.cu|*:flash90_4x2_16_tu.cu|*:opmfused90_tu.cu|*:ofold_flash80_tu.cu)
           med+=("$x") ;;
         *) rest+=("$x") ;;
       esac
@@ -977,7 +977,7 @@ for port in "${ports[@]}"; do
     for x in "${others[@]}"; do
       case "$port:${x##*/}" in
         *:kshard*_tu.cu|*:ofold_driver_tu.cu|*:diffusion_driver_tu.cu|*:trunk_driver_tu.cu) first+=("$x") ;;
-        af3:ginw90_tu.cu|af3:flash90_d1664_tu.cu|af2:flash90_d32_tu.cu) long_h90+=("$x") ;;
+        af3:ginw90_tu.cu|af3:ginw90_many_tu.cu|af3:flash90_d1664_tu.cu|af2:flash90_d32_tu.cu) long_h90+=("$x") ;;
         *) remaining+=("$x") ;;
       esac
     done
@@ -1008,7 +1008,7 @@ for port in "${ports[@]}"; do
           ofold_driver_tu.cu) unit_mib=1536 ;;
           kshard*_tu.cu)
             unit_mib=4608; case "$port" in ef2|msap) unit_mib=7168 ;; rfd4p) unit_mib=5632 ;; esac ;;
-          denoisegemm90_tu.cu|ef2gemm90_tu.cu|ginw90_tu.cu) unit_mib=3072 ;;
+          denoisegemm90_tu.cu|denoisegemm90_b_tu.cu|ef2gemm90_tu.cu|ginw90_tu.cu|ginw90_many_tu.cu) unit_mib=3072 ;;
           flash90_4x4*|flash90_long*) unit_mib=2560 ;;
           *) unit_mib=1024 ;;
         esac

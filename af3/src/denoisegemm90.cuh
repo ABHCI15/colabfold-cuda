@@ -51,6 +51,11 @@ namespace dgemm90 {
 #else
 #define DG90_IMPL inline
 #endif
+#if defined(LF_DENOISEGEMM90_PART)
+#define LF_DG90_PART(n) (LF_DENOISEGEMM90_PART == (n))
+#else
+#define LF_DG90_PART(n) 1
+#endif
 struct Fp8P {
   CUtensorMap tmX, tmW, tmOut;
   int M, K;
@@ -3169,6 +3174,7 @@ inline void launchQkvHybridT(const half* x16, const half* w16KM, const uint8_t* 
   }
 }
 
+#if LF_DG90_PART(2)
 DG90_IMPL void launchQkvHybrid(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
                             const float* xSc, const float* wSc, half* out, int M, int NQ,
                             uint8_t* vt = nullptr, int ntok = 0) {
@@ -3180,6 +3186,7 @@ DG90_IMPL void launchQkvHybrid(const half* x16, const half* w16KM, const uint8_t
   else if (hybP == 2)      launchQkvHybridT<144, 4, 144, 4, 2>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ, vt, ntok);
   else                     launchQkvHybridT<192, 4, 192, 4, 0>(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ, vt, ntok);
 }
+#endif
 
 struct alignas(64) QkvAllE8P {
   CUtensorMap tmW8, tmX8, tmOut64, tmOutTail, tmQk8_64, tmQk8_Tail;
@@ -3194,7 +3201,7 @@ struct alignas(64) QkvAllE8P {
 // pre-PDL weight preload, per-WG barrier.cta.sync TMA store overlap, and optional fused E4M3 V^T write.
 __global__ void __launch_bounds__(512, 1)
 qkvAllE8_144WsPersistK(const __grid_constant__ QkvAllE8P p)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF && LF_DG90_PART(2)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BW = 192, BM = 144, ST = 4;
@@ -3545,7 +3552,7 @@ qkvAllE8_144WsPersistK(const __grid_constant__ QkvAllE8P p)
 // 100% SHA-256 bit-exact to qkvAllE8_144WsPersistK.
 __global__ void __launch_bounds__(512, 1)
 qkvAllE8_144WResK(const __grid_constant__ QkvAllE8P p)
-#if LF_OWN_DIFF
+#if LF_OWN_DIFF && LF_DG90_PART(2)
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
   constexpr int BW = 192, BM = 144, ST_X = 3;
@@ -3876,6 +3883,7 @@ qkvAllE8_144WResK(const __grid_constant__ QkvAllE8P p)
 #ifndef LF_QKV_WRES
 #define LF_QKV_WRES 1
 #endif
+#if LF_DG90_PART(2)
 DG90_IMPL void launchQkvAllE8(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc,
                               half* out, int M, int NQ, uint8_t* vt = nullptr, int ntok = 0,
                               uint8_t* qk8 = nullptr, const float* qBiasSc = nullptr) {
@@ -3942,6 +3950,7 @@ DG90_IMPL void launchQkvAllE8(const uint8_t* x8, const uint8_t* w8, const float*
   const unsigned grid = (unsigned)std::min(nBlocks, rot7 ? 112 : sms);
   pdlLaunch(qkvAllE8_144WsPersistK, dim3(grid), dim3(512), smem, p);
 }
+#endif
 
 inline int fp8WsMode() {
   static const int m = 2;
@@ -3968,11 +3977,12 @@ inline bool fp8Exact144() {
   static const bool on = true;
   return on;
 }
-DG90_IMPL void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, bool wsSmall = true) {
-  const int e1w = fp8Exact1wMask();
 #ifndef LF_DG_EXACT1W_132
 #define LF_DG_EXACT1W_132 1
 #endif
+#if LF_DG90_PART(2)
+DG90_IMPL void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, bool wsSmall = true) {
+  const int e1w = fp8Exact1wMask();
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (M <= 128)       launchFp8Tile<1, 32, 6, 2>(x8, w8, out, M, 768, 768, alpha);
   else if (M <= 512)  launchFp8Tile<1, 64, 6, 2>(x8, w8, out, M, 768, 768, alpha);
@@ -4027,6 +4037,7 @@ DG90_IMPL void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M
     else                        launchFp8Ws<3, 104, 6>(x8, w8, out, M, 768, 1536, alpha);
   }
 }
+#endif
 
 // ZeroY 3-WG FP16 C = X @ W^T (BM=192, BN=192, BK=64, ST=4, 192 KB SMEM, REG:122 STACK:0, C751x=0):
 // 1+1 boxR=192 TMA loads, PDL weight preload, early PDL_TRIGGER() for tok90, and 4-shuffle ZeroY direct STG.128.
@@ -5535,6 +5546,7 @@ f16TileHyb192_256WsPersistK(const __grid_constant__ F16HybP p)
 ;
 #endif
 
+#if LF_DG90_PART(2)
 DG90_IMPL void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, int M, int N, int K) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (LF_STRIP192_128 && (dgemm16HaccMask() & 1) && sms >= 132 && N == 3072 && K == 768 && M > 6720 && M <= 7040) {
@@ -5657,6 +5669,7 @@ DG90_IMPL void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, 
   if (dgemm16HaccMask() & 1) launchF16ZeroY192Impl<true>(p, N, K, sms, persOn);
   else                       launchF16ZeroY192Impl<false>(p, N, K, sms, persOn);
 }
+#endif
 
 
 template <int KFIX = 0>
@@ -6705,6 +6718,7 @@ inline void launchF16ZeroYMix(const half* x, const half* wKMajor, half* out, int
   pdlLaunch(f16ZeroYMixK<KFIX, SCALE, HACC>, dim3((unsigned)sms), dim3(384), smem, p);
 }
 
+#if LF_DG90_PART(2)
 inline void launchFp8ZeroY192(const uint8_t* x8, const uint8_t* w8, half* out, int M, int N, int K, float alpha) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const int e1w = fp8Exact1wMask();
@@ -6810,6 +6824,7 @@ inline void launchFp8ZeroY192(const uint8_t* x8, const uint8_t* w8, half* out, i
     clusterLaunch2D(fp8ZeroY192K<0>, gr, dim3(384), smem, 1, clY, true, p);
   }
 }
+#endif
 
 template <bool HACC>
 inline void launchF16ZeroY192OutImpl(const F16Zy192P& p, int N, int K, float alpha, int sms) {
@@ -6859,6 +6874,7 @@ inline void launchF16ZeroY192OutImpl(const F16Zy192P& p, int N, int K, float alp
 #ifndef LF_OUT_ONE_WAVE
 #define LF_OUT_ONE_WAVE 1      // (96-column output tiles where they make one wave: WARP's f16ZeroY1WgN96K and 2WgN96K, here with f32 sums)
 #endif
+#if LF_DG90_PART(1)
 DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha = 1.f, bool hacc = false) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const int exact1wMask = 31;
@@ -6960,6 +6976,7 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
   if (hacc) launchF16ZeroY192OutImpl<true>(p, N, K, alpha, sms);
   else      launchF16ZeroY192OutImpl<false>(p, N, K, alpha, sms);
 }
+#endif
 
 // --- Pure-16-bit 2:4 Sparse Down projection (TMA-sE BK=128 wgmma.sp SS, PDL weight preload, 0 C751x, 0 spills) ---
 struct F16SpP {
@@ -7173,6 +7190,7 @@ inline void launchSpTmaShape(const half* xComp, const uint32_t* meta, const half
   }
 }
 
+#if LF_DG90_PART(2)
 DG90_IMPL void launchF16SpDown(const half* xComp, const uint32_t* meta, const half* wKMajor, half* out, int M, int N, int K, bool hacc = true) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   static const int spMode = 0; // 0=auto, 1=64x128, 2=128x128, 3=192x128, 4=192x192
@@ -7189,6 +7207,7 @@ DG90_IMPL void launchF16SpDown(const half* xComp, const uint32_t* meta, const ha
   else if (pick == 4) launchSpTmaShape<3, 192, 3>(xComp, meta, wKMajor, out, M, N, K, hacc, sms);
   else                launchSpTmaShape<2, 128, 4>(xComp, meta, wKMajor, out, M, N, K, hacc, sms);
 }
+#endif
 
 // --- Stage 3: FP16 q/k/v/g (M x 768 @ 3072 x 768^T -> f16[M, 3072]) ---
 inline bool useF16Qkv(int M, int K, int N) {
@@ -7201,6 +7220,7 @@ inline bool useF16Qkv224(int M, int K, int N) {
   const int mt224 = (M + 223) / 224;
   return qkv224 >= 2 || (mt224 * 12 <= sms);
 }
+#if LF_DG90_PART(1)
 DG90_IMPL void runF16Qkv(const half* x, const half* wKMajor, half* out, int M) {
   static const bool qkv200_144 = true;
   const bool h = (dgemm16HaccMask() & 1) != 0;
@@ -7290,7 +7310,9 @@ DG90_IMPL void runF16Out(const half* x, const half* wKMajor, half* out, int M, f
   else if (M > 1216 && M <= 1368 && OUT152) launchF16Ct<1, 152, 8, 1, false, 768>(x, wKMajor, out, M, 768, 768, 1.f, h);   // (9 row tiles: 108 CTAs, ST=8, K=768)
   else                launchF16Ct<1, 192,  5, 1>(x, wKMajor, out, M, 768, 768, 1.f, h);
 }
+#endif
 
+#if LF_DG90_PART(2)
 #if LF_CHAI_HN8_RHT
 DG90_IMPL void launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, bool had, bool bent = false) {
 #if LF_QKV_HAD256 == 2
@@ -7324,6 +7346,7 @@ DG90_IMPL void launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, i
   quantRowE4K<LF_QKV_HAD256 == 1><<<(unsigned)((M + 4) / 4), 128, 0, STREAM>>>(x, x8, xSc, M, K);
 }
 #endif
+#endif  // LF_DG90_PART(2)
 #if !defined(LF_DENOISEGEMM90_TU)
 // (the training programs, and ESMFold2, include this header without linking denoisegemm90_tu.cu, where zy8out90.cuh's one-wave
 // kernels are: there the forms above serve every size)

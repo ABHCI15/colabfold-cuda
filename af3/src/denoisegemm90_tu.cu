@@ -1,5 +1,7 @@
-// Separate translation unit for Hopper denoiser GEMM kernels (denoisegemm90.cuh).
+// Separate translation unit (part 1: FP16 QKV/Out/ZeroY192Out/F16Ct) for Hopper denoiser GEMM kernels.
+// Part 2 (FP8, zy8out90, qkvw8, ZeroY192, SpDown, PackColW8/QuantRowE4) lives in denoisegemm90_b_tu.cu.
 #define LF_DENOISEGEMM90_TU 1
+#define LF_DENOISEGEMM90_PART 1
 #include "tu_common.cuh"
 
 namespace {
@@ -27,74 +29,9 @@ static inline void pdlLaunch(K kernel, dim3 grid, dim3 block, size_t smem, Args&
 }
 
 #include "denoisegemm90.cuh"
-#include "zy8out90.cuh"
-#include "qkvw8.cuh"
 
 namespace dgemm90 {
 
-void tu_launchQkvBytes(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc, const float* qBias, uint8_t* qk8,
-                       uint8_t* vt, uint8_t* g8, int ntok, int samples, int sms, cudaStream_t stream, bool usePdl) {
-  gStream = stream; gPdl = usePdl;
-  zy8::launchQkvBytes(x8, w8, xSc, wSc, qBias, qk8, vt, g8, ntok, samples, sms);
-}
-
-#if LF_CHAI_HN8_RHT
-void tu_launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, bool had, bool bent, cudaStream_t stream) {
-  gStream = stream;
-  launchPackColW8(wKM, w8, wSc, N, K, had, bent);
-}
-void tu_launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, int K, bool had, bool bent, cudaStream_t stream) {
-  gStream = stream;
-  launchQuantRowE4(x, x8, xSc, M, K, had, bent);
-}
-#else
-void tu_launchPackColW8(const half* wKM, uint8_t* w8, float* wSc, int N, int K, bool had, cudaStream_t stream) {
-  gStream = stream;
-  launchPackColW8(wKM, w8, wSc, N, K, had);
-}
-void tu_launchQuantRowE4(const half* x, uint8_t* x8, float* xSc, int M, int K, bool had, cudaStream_t stream) {
-  gStream = stream;
-  launchQuantRowE4(x, x8, xSc, M, K, had);
-}
-#endif
-void tu_launchQkvHybrid(const half* x16, const half* w16KM, const uint8_t* x8, const uint8_t* w8,
-                        const float* xSc, const float* wSc, half* out, int M, int NQ, cudaStream_t stream, bool usePdl,
-                        uint8_t* vt, int ntok) {
-  gStream = stream; gPdl = usePdl;
-  launchQkvHybrid(x16, w16KM, x8, w8, xSc, wSc, out, M, NQ, vt, ntok);
-}
-void tu_launchQkvAllE8(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc,
-                       half* out, int M, int NQ, cudaStream_t stream, bool usePdl,
-                       uint8_t* vt, int ntok, uint8_t* qk8, const float* qBiasSc) {
-  gStream = stream; gPdl = usePdl;
-  launchQkvAllE8(x8, w8, xSc, wSc, out, M, NQ, vt, ntok, qk8, qBiasSc);
-}
-void tu_runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, bool wsSmall, cudaStream_t stream, bool usePdl) {
-  gStream = stream; gPdl = usePdl;
-  runFp8Out(x8, w8, out, M, alpha, wsSmall);
-}
-void tu_runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, cudaStream_t stream, bool usePdl) {
-  gStream = stream; gPdl = usePdl;
-  runFp8Down(x8, w8, out, M, alpha);
-}
-void tu_runZy8(bool down, const uint8_t* x8, const uint8_t* w8, half* out, int M, float alpha, int sms, cudaStream_t stream, bool usePdl) {
-  gStream = stream; gPdl = usePdl;
-  if (down) zy8::run<1536>(x8, w8, out, M, alpha, sms);
-  else      zy8::run<768>(x8, w8, out, M, alpha, sms);
-}
-void tu_runZy8Qkv(const uint8_t* x8, const uint8_t* w8, const float* xSc, const float* wSc, half* out, int M, int sms, cudaStream_t stream, bool usePdl) {
-  gStream = stream; gPdl = usePdl;
-  zy8::runQkv(x8, w8, xSc, wSc, out, M, sms);
-}
-void tu_runQkv16(const half* x, const half* w, half* out, int M, bool hacc, int sms, cudaStream_t stream, bool usePdl) {
-  gStream = stream; gPdl = usePdl;
-  if (hacc) zy8::runQkv16<true>(x, w, out, M, sms); else zy8::runQkv16<false>(x, w, out, M, sms);
-}
-void tu_runOut16(bool down, const half* x, const half* w, half* out, int M, bool hacc, int sms, cudaStream_t stream, bool usePdl) {
-  gStream = stream; gPdl = usePdl;
-  if (down) { if (hacc) zy8::runOut16<true, 1536>(x, w, out, M, sms); else zy8::runOut16<false, 1536>(x, w, out, M, sms); }
-  else      { if (hacc) zy8::runOut16<true, 768>(x, w, out, M, sms);  else zy8::runOut16<false, 768>(x, w, out, M, sms); }
-}
 void tu_runF16Qkv(const half* x, const half* wKMajor, half* out, int M, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
   runF16Qkv(x, wKMajor, out, M);
@@ -107,17 +44,9 @@ void tu_runF16Out(const half* x, const half* wKMajor, half* out, int M, float al
   gStream = stream; gPdl = usePdl;
   runF16Out(x, wKMajor, out, M, alpha);
 }
-void tu_launchF16ZeroY192(const half* x, const half* wKMajor, half* out, int M, int N, int K, cudaStream_t stream, bool usePdl) {
-  gStream = stream; gPdl = usePdl;
-  launchF16ZeroY192(x, wKMajor, out, M, N, K);
-}
 void tu_launchF16ZeroY192Out(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha, bool hacc, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
   launchF16ZeroY192Out(x, wKMajor, out, M, N, K, alpha, hacc);
-}
-void tu_launchF16SpDown(const half* xComp, const uint32_t* meta, const half* wKMajor, half* out, int M, int N, int K, bool hacc, cudaStream_t stream, bool usePdl) {
-  gStream = stream; gPdl = usePdl;
-  launchF16SpDown(xComp, meta, wKMajor, out, M, N, K, hacc);
 }
 void tu_launchF16Ct(int NW, int BM, int ST, int CTA_SM, bool SCALE, int KFIX,
                     const half* x, const half* wKMajor, half* out, int M, int N, int K,

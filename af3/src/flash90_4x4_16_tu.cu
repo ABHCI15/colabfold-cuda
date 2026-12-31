@@ -1689,9 +1689,10 @@ uint32_t* fl16TicketDev4x4(cudaStream_t stream) {
 #endif
 void run16_4x4L16(const Params&, int, cudaStream_t, bool);
 void run16_4x4L32(const Params&, int, cudaStream_t, bool);
+void run16_4x4L32B(const Params&, int, cudaStream_t, bool);
 void run16_4x4L48(const Params&, int, cudaStream_t, bool);
 void run16_4x4L64(const Params&, int, cudaStream_t, bool);
-template <int LAST, bool GATED>
+template <int LAST, bool GATED, int APPROX_MODE = 0>
 static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
   static const bool fl192s = true;
   static const int flSplit16Env = -1;
@@ -1998,16 +1999,20 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
     }
   };
   if (useApprox) {
-    // trim16::rf3 is only set for 4-head ungated models (rosettafold3, openbind0), never gated (>4 heads).
-    if constexpr (!GATED) {
-      trim16::dispatch([&](auto trimTag) {
-        goSp(std::true_type{}, trimTag);
-      });
-    } else {
-      goSp(std::true_type{}, std::false_type{});
+    if constexpr (APPROX_MODE != 2) {
+      // trim16::rf3 is only set for 4-head ungated models (rosettafold3, openbind0), never gated (>4 heads).
+      if constexpr (!GATED) {
+        trim16::dispatch([&](auto trimTag) {
+          goSp(std::true_type{}, trimTag);
+        });
+      } else {
+        goSp(std::true_type{}, std::false_type{});
+      }
     }
   } else {
-    goSp(std::false_type{}, std::false_type{});
+    if constexpr (APPROX_MODE != 1) {
+      goSp(std::false_type{}, std::false_type{});
+    }
   }
 }
 
@@ -2088,7 +2093,18 @@ void launchStreamRows16_4x4Qk16TU(const Params& p, int sms, int last, bool rowHe
 // (the hot unit holds forms only: no entry point)
 #elif defined(FL16_4X4_LAST)
 #if FL16_4X4_LAST == 32
+#if defined(FL16_4X4_L32_PART) && FL16_4X4_L32_PART == 2
+void run16_4x4L32B(const Params& p, int sms, cudaStream_t s, bool pdl) {
+  p.gate8 ? run16_4x4<32, true, 0>(p, sms, s, pdl) : run16_4x4<32, false, 2>(p, sms, s, pdl);
+}
+#elif defined(FL16_4X4_L32_PART) && FL16_4X4_L32_PART == 1
+void run16_4x4L32(const Params& p, int sms, cudaStream_t s, bool pdl) {
+  if (p.gate8 || !(p.approx && p.outSc >= 16.f)) run16_4x4L32B(p, sms, s, pdl);
+  else run16_4x4<32, false, 1>(p, sms, s, pdl);
+}
+#else
 FL16_4X4_UNIT(32, run16_4x4L32)
+#endif
 #elif FL16_4X4_LAST == 48
 FL16_4X4_UNIT(48, run16_4x4L48)
 #elif FL16_4X4_LAST == 64

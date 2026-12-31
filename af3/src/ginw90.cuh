@@ -2135,6 +2135,7 @@ __global__ void __launch_bounds__(NTHR, 1) ginw90F16K256(const __grid_constant__
 ;
 #endif
 
+#if !defined(LF_GINW90_MANY_TU)
 __global__ void packTransposeF16K(const half* __restrict__ src, half* __restrict__ dst, int C, int N, int secPad = 0)
 #if LF_OWN(0)
 {
@@ -2290,7 +2291,19 @@ __global__ void packSwzColWres320K(const uint8_t* __restrict__ w8, uint8_t* __re
 ;
 #endif
 #endif
+#endif  // !defined(LF_GINW90_MANY_TU)
 
+// Select once per launch. The ordinary PACK kernels use the same multiply as
+// a build without V-Smooth and never read vBias. Each tag owns its smem setup.
+template <class Launch>
+inline void dispatchPackV(const Params& p, Launch launch) {
+#if LF_VSMOOTH_WIDE
+  if (p.vBias) return launch(std::true_type{});
+#endif
+  launch(std::false_type{});
+}
+
+#if !defined(LF_GINW90_MANY_TU)
 #if defined(LF_GINW90_TU)
 #define GW90_API
 #else
@@ -2357,16 +2370,6 @@ GW90_API void launchF16_128TU(int C, unsigned grid, const Params& p, cudaStream_
   else go(std::integral_constant<int, 512>{});
 }
 
-// Select once per launch. The ordinary PACK kernels use the same multiply as
-// a build without V-Smooth and never read vBias. Each tag owns its smem setup.
-template <class Launch>
-inline void dispatchPackV(const Params& p, Launch launch) {
-#if LF_VSMOOTH_WIDE
-  if (p.vBias) return launch(std::true_type{});
-#endif
-  launch(std::false_type{});
-}
-
 GW90_API void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Params& p, cudaStream_t stream) {
   auto go = [&](auto cTag) {
     constexpr int CC = decltype(cTag)::value;
@@ -2421,6 +2424,7 @@ GW90_API void launchE4_128TU(int C, unsigned grid, bool k8q8, const Params& p, c
   else go(std::integral_constant<int, 512>{});
 }
 #undef GW90_API
+#endif  // !defined(LF_GINW90_MANY_TU)
 #else
 LF_H90_LAUNCH(void launchPackF16TU(const half* Wq, const half* Wb, half* w16, int C, int NQ, int heads, int secPad, size_t eQ, cudaStream_t stream));
 LF_H90_LAUNCH(void launchPackE4TU(const half* Wq, const half* Wb, uint8_t* w8, unsigned* mx, int C, int NQ, int heads, int secPad, size_t eQ, size_t eQp, bool k8q8, cudaStream_t stream));
