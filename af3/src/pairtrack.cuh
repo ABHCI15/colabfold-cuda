@@ -1405,7 +1405,7 @@ inline const float* plan(int np, size_t cs, int C, const float* lnS, const float
 #include "triingemm.cuh"
 #include "widei8_80.cuh"
 #ifndef LF_UP_PAGE_SM89
-#define LF_UP_PAGE_SM89 0
+#define LF_UP_PAGE_SM89 1
 #endif
 namespace widegemm80 {
 // Wide pair transition (C in {320, 448} on all non-Hopper sm_80+; C = 384 on RTX 30, 512 on RTX 30 and 50: useTransition).
