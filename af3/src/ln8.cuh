@@ -4,6 +4,7 @@
 #include <cuda_fp16.h>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #if defined(LF_TRIM16_SM89) && LF_TRIM16_SM89
 #include <cstring>
 #include "trim16.h"
@@ -24,7 +25,29 @@
 #ifndef LF_LN8_SM80
 #define LF_LN8_SM80 1
 #endif
-#if LF_LN8 && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || (LF_LN8_SM89 && __CUDA_ARCH__ == 890) || (LF_LN8_SM86 && __CUDA_ARCH__ == 860) || (LF_LN8_SM80 && __CUDA_ARCH__ == 800))
+// Opt-in GB10 (sm_121) switch under LF_LN8 (0 = off, 1 = on).
+#ifndef LF_LN8_SM121
+#define LF_LN8_SM121 0
+#endif
+#if (LF_LN8_SM121) != 0 && (LF_LN8_SM121) != 1
+#error "LF_LN8_SM121 must be 0 or 1"
+#endif
+// Check the value seen by the preprocessor, which treats unknown names as zero.
+static_assert(
+    !std::is_same_v<std::remove_cv_t<decltype((LF_LN8_SM121))>, bool> &&
+    ((LF_LN8_SM121) == 0 || (LF_LN8_SM121) == 1) &&
+    (LF_LN8_SM121) == (
+#if (LF_LN8_SM121)
+      1
+#else
+      0
+#endif
+    ),
+    "LF_LN8_SM121 must be 0 or 1");
+#if LF_LN8 && defined(__CUDA_ARCH__) && \
+    (__CUDA_ARCH__ == 1200 || (LF_LN8_SM89 && __CUDA_ARCH__ == 890) || \
+     (LF_LN8_SM86 && __CUDA_ARCH__ == 860) || (LF_LN8_SM80 && __CUDA_ARCH__ == 800) || \
+     (LF_LN8_SM121 && __CUDA_ARCH__ == 1210))
 #define LN8_DEVICE 1
 #else
 #define LN8_DEVICE 0
