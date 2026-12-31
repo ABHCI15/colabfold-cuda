@@ -104,6 +104,25 @@
 #elif LF_OFOLD_COMBINE_CS_ILP == 1 && !LF_OFOLD_PAIRFUSE80_V3
 #warning "LF_OFOLD_COMBINE_CS_ILP requires LF_OFOLD_PAIRFUSE80_V3=1"
 #endif
+#ifndef LF_OFOLD_TRI_NV4
+#define LF_OFOLD_TRI_NV4 0
+#endif
+#if LF_OFOLD_TRI_NV4 < 0 || LF_OFOLD_TRI_NV4 > 1
+#error "LF_OFOLD_TRI_NV4 must be 0 or 1"
+#elif LF_OFOLD_TRI_NV4 == 1 && !(PF80_HAS_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120900)
+#warning "LF_OFOLD_TRI_NV4=1 requires PF80_HAS_MX8 (V3, FLASH80_V2, DENSE_MX8, DENSE_MX8_TRI, LIN80, PAIRFUSE80_MX8) and CUDA >= 12.9; ignored"
+#endif
+#if LF_OFOLD_TRI_NV4 == 1 && PF80_HAS_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120900
+#include "ofold_tri_nv4.cuh"
+#endif
+#ifndef LF_OFOLD_TRI_GATE_OUT_FUSE
+#define LF_OFOLD_TRI_GATE_OUT_FUSE 0
+#endif
+#if LF_OFOLD_TRI_GATE_OUT_FUSE < 0 || LF_OFOLD_TRI_GATE_OUT_FUSE > 1
+#error "LF_OFOLD_TRI_GATE_OUT_FUSE must be 0 or 1"
+#elif LF_OFOLD_TRI_GATE_OUT_FUSE == 1 && !(PF80_HAS_MX8 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120900)
+#warning "LF_OFOLD_TRI_GATE_OUT_FUSE=1 requires PF80_HAS_MX8 (V3, FLASH80_V2, DENSE_MX8, DENSE_MX8_TRI, LIN80, PAIRFUSE80_MX8) and CUDA >= 12.9; ignored"
+#endif
 
 #ifndef LF_OFOLD_RHAD64_I8
 #define LF_OFOLD_RHAD64_I8 0
@@ -2372,6 +2391,262 @@ triOutProjGateAddLn512K(const half* __restrict__ ah, const half* __restrict__ wO
 ;
 #endif
 
+#if PF80_HAS_MX8 && LF_OFOLD_TRI_GATE_OUT_FUSE == 1 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120900
+// Fused MXFP8 gate (xQ @ wGate^T) + FP16 triOutProj (ah @ wOut^T) + z += o * sigm(g) + LN -> xQ (MXFP8).
+// Eliminates the 42.5 MiB g buffer write+read (311 GB HBM on 8x5v). In-place xQ/xSc is safe: Phase 1 reads all 64 rows
+// before the post-ch=3 barrier, and Phase 2 writes each row's disjoint 4-byte 128x4 scale word.
+template <bool FUSE_BIAS_H4>
+__global__ void __launch_bounds__(256, 2)
+triGateOutProjAddLn512K(const half* __restrict__ ah, const half* __restrict__ wOut,
+                        const uint8_t* __restrict__ wGQ, const uint8_t* __restrict__ wGSc,
+                        __nv_bfloat16* __restrict__ z,
+                        uint8_t* __restrict__ xQ, uint8_t* __restrict__ xSc,
+                        size_t rows, size_t padRows,
+                        const float* __restrict__ wNext, const float* __restrict__ bNext, float eps,
+                        const half* __restrict__ biasW, half* __restrict__ biasTH, float* __restrict__ biasF,
+                        size_t rowBase, int T, int Tpad)
+#if LF_OFOLD_OWN(8)
+{
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) && defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 9))
+  __shared__ __align__(16) uint8_t sA_ah[4][64 * 64];  // 16384 B
+  __shared__ __align__(16) uint8_t sScA[64][16];       // 1024 B
+  __shared__ __align__(16) union {
+    uint8_t sB_o[2][128 * 64];                         // 16384 B
+    struct {
+      uint8_t sA_x[2][64 * 64];                        // 8192 B
+      uint8_t sB_g[2][128 * 64];                       // 16384 B
+      uint8_t sScB[128][16];                           // 2048 B
+    } mx;
+    uint32_t sOutH2[64][64];                           // 16384 B
+  } u;                                                 // total = 44032 B (43 KB) -> 2 CTAs/SM
+
+  auto mmaMx8 = [](float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1, uint32_t sfa, uint32_t sfb) {
+    asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X.f32.e4m3.e4m3.f32.ue8m0 "
+      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, %10, {0,0}, %11, {0,0};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+  };
+  auto sfOff = [](int row, int kb) -> size_t {
+    return (size_t)((row >> 7) * 4 + (kb >> 2)) * 512u
+         + (size_t)(row & 31) * 16u + (size_t)((row & 127) >> 5) * 4u + (size_t)(kb & 3);
+  };
+
+  const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int wm = warp & 1, wn = warp >> 1;
+  const size_t m0 = (size_t)blockIdx.x * 64u;
+  if (m0 < rows) {
+    const int ac16 = tid & 15, ar0 = tid >> 4, akTile = ac16 >> 2, aSub = ac16 & 3;
+    const uint32_t sAhBase = pf80_su32(sA_ah[akTile]);
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      const int lr = ar0 + p * 16;
+      const size_t gr = m0 + (size_t)lr;
+      pf80_cp16_sz(sAhBase + (uint32_t)pf80_sw64(lr, aSub),
+                   ah + (gr < rows ? gr : 0u) * 128u + (size_t)(ac16 << 3), (gr < rows) ? 16 : 0);
+    }
+    {
+      const int sr = tid >> 2, skt = tid & 3;
+      const size_t gr = m0 + (size_t)sr;
+      *reinterpret_cast<uint32_t*>(&sScA[sr][skt * 4]) =
+          (gr < rows) ? *reinterpret_cast<const uint32_t*>(xSc + sfOff((int)gr, skt * 4)) : 0u;
+    }
+    const int bc16 = tid & 3, br0 = tid >> 2;
+    const uint32_t bSwOff = (uint32_t)pf80_sw64(br0, bc16);
+    const uint32_t sBo0 = pf80_su32(u.sB_o[0]), sBo1 = pf80_su32(u.sB_o[1]);
+    const uint32_t sAx0 = pf80_su32(u.mx.sA_x[0]), sAx1 = pf80_su32(u.mx.sA_x[1]);
+    const uint32_t sBg0 = pf80_su32(u.mx.sB_g[0]), sBg1 = pf80_su32(u.mx.sB_g[1]);
+    const int aRowBase = wm * 32 + (lane & 15), aC16 = lane >> 4;
+    const uint32_t aOff0 = (uint32_t)pf80_sw64(aRowBase, aC16);
+    const uint32_t aOff1 = (uint32_t)pf80_sw64(aRowBase, 2 + aC16);
+    const int bRowBase = wn * 32 + (lane & 7) + ((lane >> 4) << 3), bC16 = (lane >> 3) & 1;
+    const uint32_t bOff0 = (uint32_t)pf80_sw64(bRowBase, bC16);
+    const uint32_t bOff1 = (uint32_t)pf80_sw64(bRowBase, 2 + bC16);
+    const int gLane = lane >> 2, tig = lane & 3;
+    const int epiLr0 = wm * 32 + gLane, epiLr1 = epiLr0 + 8, epiXor0 = (epiLr0 & 7) << 2;
+    const int aScR0 = wm * 32 + gLane + (tig == 1 ? 8 : 0), bScR0 = wn * 32 + gLane;
+    auto loadBo = [&](uint32_t dst, int n0, int kt) {
+      const size_t kOff = (size_t)(kt * 32 + (bc16 << 3));
+      pf80_cp16_ca(dst + bSwOff, wOut + (size_t)(n0 + br0) * 128u + kOff);
+      pf80_cp16_ca(dst + bSwOff + 4096u, wOut + (size_t)(n0 + br0 + 64) * 128u + kOff);
+    };
+    loadBo(sBo0, 0, 0);
+    pf80_cp_commit();
+    for (int ch = 0; ch < 4; ++ch) {
+      const int n0 = ch * 128;
+      const size_t colIdx8 = (size_t)(ch * 16 + ac16);
+      pf80_cp_wait<0>();
+      __syncthreads();
+      float oAcc[2][4][4] = {};
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const uint32_t curB = (k & 1) ? sBo1 : sBo0;
+        if (k + 1 < 4) { loadBo((k & 1) ? sBo0 : sBo1, n0, k + 1); pf80_cp_commit(); }
+        const uint32_t curA = pf80_su32(sA_ah[k]);
+        uint32_t a0[2][4], a1[2][4], b[2][4];
+        pf80_ldsm4(a0[0], curA + aOff0); pf80_ldsm4(a0[1], curA + aOff0 + 1024u);
+        pf80_ldsm4(a1[0], curA + aOff1); pf80_ldsm4(a1[1], curA + aOff1 + 1024u);
+        pf80_ldsm4(b[0], curB + bOff0); pf80_ldsm4(b[1], curB + bOff0 + 1024u);
+#pragma unroll
+        for (int nj = 0; nj < 2; ++nj)
+#pragma unroll
+          for (int mi = 0; mi < 2; ++mi) {
+            pf80_mmaF16(oAcc[mi][2 * nj], a0[mi], b[nj][0], b[nj][1]);
+            pf80_mmaF16(oAcc[mi][2 * nj + 1], a0[mi], b[nj][2], b[nj][3]);
+          }
+        pf80_ldsm4(b[0], curB + bOff1); pf80_ldsm4(b[1], curB + bOff1 + 1024u);
+#pragma unroll
+        for (int nj = 0; nj < 2; ++nj)
+#pragma unroll
+          for (int mi = 0; mi < 2; ++mi) {
+            pf80_mmaF16(oAcc[mi][2 * nj], a1[mi], b[nj][0], b[nj][1]);
+            pf80_mmaF16(oAcc[mi][2 * nj + 1], a1[mi], b[nj][2], b[nj][3]);
+          }
+        if (k + 1 < 4) { pf80_cp_wait<0>(); __syncthreads(); }
+      }
+      __syncthreads();
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        const size_t gr = m0 + (size_t)(ar0 + p * 16);
+        if (gr < rows) {
+          const void* zp = reinterpret_cast<const uint4*>(z + gr * 512u) + colIdx8;
+          asm volatile("prefetch.global.L2 [%0];\n" :: "l"(zp));
+        }
+      }
+      {
+        const int sr0 = tid >> 2, skt = tid & 3;
+        *reinterpret_cast<uint32_t*>(&u.mx.sScB[sr0][skt * 4]) =
+            *reinterpret_cast<const uint32_t*>(wGSc + sfOff(n0 + sr0, skt * 4));
+        *reinterpret_cast<uint32_t*>(&u.mx.sScB[sr0 + 64][skt * 4]) =
+            *reinterpret_cast<const uint32_t*>(wGSc + sfOff(n0 + sr0 + 64, skt * 4));
+      }
+      auto loadMx = [&](uint32_t dAx, uint32_t dBg, int k) {
+        const int kOff = k * 64 + (bc16 << 4);
+        const size_t gr = m0 + (size_t)br0;
+        pf80_cp16_sz(dAx + bSwOff, xQ + (gr < rows ? gr : 0u) * 512u + (size_t)kOff, (gr < rows) ? 16 : 0);
+        pf80_cp16_sz(dBg + bSwOff, wGQ + (size_t)(n0 + br0) * 512u + (size_t)kOff, 16);
+        pf80_cp16_sz(dBg + bSwOff + 4096u, wGQ + (size_t)(n0 + br0 + 64) * 512u + (size_t)kOff, 16);
+      };
+      loadMx(sAx0, sBg0, 0);
+      pf80_cp_commit();
+      pf80_cp_wait<0>();
+      __syncthreads();
+      float gAcc[2][4][4] = {};
+#pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        const uint32_t curAx = (k & 1) ? sAx1 : sAx0;
+        const uint32_t curBg = (k & 1) ? sBg1 : sBg0;
+        if (k + 1 < 8) { loadMx((k & 1) ? sAx0 : sAx1, (k & 1) ? sBg0 : sBg1, k + 1); pf80_cp_commit(); }
+        const int kb0 = k * 2;
+        uint32_t saP[2], sbP[4];
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+          saP[mi] = (tig < 2) ? (uint32_t)(*reinterpret_cast<const uint16_t*>(&sScA[aScR0 + mi * 16][kb0])) : 0u;
+#pragma unroll
+        for (int nj = 0; nj < 2; ++nj) {
+          sbP[2 * nj]     = (tig == 0) ? (uint32_t)(*reinterpret_cast<const uint16_t*>(&u.mx.sScB[bScR0 + nj * 16][kb0])) : 0u;
+          sbP[2 * nj + 1] = (tig == 0) ? (uint32_t)(*reinterpret_cast<const uint16_t*>(&u.mx.sScB[bScR0 + nj * 16 + 8][kb0])) : 0u;
+        }
+#pragma unroll
+        for (int sk = 0; sk < 2; ++sk) {
+          const uint32_t aSk = (uint32_t)pf80_sw64(aRowBase, sk * 2 + aC16);
+          const uint32_t bSk = (uint32_t)pf80_sw64(bRowBase, sk * 2 + bC16);
+          const int sh = sk * 8;
+          uint32_t af[2][4];
+#pragma unroll
+          for (int mi = 0; mi < 2; ++mi) pf80_ldsm4(af[mi], curAx + aSk + (uint32_t)(mi * 1024));
+#pragma unroll
+          for (int nj = 0; nj < 2; ++nj) {
+            uint32_t bf[4];
+            pf80_ldsm4(bf, curBg + bSk + (uint32_t)(nj * 1024));
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+              mmaMx8(gAcc[mi][2 * nj], af[mi], bf[0], bf[1], (saP[mi] >> sh) & 0xffu, (sbP[2 * nj] >> sh) & 0xffu);
+              mmaMx8(gAcc[mi][2 * nj + 1], af[mi], bf[2], bf[3], (saP[mi] >> sh) & 0xffu, (sbP[2 * nj + 1] >> sh) & 0xffu);
+            }
+          }
+        }
+        if (k + 1 < 8) { pf80_cp_wait<0>(); __syncthreads(); }
+      }
+      __syncthreads();
+#pragma unroll
+      for (int mi = 0; mi < 2; ++mi) {
+        const int r0s = epiLr0 + mi * 16, r1s = epiLr1 + mi * 16;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const int col = (wn * 16 + j * 4 + tig) ^ epiXor0;
+          u.sOutH2[r0s][col] = pf80_packH2(oAcc[mi][j][0] * pf80_fastSigm(gAcc[mi][j][0]),
+                                           oAcc[mi][j][1] * pf80_fastSigm(gAcc[mi][j][1]));
+          u.sOutH2[r1s][col] = pf80_packH2(oAcc[mi][j][2] * pf80_fastSigm(gAcc[mi][j][2]),
+                                           oAcc[mi][j][3] * pf80_fastSigm(gAcc[mi][j][3]));
+        }
+      }
+      __syncthreads();
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        const int lr = ar0 + p * 16;
+        const size_t gr = m0 + (size_t)lr;
+        if (gr < rows) {
+          const uint4 oU = *reinterpret_cast<const uint4*>(&u.sOutH2[lr][(ac16 * 4) ^ ((lr & 7) << 2)]);
+          uint4* __restrict__ zPtr = reinterpret_cast<uint4*>(z + gr * 512u) + colIdx8;
+          float zv[8], ov[8];
+          unpackBf16x8(*zPtr, zv);
+          unpackHalfx8(oU, ov);
+#pragma unroll
+          for (int m = 0; m < 8; ++m) zv[m] += ov[m];
+          *zPtr = packBf16x8(zv);
+        }
+      }
+      __syncthreads();
+      if (ch + 1 < 4) { loadBo(sBo0, (ch + 1) * 128, 0); pf80_cp_commit(); }
+    }
+  }
+
+  float wnReg[16], bnReg[16];
+  pf80_preloadAffine512(wnReg, bnReg, wNext, bNext, lane);
+  for (int s = 0; s < 8; ++s) {
+    const size_t r = m0 + (size_t)(warp + s * 8);
+    if (r >= padRows) break;
+    if (r >= rows) {
+      pf80_zeroSc512Mx8(xSc, (int)r, lane);
+      continue;
+    }
+    uint4* zr = reinterpret_cast<uint4*>(z + r * 512u);
+    float v[16];
+    float sum = 0.f;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+      unpackBf16x8(__ldcs(&zr[k * 32 + lane]), v + k * 8);
+      const float* vs = v + k * 8;
+      sum += ((vs[0] + vs[1]) + (vs[2] + vs[3])) + ((vs[4] + vs[5]) + (vs[6] + vs[7]));
+    }
+    const float mu = warpSum32(sum) * (1.f / 512.f);
+    float var = 0.f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) { const float d = v[i] - mu; v[i] = d; var += d * d; }
+    const float inv = rsqrtf(warpSum32(var) * (1.f / 512.f) + eps);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) v[i] = fmaf(v[i] * inv, wnReg[i], bnReg[i]);
+    pf80_quantReg512ToMx8(v, xQ, xSc, (int)r, lane);
+    if constexpr (FUSE_BIAS_H4) {
+      const size_t globalRow = rowBase + r;
+      const int rowI = (int)(globalRow / (size_t)T);
+      const int colJ = (int)(globalRow - (size_t)rowI * (size_t)T);
+      projectBiasH4FromReg512(v, biasW, biasTH, biasF, rowI, colJ, T, Tpad, globalRow, lane);
+    }
+  }
+#else
+  (void)ah; (void)wOut; (void)wGQ; (void)wGSc; (void)z; (void)xQ; (void)xSc;
+  (void)rows; (void)padRows; (void)wNext; (void)bNext; (void)eps;
+  (void)biasW; (void)biasTH; (void)biasF; (void)rowBase; (void)T; (void)Tpad;
+  __trap();
+#endif
+}
+#else
+;
+#endif
+#endif
+
 // V3 Mega-Fusion #2: Fused K=128 -> N=512 triAttnStart output_projection (HMMA.16816, BM=128, BK=32, 8 warps)
 // + residual add into z + transpose + triAttnEnd LayerNorm -> (xEndI8/xEndSc OR xEndH) + optional H=4 eaBias!
 // Eliminates the 1 GB updH write + read and updH buffer completely. 48.0 KB SMEM -> 2 CTAs/SM (16 warps/SM).
@@ -3836,6 +4111,10 @@ inline void applyCarveout89() {
   setMax((const void*)&triOutProjGateAddLn512K<false, false, true>);
   setMax((const void*)&triOutProjGateAddLn512K<false, true, true>);
   setMax((const void*)&triAttnStartOutProjAddTransposeLn512K<false, true, true>);
+#if LF_OFOLD_TRI_GATE_OUT_FUSE == 1 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120900
+  setMax((const void*)&triGateOutProjAddLn512K<false>);
+  setMax((const void*)&triGateOutProjAddLn512K<true>);
+#endif
 #endif
   s_done[dev] = 1;
 }
@@ -5183,6 +5462,25 @@ inline void triMultFused80Mx8(const L& p, __nv_bfloat16* z, uint8_t* xQ, uint8_t
   const size_t P = (size_t)T * (size_t)T;
   const half* wLR4Dmx = lin80::getConcat4Half(p("left_projection/weight").h, Hm, p("left_gate_projection/weight").h, Hm,
                                               p("right_projection/weight").h, Hm, p("right_gate_projection/weight").h, Hm, C);
+#if LF_OFOLD_TRI_NV4 == 1 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120900
+  const int maxRowsDmxNv4 = (int)std::max<size_t>(1, ((size_t)128 << 20) / ((size_t)T * (size_t)(4 * Hm)));
+  const int TpNv4 = (T + 63) & ~63;
+  bool useTriNv4 = (T >= 416 && Hm == 128 && (outgoing || maxRowsDmxNv4 >= 32) &&
+                    trinv4::st().ready() && trinv4::st().ensurePlan(TpNv4, TpNv4, TpNv4, Hm, CUDA_R_16BF));
+  const int rowsPerPageNv4 = std::min(T, 32);
+  const size_t pageRowsNv4 = (size_t)rowsPerPageNv4 * (size_t)T;
+  const bool needRepackNv4 = useTriNv4 && ((pageRowsNv4 & 127u) != 0);
+  dmx8::TmpGuard<uint8_t> xScSubNv4(needRepackNv4 ? dmx8::sfSize((int)pageRowsNv4, C) : 0, /*allowFail=*/true);
+  if (needRepackNv4 && !xScSubNv4) useTriNv4 = false;
+  const int Tp = useTriNv4 ? TpNv4 : ((T + 31) & ~31);
+#if LF_OFOLD_TRI_LR4_L2
+  const int rowsPerPage = std::min(T, 32);
+#else
+  const int rowsPerPage = useTriNv4 ? rowsPerPageNv4 : std::min(T, (maxRowsDmxNv4 / 128) * 128);
+#endif
+  const size_t qMat = useTriNv4 ? ((size_t)Tp * (size_t)(Tp >> 1)) : ((size_t)Tp * (size_t)Tp);
+  const size_t sOne = useTriNv4 ? trinv4::sfSize(Tp, Tp) : dmx8::sfSize(Tp, Tp);
+#else
   const int Tp = (T + 31) & ~31;
 #if LF_OFOLD_TRI_LR4_L2
   const int rowsPerPage = std::min(T, 32);
@@ -5192,6 +5490,7 @@ inline void triMultFused80Mx8(const L& p, __nv_bfloat16* z, uint8_t* xQ, uint8_t
 #endif
   const size_t qMat = (size_t)Tp * (size_t)Tp;
   const size_t sOne = dmx8::sfSize(Tp, Tp);
+#endif
   dmx8::TmpGuard<uint8_t> aQ((size_t)Hm * qMat, /*allowFail=*/false);
   dmx8::TmpGuard<uint8_t> bQ((size_t)Hm * qMat, /*allowFail=*/false);
   dmx8::TmpGuard<uint8_t> aSc((size_t)Hm * sOne, /*allowFail=*/false);
@@ -5202,9 +5501,13 @@ inline void triMultFused80Mx8(const L& p, __nv_bfloat16* z, uint8_t* xQ, uint8_t
   dmx8::TmpGuard<half> lr4((size_t)rowsPerPage * (size_t)T * (size_t)(4 * Hm), /*allowFail=*/false);
   if (!lr4) lfFailJob("ofold: triMultFused80Mx8 lr4 alloc failed");
 #if LF_OFOLD_TRI_LR4_L2
-  // No repack or workspace when 32*T already spans whole scale tiles.
+  // No repack or workspace when 32*T already spans whole scale tiles (or when useTriNv4 handles repack).
   const size_t pageRows = (size_t)rowsPerPage * (size_t)T;
+#if LF_OFOLD_TRI_NV4 == 1 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120900
+  const bool needRepack = !useTriNv4 && ((pageRows & 127u) != 0);
+#else
   const bool needRepack = (pageRows & 127u) != 0;
+#endif
   dmx8::TmpGuard<uint8_t> xScSub(needRepack ? dmx8::sfSize((int)pageRows, C) : 0, /*allowFail=*/false);
   if (needRepack && !xScSub) lfFailJob("ofold: triMultFused80Mx8 xScSub alloc failed");
 #endif
@@ -5212,28 +5515,54 @@ inline void triMultFused80Mx8(const L& p, __nv_bfloat16* z, uint8_t* xQ, uint8_t
     const int nr = std::min(rowsPerPage, T - r0);
     const size_t rowOff = (size_t)r0 * (size_t)T;
     const size_t nRows = (size_t)nr * (size_t)T;
-    const uint8_t* scPtr = xSc + dmx8::sfRowOff(rowOff, C);
-#if LF_OFOLD_TRI_LR4_L2
-    if (rowOff & 127u) {
-      const int nPad = ((int)nRows + 127) & ~127;
-      repackSc128x4_C512K<<<blocks((size_t)nPad, 256), 256, 0, STREAM>>>(
-          xSc, xScSub.get(), (int)rowOff, (int)nRows, nPad);
-      scPtr = xScSub.get();
-    }
+#if LF_OFOLD_TRI_NV4 == 1 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120900
+    if (useTriNv4) {
+      const uint8_t* scPtrNv4 = xSc + dmx8::sfRowOff(rowOff, C);
+      if (rowOff & 127u) {
+        const int kPad = (C / 32 + 3) & ~3;
+        trinv4::repackSf128x4RowOffK<<<dim3((((unsigned)nRows + 127u) / 128u) * 16u, (unsigned)((kPad + 3) / 4)), 256, 0, STREAM>>>(
+            xSc, xScSubNv4.get(), rowOff, (int)nRows, C / 32);
+        scPtrNv4 = xScSubNv4.get();
+      }
+      if (!gemmPreQuantXPair(xQ + rowOff * (size_t)C, scPtrNv4, wLR4Dmx, lr4.get(), nRows, C, 4 * Hm, CUDA_R_16F)) {
+        lfFailJob("ofold: triMultFused80Nv4 LR4 gemmPreQuantXPair failed");
+      }
+      trinv4::launchTriGatePermWht32(aQ.get(), aSc.get(), bQ.get(), bSc.get(), lr4.get(), mask2, r0, nr, T, Tp, Hm, sOne, outgoing);
+    } else
 #endif
-    if (!gemmPreQuantXPair(xQ + rowOff * (size_t)C, scPtr,
-                           wLR4Dmx, lr4.get(), nRows, C, 4 * Hm, CUDA_R_16F)) {
-      lfFailJob("ofold: triMultFused80Mx8 LR4 gemmPreQuantXPair failed");
+    {
+      const uint8_t* scPtr = xSc + dmx8::sfRowOff(rowOff, C);
+#if LF_OFOLD_TRI_LR4_L2
+      if (rowOff & 127u) {
+        const int nPad = ((int)nRows + 127) & ~127;
+        repackSc128x4_C512K<<<blocks((size_t)nPad, 256), 256, 0, STREAM>>>(
+            xSc, xScSub.get(), (int)rowOff, (int)nRows, nPad);
+        scPtr = xScSub.get();
+      }
+#endif
+      if (!gemmPreQuantXPair(xQ + rowOff * (size_t)C, scPtr,
+                             wLR4Dmx, lr4.get(), nRows, C, 4 * Hm, CUDA_R_16F)) {
+        lfFailJob("ofold: triMultFused80Mx8 LR4 gemmPreQuantXPair failed");
+      }
+      dmx8::launchTriGatePermDmx8(aQ.get(), aSc.get(), bQ.get(), bSc.get(), lr4.get(), mask2, r0, nr, T, Tp, Hm, sOne, outgoing);
     }
-    dmx8::launchTriGatePermDmx8(aQ.get(), aSc.get(), bQ.get(), bSc.get(), lr4.get(), mask2, r0, nr, T, Tp, Hm, sOne, outgoing);
     r0 += nr;
   }
 #if LF_OFOLD_TRI_LR4_L2
   xScSub.reset();
 #endif
+#if LF_OFOLD_TRI_NV4 == 1 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120900
+  xScSubNv4.reset();
+#endif
   lr4.reset();
   dmx8::TmpGuard<__nv_bfloat16> ubMx((size_t)Tp * (size_t)Tp * (size_t)Hm, /*allowFail=*/false);
   if (!ubMx) lfFailJob("ofold: triMultFused80Mx8 ubMx alloc failed");
+#if LF_OFOLD_TRI_NV4 == 1 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120900
+  if (useTriNv4) {
+    const cublasStatus_t stNv4 = trinv4::runGemmStatus(Tp, Tp, Tp, Hm, bQ.get(), bSc.get(), aQ.get(), aSc.get(), ubMx.get(), CUDA_R_16BF);
+    if (stNv4 != CUBLAS_STATUS_SUCCESS) lfFailJob("ofold: triMultFused80Nv4 triBgemmBf16 failed");
+  } else
+#endif
   if (!dmx8::runGemm(Tp, Tp, Tp, Hm, bQ.get(), bSc.get(), aQ.get(), aSc.get(), ubMx.get(), CUDA_R_16BF)) {
     lfFailJob("ofold: triMultFused80Mx8 triBgemmBf16 failed");
   }
@@ -5245,15 +5574,61 @@ inline void triMultFused80Mx8(const L& p, __nv_bfloat16* z, uint8_t* xQ, uint8_t
   ubMx.reset();
 
   const size_t page = pairGatePage(C);
+  const half* wOutH = p("output_projection/weight").h;
+  const half* wGateH = p("gate_projection/weight").h;
+  const bool fuseBias = (nextBiasW != nullptr && nextBiasTH != nullptr);
+#if LF_OFOLD_TRI_GATE_OUT_FUSE == 1 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120900
+  auto isSm120 = []() -> bool {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void)cudaGetLastError(); return false; }
+    static LF_TLS int s_ok[64] = {};
+    if (s_ok[dev] != 0) return s_ok[dev] > 0;
+    if (capturingNow()) return false;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) { (void)cudaGetLastError(); s_ok[dev] = -1; return false; }
+    if (prop.major != 12 || prop.minor != 0) { s_ok[dev] = -1; return false; }
+    cudaFuncAttributes attr0{}, attr1{};
+    if (cudaFuncGetAttributes(&attr0, (const void*)&triGateOutProjAddLn512K<false>) != cudaSuccess ||
+        cudaFuncGetAttributes(&attr1, (const void*)&triGateOutProjAddLn512K<true>) != cudaSuccess ||
+        attr0.numRegs <= 4 || attr0.sharedSizeBytes == 0u ||
+        attr1.numRegs <= 4 || attr1.sharedSizeBytes == 0u) {
+      (void)cudaGetLastError(); s_ok[dev] = -1; return false;
+    }
+    s_ok[dev] = 1;
+    return true;
+  };
+  const dmx8::State::WPack* wpGate = (isSm120() && !EXACT && !dmx8::skip() &&
+                                      (((uintptr_t)ah.get() | (uintptr_t)wOutH | (uintptr_t)xQ | (uintptr_t)xSc | (uintptr_t)z) & 15u) == 0)
+                                         ? dmx8::st().getWeight(wGateH, C, C)
+                                         : nullptr;
+  dmx8::TmpGuard<half> g(wpGate ? 0 : (std::min(P, page) * (size_t)C), /*allowFail=*/false);
+  if (!wpGate && !g) lfFailJob("ofold: triMultFused80Mx8 g alloc failed");
+#else
   dmx8::TmpGuard<half> g(std::min(P, page) * (size_t)C, /*allowFail=*/false);
   if (!g) lfFailJob("ofold: triMultFused80Mx8 g alloc failed");
-  const half* wOutH = p("output_projection/weight").h;
-  const bool fuseBias = (nextBiasW != nullptr && nextBiasTH != nullptr);
+#endif
   for (size_t r0 = 0; r0 < P;) {
     const size_t n = pairGateCount(P - r0, page);
     const size_t padN = (r0 + n == P && padP > P) ? (n + (padP - P)) : n;
     uint8_t* xScPage = xSc + dmx8::sfRowOff(r0, C);
-    if (!gemmPreQuantXPair(xQ + r0 * (size_t)C, xScPage, p("gate_projection/weight").h, g.get(), n, C, C, CUDA_R_16F)) {
+#if LF_OFOLD_TRI_GATE_OUT_FUSE == 1 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120900
+    if (wpGate) {
+      if (fuseBias) {
+        triGateOutProjAddLn512K<true><<<blocks(padN, 64), 256, 0, STREAM>>>(
+            ah.get() + r0 * (size_t)Hm, wOutH, wpGate->q, wpGate->sc, z + r0 * (size_t)C,
+            xQ + r0 * (size_t)C, xScPage, n, padN, nextLnW, nextLnB, 1e-5f,
+            nextBiasW, nextBiasTH, nullptr, r0, T, nextBiasTpad);
+      } else {
+        triGateOutProjAddLn512K<false><<<blocks(padN, 64), 256, 0, STREAM>>>(
+            ah.get() + r0 * (size_t)Hm, wOutH, wpGate->q, wpGate->sc, z + r0 * (size_t)C,
+            xQ + r0 * (size_t)C, xScPage, n, padN, nextLnW, nextLnB, 1e-5f,
+            nullptr, nullptr, nullptr, 0, T, 0);
+      }
+      r0 += n;
+      continue;
+    }
+#endif
+    if (!gemmPreQuantXPair(xQ + r0 * (size_t)C, xScPage, wGateH, g.get(), n, C, C, CUDA_R_16F)) {
       lfFailJob("ofold: triMultFused80Mx8 gate gemmPreQuantXPair failed");
     }
     if (fuseBias) {
@@ -5292,6 +5667,9 @@ inline bool canUsePairMx8(const L& p, int T, const __nv_bfloat16* z) {
   const size_t gatePage = pairGatePage(512);
   if (!dmx8::st().ensurePlan(TpMx, TpMx, TpMx, 128, CUDA_R_16BF)) return false;
   if (!checkPairRowPlans(T, rowsPerPage, 512, 512)) return false;
+#if LF_OFOLD_TRI_NV4 == 1 && !LF_OFOLD_TRI_LR4_L2 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120900
+  if (!checkPairRowPlans(T, std::min(T, 32), 512, 512)) return false;
+#endif
   if (!checkPairRowPlans(T, rowsAtMx8, 512, 512)) return false;
   if (!checkPairGatePlans(P, 512, gatePage)) return false;
   const L tmo = p.sub("triangle_multiplication_outgoing");
