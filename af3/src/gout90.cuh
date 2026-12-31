@@ -3680,9 +3680,8 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3TinK(const __grid_
           uint32_t w[16];
 #pragma unroll
           for (int u = 0; u < 4; ++u) {
-            const uint4* ptr = p.lnhW + ((nb * 8 + gE) * 4 + qE) * 4 + u;
-            asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                         : "=r"(w[4 * u + 0]), "=r"(w[4 * u + 1]), "=r"(w[4 * u + 2]), "=r"(w[4 * u + 3]) : "l"(ptr) : "memory");
+            const uint4 v = __ldg(p.lnhW + (nb * 4 + u) * 32 + (gE * 4 + qE));
+            w[4 * u + 0] = v.x; w[4 * u + 1] = v.y; w[4 * u + 2] = v.z; w[4 * u + 3] = v.w;
           }
           la[nb][0] = la[nb][1] = la[nb][2] = la[nb][3] = 0.f;
 #pragma unroll
@@ -4518,16 +4517,13 @@ __global__ void __launch_bounds__(LayT3W2::NTHR, 1) goutTrans3BothK(const __grid
             la[nb][0] = la[nb][1] = la[nb][2] = la[nb][3] = 0.f;
 #pragma unroll
             for (int u = 0; u < 4; ++u) {
-              uint32_t w0, w1, w2, w3;
-              const uint4* ptr = p.lnhW + ((nb * 8 + gE) * 4 + qE) * 4 + u;
-              asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                           : "=r"(w0), "=r"(w1), "=r"(w2), "=r"(w3) : "l"(ptr) : "memory");
+              const uint4 v = __ldg(p.lnhW + (nb * 4 + u) * 32 + (gE * 4 + qE));
               asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                            : "+f"(la[nb][0]), "+f"(la[nb][1]), "+f"(la[nb][2]), "+f"(la[nb][3])
-                           : "r"(faTmp[2 * u][0]), "r"(faTmp[2 * u][1]), "r"(faTmp[2 * u][2]), "r"(faTmp[2 * u][3]), "r"(w0), "r"(w1));
+                           : "r"(faTmp[2 * u][0]), "r"(faTmp[2 * u][1]), "r"(faTmp[2 * u][2]), "r"(faTmp[2 * u][3]), "r"(v.x), "r"(v.y));
               asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                            : "+f"(la[nb][0]), "+f"(la[nb][1]), "+f"(la[nb][2]), "+f"(la[nb][3])
-                           : "r"(faTmp[2 * u + 1][0]), "r"(faTmp[2 * u + 1][1]), "r"(faTmp[2 * u + 1][2]), "r"(faTmp[2 * u + 1][3]), "r"(w2), "r"(w3));
+                           : "r"(faTmp[2 * u + 1][0]), "r"(faTmp[2 * u + 1][1]), "r"(faTmp[2 * u + 1][2]), "r"(faTmp[2 * u + 1][3]), "r"(v.z), "r"(v.w));
             }
           }
 #pragma unroll
