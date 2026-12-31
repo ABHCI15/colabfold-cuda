@@ -167,5 +167,83 @@ class DesignabilityServerCleanupTests(unittest.TestCase):
             self.assertTrue(keep_sibling.exists())
 
 
+class DesignabilityVerdictTests(unittest.TestCase):
+    """The final exit status, on synthetic summaries - no folds, no refolder, no weights.
+
+    The handoff sources its noise bound at one sample count (dev/rfd4p-fp8-handoff.md:115, "at n=24"),
+    while `spec` is positional, so n is whatever the operator types. These pin the three terminal states:
+    judged-and-within (0), a documented bar missed (1), and nothing judged (2). The last matters most,
+    because "not judged" and "passed" are otherwise indistinguishable from outside the script.
+    """
+
+    def _run(self, rows, spec):
+        """Drive main() to its verdict with `rows` standing in for the refolder's output."""
+        with tempfile.TemporaryDirectory() as td:
+            argv = ["designability.py", td, spec]
+            ok = subprocess.CompletedProcess([], 0, "", "")
+            with mock.patch.object(designability, "refold_designs", return_value=rows), \
+                    mock.patch.object(designability.subprocess, "run", return_value=ok), \
+                    mock.patch.object(designability, "cas", return_value=("A" * 10, None)), \
+                    mock.patch.object(sys, "argv", argv), \
+                    mock.patch("builtins.print") as said:
+                with self.assertRaises(SystemExit) as caught:
+                    designability.main()
+            text = "\n".join(" ".join(str(a) for a in c.args) for c in said.call_args_list)
+            code = caught.exception.code
+            return (0 if code is None else code), text
+
+    @staticmethod
+    def _cell(arm, L, n, good):
+        """n refolds at length L, `good` of them under 2 A."""
+        return [(arm, L, 1.0 if i < good else 5.0, 80.0) for i in range(n)]
+
+    def test_equal_arms_at_the_sourced_n_within_the_bound_passes(self):
+        rows = self._cell("off", 100, 24, 21) + self._cell("on", 100, 24, 20)
+        code, text = self._run(rows, "100:24")
+        self.assertEqual(code, 0)
+        self.assertIn("within the handoff's bounds", text)
+        self.assertNotIn("NOT-JUDGED", text)
+
+    def test_equal_arms_at_the_sourced_n_reaching_the_bound_fails(self):
+        rows = self._cell("off", 100, 24, 21) + self._cell("on", 100, 24, 15)
+        code, text = self._run(rows, "100:24")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL", text)
+        self.assertIn("6-design noise bound", text)
+
+    def test_unequal_arms_are_not_judged_rather_than_passed(self):
+        """The comparison is impossible, which is not a pass: this exited 0 before."""
+        rows = self._cell("off", 100, 24, 21) + self._cell("on", 100, 23, 20)
+        code, text = self._run(rows, "100:24")
+        self.assertEqual(code, 2)
+        self.assertIn("NOT-JUDGED", text)
+        self.assertIn("not comparable", text)
+        self.assertNotIn("within the handoff's bounds", text)
+
+    def test_an_unsourced_sample_count_is_not_judged_rather_than_passed(self):
+        """n=16 is a size the repo uses (handoff:51 records 14/16), and the handoff bounds only n=24."""
+        rows = self._cell("off", 100, 16, 14) + self._cell("on", 100, 16, 14)
+        code, text = self._run(rows, "100:16")
+        self.assertEqual(code, 2)
+        self.assertIn("NOT-JUDGED", text)
+        self.assertIn("n=24 only", text)
+        self.assertNotIn("within the handoff's bounds", text)
+
+    def test_a_missed_bar_outranks_an_unjudged_length(self):
+        rows = (self._cell("off", 100, 24, 21) + self._cell("on", 100, 24, 15)
+                + self._cell("off", 200, 16, 14) + self._cell("on", 200, 16, 14))
+        code, text = self._run(rows, "100:24,200:16")
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL", text)
+        self.assertIn("NOT-JUDGED", text)
+
+    def test_a_degenerate_arm_still_fails_rather_than_going_unjudged(self):
+        rows = self._cell("off", 100, 24, 21) + self._cell("on", 100, 24, 0)
+        code, text = self._run(rows, "100:24")
+        self.assertEqual(code, 1)
+        self.assertIn("0/24 designs designable", text)
+
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -250,8 +250,16 @@ def main():
     # so gating on "every design < 2 A", or on any designable rate above zero, would false-FAIL the reference
     # runs. The only absolute rule below is therefore the degenerate one - zero designable - which needs no
     # threshold at all. No designable-rate floor is documented anywhere in the repo; do not invent one.
-    NOISE_GAP_AT_24 = 6          # sourced: dev/rfd4p-fp8-handoff.md:115
-    fails, notes, cells = [], [], {}
+    #   The bound is sourced at ONE sample count. dev/rfd4p-fp8-handoff.md:115 states it "at n=24" and
+    # nowhere else, while `spec` is a positional argument (L:N,...) so n is whatever the operator types.
+    # There is therefore no bounded set to extrapolate over, and an earlier revision of this file scaled the
+    # bound linearly in n, which is both invented and strictest where the evidence is thinnest: the gap of two
+    # counts fluctuates as sqrt(n), so a linear rule tightens in sigma as n falls. At n=16 - a size the repo
+    # actually uses (dev/rfd4p-fp8-handoff.md:51 records 14/16, rfd4p.md:354 records 13/16) - it would fail an
+    # identical pair of arms about one run in ten. A differently-shaped invention is no better, so this file
+    # now judges only at the sourced n and reports every other case as unjudged.
+    NOISE_GAP_AT_24 = 6          # sourced: dev/rfd4p-fp8-handoff.md:115, and at n=24 ONLY
+    fails, notes, unjudged, cells = [], [], [], {}
     for L, _ in spec:
         for arm in ("off", "on"):
             r = [x for x in rows if x[0] == arm and x[1] == L]
@@ -270,24 +278,45 @@ def main():
                 fails.append(f"L={L} {arm}: 0/{len(r)} designs designable (no design reached scRMSD < 2 A)")
     for L, _ in spec:
         off, on = cells.get((L, "off")), cells.get((L, "on"))
-        if off is None or on is None or off[1] != on[1]:
-            continue                                   # an empty or lopsided cell already failed above
-        n = off[1]
-        bound = -(-NOISE_GAP_AT_24 * n // 24)          # 6 at n=24; scaled proportionally elsewhere (UNSOURCED)
+        if off is None or on is None:
+            continue                                   # an empty cell already failed above
         gap = abs(off[0] - on[0])
-        if gap >= bound:
-            fails.append(f"L={L} n={n}: designable gap {gap} (off {off[0]}, on {on[0]}) reaches the {bound}-design "
-                         f"noise bound; medians {off[2]:.2f} off against {on[2]:.2f} on")
-        elif gap > bound // 2:
-            notes.append(f"L={L} n={n}: designable gap {gap} is borderline (noise bound {bound}); run a second "
-                         f"seed and pool the two runs (dev/rfd4p-fp8-handoff.md:116)")
+        if off[1] != on[1]:
+            unjudged.append(f"L={L}: {off[1]} off designs against {on[1]} on, so the two designable counts are "
+                            f"not comparable and nothing was judged at this length (off {off[0]}/{off[1]} "
+                            f"median {off[2]:.2f}, on {on[0]}/{on[1]} median {on[2]:.2f})")
+            continue
+        n = off[1]
+        if n != 24:
+            unjudged.append(f"L={L} n={n}: the handoff states its noise bound at n=24 only "
+                            f"(dev/rfd4p-fp8-handoff.md:115), so this length is not judged; designable gap "
+                            f"{gap} (off {off[0]}, on {on[0]}), medians {off[2]:.2f} off against "
+                            f"{on[2]:.2f} on. Re-run at n=24 to have it adjudicated here.")
+            continue
+        if gap >= NOISE_GAP_AT_24:
+            fails.append(f"L={L} n={n}: designable gap {gap} (off {off[0]}, on {on[0]}) reaches the "
+                         f"{NOISE_GAP_AT_24}-design noise bound; medians {off[2]:.2f} off against "
+                         f"{on[2]:.2f} on")
+        elif gap > NOISE_GAP_AT_24 // 2:
+            notes.append(f"L={L} n={n}: designable gap {gap} is borderline (noise bound {NOISE_GAP_AT_24}); "
+                         f"run a second seed and pool the two runs (dev/rfd4p-fp8-handoff.md:116)")
     for s in notes:
         print("NOTE " + s)
+    for s in unjudged:
+        print("NOT-JUDGED " + s)
     for s in fails:
         print("FAIL " + s)
     print("DESIGNABILITY-DONE")
-    print(f"{len(fails)} designability check(s) failed" if fails else "designability within the handoff's bounds")
-    sys.exit(1 if fails else 0)
+    # Three terminal states, not two. "nothing was judged" must not read as "passed": at an unsourced n, and
+    # with unequal arms, the comparison is impossible rather than satisfied, so neither 0 nor a FAIL is honest.
+    if fails:
+        print(f"{len(fails)} designability check(s) failed")
+        sys.exit(1)
+    if unjudged:
+        print(f"{len(unjudged)} length(s) not judged; nothing here says the arms agree")
+        sys.exit(2)
+    print("designability within the handoff's bounds")
+    sys.exit(0)
 
 
 if __name__ == "__main__":
