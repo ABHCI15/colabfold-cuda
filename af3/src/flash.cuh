@@ -5895,6 +5895,15 @@ inline bool flashGridHalfOut8Ready() {
 #if LF_TOK_WIDE12_HI_SM12 != 0 && LF_TOK_WIDE12_HI_SM12 != 1
 #error "LF_TOK_WIDE12_HI_SM12 must be 0 or 1"
 #endif
+// Opt-in 188-SM RTX PRO 6000 Blackwell (sm_120, sms > 176) rows=1 D=48 tokWide12 (0-BYTE exact)
+// threshold (>= 58% SM fill, covering n = 769..1,100 where rdk's >= 75% gate 576879fb excludes
+// 769..1,024 on 188 SMs). Leaves <= 176-SM parts and LF_TOK_WIDE12_HI_SM12=1 behavior unchanged.
+#ifndef LF_TOK_WIDE12_PRO188_SM12
+#define LF_TOK_WIDE12_PRO188_SM12 0
+#endif
+#if LF_TOK_WIDE12_PRO188_SM12 != 0 && LF_TOK_WIDE12_PRO188_SM12 != 1
+#error "LF_TOK_WIDE12_PRO188_SM12 must be 0 or 1"
+#endif
 #ifndef LF_FG2R48_R1_SM12
 #define LF_FG2R48_R1_SM12 0
 #endif
@@ -5915,10 +5924,14 @@ bool tokWide12(const half* qkvg, const half* bias, int stride, half* out, int n,
   // With three 64-query tiles the last block can be half idle even if the grid takes fewer waves.
   const int cc = ccOf();
   const bool ada = cc == 89 && OUT8 && n < 256 && (n + 63) / 64 % 2 == 0;
-  const bool hi12 = LF_TOK_WIDE12_HI_SM12 && cc == 120 && sms >= 114 && rows == 1 && n >= 768 && (size_t)((n + 127) / 128) * rows * heads * 4u >= (size_t)sms * 3u;
-  if ((!ada && !hi12 && !(((cc == 120 || cc == 121) && sms < 114))) || n > 1100 || rows * heads > 65535) return false;
+  const bool hi12 = LF_TOK_WIDE12_HI_SM12 && cc == 120 && sms >= 114 && rows == 1 && n >= 768 && n <= INT32_MAX - 127 &&
+                    (size_t)((n + 127) / 128) * rows * (size_t)heads * 4u >= (size_t)sms * 3u;
+  const bool pro188 = LF_TOK_WIDE12_PRO188_SM12 && cc == 120 && sms > 176 && rows == 1 && n >= 769 && n <= INT32_MAX - 127 &&
+                      (size_t)((n + 127) / 128) * rows * (size_t)heads * 100u >= (size_t)sms * 58u;
+  const bool hiAny = hi12 || pro188;
+  if ((!ada && !hiAny && !(((cc == 120 || cc == 121) && sms < 114))) || n > 1100 || rows * heads > 65535) return false;
   auto waves = [&](int q) { return ((size_t)((n + q - 1) / q) * rows * heads + 2 * sms - 1) / (2 * sms); };
-  if (!hi12 && waves(128) >= waves(64)) return false;
+  if (!hiAny && waves(128) >= waves(64)) return false;
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((flashGridHalf<48, 8, false, 48, false, 2, false, OUT8>), bytes); attr = true; }
   flashGridHalf<48, 8, false, 48, false, 2, false, OUT8><<<dim3((n + 127) / 128, (unsigned)(rows * heads)), 256, bytes, STREAM>>>(
