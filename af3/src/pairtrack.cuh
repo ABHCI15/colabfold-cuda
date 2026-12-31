@@ -2252,12 +2252,13 @@ inline bool hopperTriangle16(int n) {
 #define LF_AF3_OUTIN16 1
 #endif
 #if LF_AF3_OUTIN16 && LF_EF2_OUTIN16 && defined(LF_AF3_MAIN_TU)
+#include "h90_api.h"
 namespace tri90 {
-void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab,
+LF_H90_LAUNCH(void tu_triOutIn16Launch(const __nv_bfloat16* prod, float* pair, __nv_bfloat16* ab,
                          const half* wOut, const half* wIn,
                          const float* gi, const float* bi, const float* go, const float* bo,
                          const float* gin, const float* bin,
-                         int L, int Lp, int sms, cudaStream_t s, int live);
+                         int L, int Lp, int sms, cudaStream_t s, int live));
 }
 #define AF3_OUTIN16 1
 struct OutIn16 { bool armed = false, done = false; std::string inPre; const void* ab = nullptr; int n = 0, np = 0; };
