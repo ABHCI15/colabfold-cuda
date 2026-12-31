@@ -358,14 +358,16 @@ build_featurise_tool() {
     || { echo "FAILED the featurisers" >> "$log"; return 1; }
 }
 build_standalone() {
-  local cc=(g++ -std=c++17 -O2 -ffp-contract=off -pthread ${defines[@]+"${defines[@]}"}) x part_pids=() ok=0
+  local cc=(g++ -std=c++17 -O2 -ffp-contract=off -pthread ${defines[@]+"${defines[@]}"}) x part_mib part_pids=() ok=0
   if [ ${#feat_parts[@]} = 0 ]; then run_build_job 4608 "${cc[@]}" -c "$standalone_src" -o "$sobj.building"; return; fi
   # Keep the partial link independent of any objects left by an interrupted build on another revision.
   local part_dir="$job_dir/featurise"
   mkdir "$part_dir" || return 1
   for x in "$standalone_src" "${feat_parts[@]}"; do
     [ "$x" != "$standalone_src" ] || cc+=(-DLF_FEAT_PART=0)
-    start_build_job 3072 "${cc[@]}" -c "$x" -o "$part_dir/$(basename "$x" .cpp).o" || { ok=1; break; }
+    # (parts 5 to 8 need 0.5 to 1.2 GB, the others 2.0 to 2.6)
+    case "$x" in *_part[5-8].cpp) part_mib=1280 ;; *) part_mib=2816 ;; esac
+    start_build_job $part_mib "${cc[@]}" -c "$x" -o "$part_dir/$(basename "$x" .cpp).o" || { ok=1; break; }
     [ "$x" != "$standalone_src" ] || unset 'cc[-1]'
     part_pids+=("$build_pid")
   done
@@ -427,7 +429,7 @@ if [ ! -x "$rfbin" ] || [ ! -f "$rfobj" ] ||
       -o "$here/cpp/rfd4p/featurise/assign-probe" >> "$log" 2>&1 \
     && run_build_job 1024 g++ -std=c++17 -O2 "$here/cpp/rfd4p/featurise/superpose-probe.cpp" \
       -o "$here/cpp/rfd4p/featurise/superpose-probe" >> "$log" 2>&1 \
-    && run_build_job 2048 g++ -std=c++17 -O2 -ffp-contract=off -pthread -DRFD4P_FEATURISE_NO_MAIN \
+    && run_build_job 1536 g++ -std=c++17 -O2 -ffp-contract=off -pthread -DRFD4P_FEATURISE_NO_MAIN \
          -c "$here/cpp/rfd4p/featurise/featurise.cpp" -o "$rfobj.building" \
          >> "$log" 2>&1 \
     && { if [ -f "$rf_main" ]; then tool=(-x c++ "$rf_main" -x none "$rfobj.building"); else tool=("$here/cpp/rfd4p/featurise/featurise.cpp"); fi

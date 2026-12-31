@@ -200,7 +200,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$out" ] || exit 1
 case "$src" in
-  rfd4p.cpp) mib=2048 ;;
+  rfd4p.cpp) mib=1536 ;;
   kshard*.cu|standalone.cpp|featurise.cpp) mib=4608 ;;
   af3.cu|ef2.cu) mib=2560 ;;             # (their kernels stand in kshard files)
   flash90_4x4*) mib=2560 ;;
