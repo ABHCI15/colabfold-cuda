@@ -5941,7 +5941,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
 #if LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16
 #ifndef LF_GRID_LINES_CHUNK_SM12
-#define LF_GRID_LINES_CHUNK_SM12 0  // Allow the high-SM sm_120 LINES layout on single-device chunks.
+#define LF_GRID_LINES_CHUNK_SM12 1  // Allow the high-SM sm_120 LINES layout on single-device chunks (more than 2,048 tokens).
 #endif
 #if LF_GRID_LINES_CHUNK_SM12 != 0 && LF_GRID_LINES_CHUNK_SM12 != 1
 #error "LF_GRID_LINES_CHUNK_SM12 must be 0 or 1"
