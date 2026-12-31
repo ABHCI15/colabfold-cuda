@@ -4,6 +4,13 @@
 #pragma once
 #include "ofold_moe.cuh"
 
+#ifndef LF_OFOLD_TRIMULT80_MX8
+#define LF_OFOLD_TRIMULT80_MX8 0
+#endif
+#if LF_OFOLD_TRIMULT80_MX8 < 0 || LF_OFOLD_TRIMULT80_MX8 > 1
+#error "LF_OFOLD_TRIMULT80_MX8 must be 0 or 1"
+#endif
+
 namespace ofo {
 
 constexpr int WQ = 32, WK = 128, NTOK = 72, GAP = 69;
@@ -537,6 +544,45 @@ inline void triMult(const L& p, PT* z, int T, int C, const float* mask2, bool ou
     half* x = tmp<half>(P * (size_t)C);
     ln(z, x, P, C, p("input_norm/weight"), p("input_norm/bias"));
     half* ah = nullptr;
+#if LF_OFOLD_TRIMULT80_MX8 && LF_OFOLD_DENSE_MX8 && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+    const half* wLR4Mx = lin80::getConcat4Half(p("left_projection/weight").h, Hm, p("left_gate_projection/weight").h, Hm,
+                                               p("right_projection/weight").h, Hm, p("right_gate_projection/weight").h, Hm, C);
+    const int TpMx = (T + 31) & ~31;
+    const int maxRowsMx = (T > 0 && Hm > 0) ? (int)std::max<size_t>(1, ((size_t)128 << 20) / ((size_t)T * (size_t)(4 * Hm))) : 0;
+    const int rowsPerPageMx = outgoing ? std::min(T, maxRowsMx) : std::min(T, (maxRowsMx / 128) * 128);
+    if (wLR4Mx && T >= 128 && Hm == 128 && (C & 31) == 0 && rowsPerPageMx > 0 &&
+        (((uintptr_t)x | (uintptr_t)wLR4Mx) & 15u) == 0 &&
+        !dmx8::userNoFp8() && !dmx8::skip() && dmx8::st().ready() &&
+        dmx8::st().ensurePlan(TpMx, TpMx, TpMx, Hm, CUDA_R_16BF)) {
+      const size_t qMat = (size_t)TpMx * (size_t)TpMx;
+      const size_t sOne = dmx8::sfSize(TpMx, TpMx);
+      dmx8::TmpGuard<uint8_t> aQ((size_t)Hm * qMat, /*allowFail=*/true);
+      dmx8::TmpGuard<uint8_t> bQ((size_t)Hm * qMat, /*allowFail=*/true);
+      dmx8::TmpGuard<uint8_t> aSc((size_t)Hm * sOne, /*allowFail=*/true);
+      dmx8::TmpGuard<uint8_t> bSc((size_t)Hm * sOne, /*allowFail=*/true);
+      dmx8::TmpGuard<half> lr4((size_t)rowsPerPageMx * (size_t)T * (size_t)(4 * Hm), /*allowFail=*/true);
+      if (aQ && bQ && aSc && bSc && lr4) {
+        CK(cudaMemsetAsync(aSc.get(), 0, (size_t)Hm * sOne, STREAM));
+        CK(cudaMemsetAsync(bSc.get(), 0, (size_t)Hm * sOne, STREAM));
+        for (int r0 = 0; r0 < T;) {
+          const int nr = std::min(rowsPerPageMx, T - r0);
+          const size_t rowOff = (size_t)r0 * (size_t)T;
+          lin80::gemmHalfOutRaw(x + rowOff * (size_t)C, wLR4Mx, lr4.get(), (size_t)nr * (size_t)T, C, 4 * Hm);
+          dmx8::launchTriGatePermDmx8(aQ.get(), aSc.get(), bQ.get(), bSc.get(), lr4.get(), mask2, r0, nr, T, TpMx, Hm, sOne, outgoing);
+          r0 += nr;
+        }
+        lr4.reset();
+        dmx8::TmpGuard<__nv_bfloat16> ubMx(qMat * (size_t)Hm, /*allowFail=*/true);
+        if (ubMx && dmx8::runGemm(TpMx, TpMx, TpMx, Hm, bQ.get(), bSc.get(), aQ.get(), aSc.get(), ubMx.get(), CUDA_R_16BF)) {
+          aQ.reset(); bQ.reset(); aSc.reset(); bSc.reset();
+          ah = tmp<half>(P * (size_t)Hm);
+          dmx8::triTransposeLnBf16ToHalf128K<<<dim3((T + 31) / 32, T), 256, 0, STREAM>>>(
+              ubMx.get(), ah, T, TpMx, p("output_norm/weight"), p("output_norm/bias"));
+        }
+      }
+    }
+    if (!ah) {
+#endif
 #if LF_OFOLD_LIN80 && LF_OFOLD_TRIMULT80_I8
     const half* wLR4I8 = lin80::getConcat4Half(p("left_projection/weight").h, Hm, p("left_gate_projection/weight").h, Hm,
                                                p("right_projection/weight").h, Hm, p("right_gate_projection/weight").h, Hm, C);
@@ -562,7 +608,15 @@ inline void triMult(const L& p, PT* z, int T, int C, const float* mask2, bool ou
       ah = tmp<half>(P * (size_t)Hm);
       lin80::triTransposeLnToHalf_128<__nv_bfloat16>(ub, ah, T, Tp, p("output_norm/weight"), p("output_norm/bias"));
       fr(ub);
-    } else
+    }
+#if LF_OFOLD_TRIMULT80_MX8 && LF_OFOLD_DENSE_MX8 && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+#else
+    else
+#endif
+#endif
+#if LF_OFOLD_TRIMULT80_MX8 && LF_OFOLD_DENSE_MX8 && LF_OFOLD_LIN80 && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
+    }
+    if (!ah)
 #endif
     {
       half* lh = tmp<half>(P_pad * (size_t)Hm);
