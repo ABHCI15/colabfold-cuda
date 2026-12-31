@@ -56,6 +56,9 @@ inline bool eligibleCard() {
 }
 
 inline bool eligibleWidth(int C) {
+#if defined(LF_WIDEGEMM80) && !LF_WIDEGEMM80
+  if (C == 448) return false;  // No lnPlaneRectK baseline with this switch.
+#endif
   if (!supportedC(C) || !fitsSmem(smemBytes(C)) || !smHolds(2, smemBytes(C))) return false;
   bool available = false;
   CK(ready(C, ccOf(), STREAM, available));
@@ -235,8 +238,10 @@ inline bool run(const float* pair, const float* mask, const float* sc, const flo
   }
   if (!pw) return false;
 
-  const size_t pairBytes = pp * (size_t)C * sizeof(half);
-  const size_t maskBytes = mask ? pp * sizeof(float) : 0;
+  // srcOf addresses the unpadded input. Only a, b and t2 have the np pitch.
+  const size_t inputRows = (size_t)n * n;
+  const size_t pairBytes = inputRows * C * sizeof(half);
+  const size_t maskBytes = mask ? inputRows * sizeof(float) : 0;
   const size_t normBytes = (size_t)C * sizeof(float);
   const size_t abBytes   = (size_t)products * cs * sizeof(__nv_bfloat16);
   const size_t t2Bytes   = pp * (size_t)C * sizeof(half);

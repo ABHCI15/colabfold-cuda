@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <type_traits>
 
 namespace triin16_reg80 {
 namespace {
@@ -108,8 +109,7 @@ __device__ __forceinline__ void gridRowIJ(GridRow0 g, unsigned off, unsigned np,
 }
 
 // Exact 2-pass FP32 LN of 16 warp rows into swizzled [KC32][16][32] half at myX (16*C*2 B).
-// Bitwise exponent check on mean (safe under --use_fast_math) preserves PLUMB Rule #1 NaN/+-Inf propagation,
-// while padding rows (sr == ~0) produce exact LN(0) = offset.
+// The row mapping returns ~0 for padding, whose normalized value is the offset.
 template <int C, class PairT, class RowFn>
 __device__ __forceinline__ void lnWarp16Pair(const PairT* __restrict__ pair,
                                              const float* __restrict__ sc,
@@ -192,62 +192,71 @@ __device__ __forceinline__ void lnWarp16Pair(const PairT* __restrict__ pair,
       }
     }
   } else {
-    constexpr int V4 = C / 64;
-    const int sub = lane >> 4, l16 = lane & 15;
+    // Keep the same lane grouping and sum order as the unfused producers.
+    // lnPlaneK<384> adds pairs from three 4-wide loads. lnPlaneRectK<448>
+    // sums each 8-wide load separately. Only 24 lanes have a second load.
+    static_assert(C == 384 || C == 448);
+    constexpr int V = C == 384 ? 4 : 8, N = C / V, I = (N + 31) / 32;
+    using Vec = std::conditional_t<V == 4, uint2, uint4>;
 #pragma unroll 1
-    for (int rr = 0; rr < 16; rr += 4) {
-      uint2 w[2][V4];
-      bool real[2];
+    for (int rl = 0; rl < 16; ++rl) {
+      const size_t sr = rowFn(rl);
+      const bool real = sr != ~(size_t)0;
+      float v[I][V] = {}, s = 0.f;
 #pragma unroll
-      for (int bi = 0; bi < 2; ++bi) {
-        const size_t sr = rowFn(rr + bi * 2 + sub);
-        real[bi] = (sr != ~(size_t)0);
-        const PairT* xp = pair + (real[bi] ? sr * (size_t)C : 0);
+      for (int it = 0; it < I; ++it) {
+        const int chunk = lane + 32 * it;
+        if (real && chunk < N) {
+          const Vec w = __ldg(reinterpret_cast<const Vec*>(pair + sr * C) + chunk);
+          const PairT* h = reinterpret_cast<const PairT*>(&w);
+          float part = 0.f;
 #pragma unroll
-        for (int it = 0; it < V4; ++it) {
-          w[bi][it] = real[bi] ? __ldg(reinterpret_cast<const uint2*>(xp + (l16 + 16 * it) * 4))
-                               : make_uint2(0u, 0u);
+          for (int e = 0; e < V; e += 2) {
+            const float2 f = ld2fPair(h + e);
+            v[it][e] = f.x; v[it][e + 1] = f.y;
+            if constexpr (C == 384) s += f.x + f.y;
+            else part += f.x + f.y;
+          }
+          if constexpr (C == 448) s += part;
         }
       }
 #pragma unroll
-      for (int bi = 0; bi < 2; ++bi) {
-        const int rl = rr + bi * 2 + sub;
-        float v[V4 * 4], s = 0.f;
-        if (real[bi]) {
+      for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+      const float mean = C == 448 ? __fdiv_rn(s, (float)C) : s / (float)C;
+      float qd = 0.f;
 #pragma unroll
-          for (int it = 0; it < V4; ++it) {
-            const PairT* h = reinterpret_cast<const PairT*>(&w[bi][it]);
-            const float2 f0 = ld2fPair(h);
-            const float2 f1 = ld2fPair(h + 2);
-            v[it * 4 + 0] = f0.x; v[it * 4 + 1] = f0.y;
-            v[it * 4 + 2] = f1.x; v[it * 4 + 3] = f1.y;
-            s += f0.x + f0.y + f1.x + f1.y;
+      for (int it = 0; it < I; ++it) {
+        if (lane + 32 * it < N) {
+#pragma unroll
+          for (int e = 0; e < V; ++e) {
+            const float d = v[it][e] - mean;
+            qd += d * d;
           }
-        } else {
-#pragma unroll
-          for (int k = 0; k < V4 * 4; ++k) v[k] = 0.f;
         }
-        for (int o = 8; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o, 16);
-        const float mean = __fdiv_rn(s, (float)C);
-        float qd = 0.f;
+      }
 #pragma unroll
-        for (int k = 0; k < V4 * 4; ++k) { const float d = v[k] - mean; qd += d * d; }
-        for (int o = 8; o; o >>= 1) qd += __shfl_xor_sync(~0u, qd, o, 16);
-        const bool finMean = ((__float_as_uint(mean) & 0x7f800000u) < 0x7f800000u);
-        const float inv = (qd == 0.f && finMean) ? 0.f : rsqrtf(qd * (1.f / (float)C) + 1e-5f);
+      for (int o = 16; o; o >>= 1) qd += __shfl_xor_sync(~0u, qd, o);
+      const float inv = (C == 448 && qd == 0.f && isfinite(mean)) ? 0.f : rsqrtf(qd / (float)C + 1e-5f);
 #pragma unroll
-        for (int it = 0; it < V4; ++it) {
-          const int ch = (l16 + 16 * it) * 4, b0 = it * 4;
-          const float4 s0 = __ldg(reinterpret_cast<const float4*>(sc + ch));
-          const float4 o0 = __ldg(reinterpret_cast<const float4*>(of + ch));
-          uint2 o2;
-          half2* oh = reinterpret_cast<half2*>(&o2);
-          oh[0] = __floats2half2_rn(__fmaf_rn((v[b0 + 0] - mean) * inv, s0.x, o0.x),
-                                    __fmaf_rn((v[b0 + 1] - mean) * inv, s0.y, o0.y));
-          oh[1] = __floats2half2_rn(__fmaf_rn((v[b0 + 2] - mean) * inv, s0.z, o0.z),
-                                    __fmaf_rn((v[b0 + 3] - mean) * inv, s0.w, o0.w));
-          const int kc = ch >> 5, c8 = ch & 24, sub4 = ch & 4;
-          *reinterpret_cast<uint2*>(myX + (size_t)kc * 512 + sw32(rl, c8) + sub4) = o2;
+      for (int it = 0; it < I; ++it) {
+        const int ch = (lane + 32 * it) * V;
+        if (ch < C) {
+          Vec packed;
+          half2* dst = reinterpret_cast<half2*>(&packed);
+#pragma unroll
+          for (int e = 0; e < V; e += 4) {
+            const float4 scale = __ldg(reinterpret_cast<const float4*>(sc + ch + e));
+            const float4 bias = __ldg(reinterpret_cast<const float4*>(of + ch + e));
+            auto norm = [&](float x, float a, float b) {
+              const float z = (x - mean) * inv;
+              if constexpr (C == 448) return real ? fmaf(z, a, b) : b;
+              else return z * a + b;
+            };
+            dst[e / 2] = __floats2half2_rn(norm(v[it][e], scale.x, bias.x), norm(v[it][e + 1], scale.y, bias.y));
+            dst[e / 2 + 1] = __floats2half2_rn(norm(v[it][e + 2], scale.z, bias.z),
+                                               norm(v[it][e + 3], scale.w, bias.w));
+          }
+          *reinterpret_cast<Vec*>(myX + (size_t)(ch >> 5) * 512 + sw32(rl, ch & 31)) = packed;
         }
       }
     }
