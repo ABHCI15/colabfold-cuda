@@ -188,15 +188,20 @@ def _cif_tokenize(line):
 def loop_of(text, prefix):
     """The column names of an mmCIF category and its rows - a one-row category is written unlooped (an ion's)."""
     columns, rows, single, pending = [], [], {}, []
-    in_header = in_body = in_semi = False
+    in_header = in_body = in_semi = in_loop = False
+    awaiting_tag = None
     semi_buf = []
     for raw in re.split(r"\r?\n", text):
         if in_semi:
             if raw.startswith(";"):
                 in_semi = False
-                if in_header and not single:
+                val = "\n".join(semi_buf)
+                if awaiting_tag is not None:
+                    single[awaiting_tag] = val
+                    awaiting_tag = None
+                elif in_header and in_loop:
                     in_body = True
-                    pending.append("\n".join(semi_buf))
+                    pending.append(val)
                     while len(pending) >= len(columns):
                         rows.append(pending[:len(columns)])
                         pending = pending[len(columns):]
@@ -210,23 +215,46 @@ def loop_of(text, prefix):
             continue
         t = raw.strip()
         low = t.lower()
+        if not t or t.startswith("#"):
+            continue
         if t.startswith(prefix + "."):
             if in_body:
                 break
             toks = _cif_tokenize(t[len(prefix) + 1:])
             if not toks:
                 continue
-            columns.append(toks[0])
+            col = toks[0]
+            if not in_loop and awaiting_tag is not None and not single:
+                # Consecutive valueless tags of the same category without a preceding loop_ keyword:
+                # treat as a headerless loop snippet for backward compatibility.
+                in_loop = True
+                awaiting_tag = None
+            columns.append(col)
             if len(toks) > 1:
-                single[toks[0]] = " ".join(toks[1:])
+                single[col] = " ".join(toks[1:])
+                awaiting_tag = None
+            elif not in_loop:
+                awaiting_tag = col
             in_header = True
             continue
         if not in_header:
+            if low == "loop_":
+                in_loop = True
+            elif low == "stop_" or low.startswith(("data_", "save_")) or t.startswith("_"):
+                in_loop = False
             continue
-        if not t or t.startswith("#"):
-            continue
-        if low == "loop_" or low == "stop_" or low.startswith(("data_", "save_")) or t.startswith("_") or single:
+        if low == "loop_" or low == "stop_" or low.startswith(("data_", "save_")) or t.startswith("_"):
             break
+        if awaiting_tag is not None:
+            toks = _cif_tokenize(t)
+            if not toks:
+                continue
+            single[awaiting_tag] = " ".join(toks)
+            awaiting_tag = None
+            continue
+        if single:
+            break
+        in_loop = True
         toks = _cif_tokenize(t)
         if not toks:
             continue
