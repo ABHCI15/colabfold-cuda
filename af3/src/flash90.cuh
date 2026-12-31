@@ -3630,6 +3630,82 @@ __global__ void triKeyPoolTailBlk32K(const half* __restrict__ irregSrc, half* __
   }
 }
 
+// AF3_RC8_OVERLAP=1 (default on, 0 rollback). Fork only a captured dense row launch. Its input and
+// ginColOnly's output occupy disjoint halves of the existing tg.qkvg slab.
+struct Rc8Fork;
+inline LF_TLS Rc8Fork* RC8_FORK8 = nullptr;
+struct Rc8Fork {
+  struct Lane { cudaStream_t row = nullptr; cudaEvent_t ready = nullptr, done = nullptr; };
+  Lane* lane = nullptr;
+  cudaStream_t main = nullptr;
+  const half* base = nullptr;
+  int col = 0;
+  size_t halfBytes = 0, liveBytes = 0;
+
+  static bool enabled() {
+    static const bool on = !(getenv("AF3_RC8_OVERLAP") && atoi(getenv("AF3_RC8_OVERLAP")) <= 0);
+    return on;
+  }
+  static int split(const Params& p, int sms, int last, int stride) {
+    const int n = p.n, t = (n + 63) / 64;
+    static const bool custom = getenv("AF3_FL_P8T") || getenv("AF3_KVF") || getenv("AF3_B_HINT");
+    if (sms != 132 || n < 385 || n > 1280 || n % 8 || p.rows != n || p.heads != 4 ||
+        custom || !p.out8 || !p.pv8t || !p.kv8p || !p.k8t || p.nk || p.qBias || p.biasT ||
+        !p.use195 || p.outSc != 1.f || p.pv8Th != 12.5f || stride < n ||
+        !flQ8Slots2(n, last) || !flFrozen8(p, last) || (trunkPdlMask(true, n) & 24)) return 0;
+    // Fit to the 132-SM sweep. More key tiles need more row CTAs.
+    const int c = (712 + (t + 8) / 2) / (t + 8);
+    // Keep the selected specialization when changing the scheduler grid.
+    if (t == 16 && last == 48) {
+      Params a = p, b = p;
+      if (fillSplit16(a, sms, t) != fillSplit16(b, sms - c, t)) return 0;
+    }
+    if (t == 19 && last == 48 && (sms - c) % 5 == 0) return 0;
+    return c;
+  }
+  int start(const Params& p, int sms, int last, int stride, const half* q, const uint8_t* kv) {
+    const int c = split(p, sms, last, stride);
+    if (!c || lane || !q || !kv) return sms;
+    const size_t n = p.n, qBytes = 128 * n * n;
+    halfBytes = 512 * n * n;
+    liveBytes = qBytes + 16384 * size_t(kv8pRows(p.n)) * ((n + 63) / 64);
+    if (kv != reinterpret_cast<const uint8_t*>(q) + qBytes ||
+        liveBytes + 8 * n * stride > halfBytes) return sms;
+    static LF_TLS std::map<int, Lane> lanes;
+    int dev; CK(cudaGetDevice(&dev));
+    Lane& x = lanes[dev];
+    // Warm the stream and events in an eager pass. Never create resources
+    // inside a capture or fork eager kernels onto an auxiliary stream.
+    cudaStreamCaptureStatus status;
+    CK(cudaStreamIsCapturing(STREAM, &status));
+    if (status == cudaStreamCaptureStatusNone) {
+      if (!x.row) {
+        CK(cudaStreamCreateWithFlags(&x.row, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&x.ready, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&x.done, cudaEventDisableTiming));
+      }
+      return sms;
+    }
+    if (status != cudaStreamCaptureStatusActive || !x.row) return sms;
+    lane = &x; main = STREAM; base = q; col = c;
+    CK(cudaEventRecord(x.ready, main));
+    CK(cudaStreamWaitEvent(x.row, x.ready, 0));
+    STREAM = x.row;
+    return sms - c;
+  }
+  void finishRow() {
+    if (!lane) return;
+    CK(cudaEventRecord(lane->done, STREAM));
+    STREAM = main;
+  }
+  void join() {
+    if (!lane) return;
+    CK(cudaStreamWaitEvent(main, lane->done, 0));
+    lane = nullptr; col = 0;
+  }
+  ~Rc8Fork() { join(); }
+};
+
 template <int R, int NST, class OT, int MB = 1, int D = 32>
 void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int heads, size_t rows, float scale, const float* qBias,
           size_t ors, size_t ops) {
@@ -4550,10 +4626,14 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
                   }
                 }
                 if (!spRan8 && SPARSE_PASS) ++SPARSE_DENSE_CALLS;
-                if (last <= 16) streamRows8_4x4<16>(p, sms, useRh8, pvHaccMode8);
-                else if (last <= 32) streamRows8_4x4<32>(p, sms, useRh8, pvHaccMode8);
-                else if (last <= 48) streamRows8_4x4<48>(p, sms, useRh8, pvHaccMode8);
-                else streamRows8_4x4<BK>(p, sms, useRh8, pvHaccMode8);
+                Rc8Fork* fork8 = RC8_FORK8; RC8_FORK8 = nullptr;
+                const int grid = fork8 && useRh8 && pvHaccMode8 == 3 && qCompact && v8tG.only && v8tT == qt1 && !spRan8
+                    ? fork8->start(p, sms, lastW8, stride, qkvg, v8tBuf) : sms;
+                if (last <= 16) streamRows8_4x4<16>(p, grid, useRh8, pvHaccMode8);
+                else if (last <= 32) streamRows8_4x4<32>(p, grid, useRh8, pvHaccMode8);
+                else if (last <= 48) streamRows8_4x4<48>(p, grid, useRh8, pvHaccMode8);
+                else streamRows8_4x4<BK>(p, grid, useRh8, pvHaccMode8);
+                if (fork8) fork8->finishRow();
                 continue;
               }
               if (use4x3_8) {   // (three FP32 accumulators do not fit: else the 4x2 forms)

@@ -236,7 +236,7 @@ inline GgQkvS8W ggQkvS8Pack(const half* dQkv, const half* dB) {
 
 inline bool runGinColOnly8(const float* pair, const float* gmQ, const float* btQ,
                            const half* WqCol, const half* WbCol, half* out, half* bias,
-                           int n, int stride, bool swapBias, float qs) {
+                           int n, int stride, bool swapBias, float qs, int colGrid = 0) {
   fl90::V8T_BUF = nullptr; fl90::V8T_L = 0; fl90::V8T_T = 0; fl90::V8T_ONLY = false; fl90::V8T_BIAST = false;
   fl90::BLK32K_BUF = nullptr; fl90::BLK32K_L = 0; fl90::BLK32K_T = 0; fl90::BLK32K_ONLY = false;
   fl90::LM64_KV_BUF = nullptr; fl90::LM64_KV_L = 0;
@@ -316,7 +316,7 @@ inline bool runGinColOnly8(const float* pair, const float* gmQ, const float* btQ
   fl90::Q_COMPACT = true; fl90::Q_PACKED = qPk;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   const bool pdl = (trunkPdlMask(true, n) & (1 << 4)) && pdlNow();
-  rowcol8_90::launch_ginColOnly90K8(p, p.lmKvDst != nullptr, sms, STREAM, pdl);
+  rowcol8_90::launch_ginColOnly90K8(p, p.lmKvDst != nullptr, colGrid ? colGrid : sms, STREAM, pdl);
   fl90::GATE_OUT.in = true;
   fl90::GATE_OUT.k8 = true;
   fl90::GATE_OUT.q8 = true;
