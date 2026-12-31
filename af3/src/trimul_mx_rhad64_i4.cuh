@@ -27,6 +27,9 @@
 #ifndef LF_TRI_MX_I4_RHO_MILLI
 #define LF_TRI_MX_I4_RHO_MILLI 110
 #endif
+#if LF_TRI_MX_I4_RHO_MILLI < 0
+#error "LF_TRI_MX_I4_RHO_MILLI must be >= 0"
+#endif
 
 #if LF_TRI_MX_I4 && (defined(LF_AF3_MAIN_TU) || defined(LF_TRI_MX_I4_STANDALONE))
 #ifndef LF_TRI_MX_I4_STANDALONE
