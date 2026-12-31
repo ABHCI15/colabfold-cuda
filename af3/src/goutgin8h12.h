@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "h90_api.h"
 
 namespace goutgin8h12 {
 
@@ -34,13 +35,13 @@ inline constexpr size_t SMEM  = 2 * STAGE + (size_t)WARPS * 16 * C * 2; // 98,30
 static_assert(SMEM == 98304 && SMEM + 1024 <= (100 << 10), "fits sm_120 100 KB SMEM");
 
 // Per-device SMEM + sm_120 SASS readiness check (call outside CUDA Graph capture).
-bool ready();
+LF_SM120_FALSE(bool ready());
 
 // Launch fused GridRow Out (go12::gridOutGK) + GridCol In (gin8h12::gridIn8hSm12K) + optional
 // 0-ULP 64-token Seer Q/K mean writer (when seerQ && seerK).
 // Tile geometry: 64i x 4j = 256 pairs/CTA (16 warps). Phase 2 maps each 4-warp group to one
 // complete (column G, 64-token tile t64) -> zero extra HBM reads, zero atomics, zero extra SMEM.
-bool launch(const half* gathered, const half* Wout, const half* WqRow,
+LF_SM120_FALSE(bool launch(const half* gathered, const half* Wout, const half* WqRow,
             const float* lnScaleRow, const float* lnOffsetRow,
             const float* qbRow, const float* obRow,
             void* pair,
@@ -49,7 +50,7 @@ bool launch(const half* gathered, const half* Wout, const half* WqRow,
             half* outQ, uint8_t* k8, uint8_t* vt8, half* bias,
             int n, int heads, int stride, bool swap, unsigned* pvOvf,
             half* seerQ, half* seerK, float seerQs,
-            cudaStream_t stream);
+            cudaStream_t stream));
 
 }  // namespace goutgin8h12
 #endif

@@ -26,6 +26,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include "h90_api.h"
 
 namespace toutgin8h12 {
 
@@ -39,13 +40,13 @@ inline constexpr size_t SMEM    = TOG_XS + (size_t)WARPS * 2048;  // 99,328 B (1
 static_assert(SMEM == 99328 && SMEM <= (100 << 10), "fits sm_120 100 KB SMEM");
 
 // Per-device SMEM + sm_120 SASS readiness check (call outside CUDA Graph capture).
-bool ready();
+LF_SM120_FALSE(bool ready());
 
 // Launch fused incoming triOutG8K (direct=true) + row gin8h12 (noGate=true, tr=false, swap=false)
 // + optional 0-ULP 64-token Seer Q/K mean writer (when seerQ && seerK).
 // Tile geometry: 8 warps = 2 complete 64-token row tiles/CTA (no row straddling, zero transpose,
 // zero global pair re-read between Phase 1 and Phase 2).
-bool launch(const __nv_bfloat16* prod,
+LF_SM120_FALSE(bool launch(const __nv_bfloat16* prod,
             const float* cnScale, const float* cnOffset, const half* Wo,
             const float* lnScale, const float* lnOffset,
             const __nv_fp8_e4m3* Wg8, float alphaOut,
@@ -55,7 +56,7 @@ bool launch(const __nv_bfloat16* prod,
             half* outQ, uint8_t* k8, uint8_t* vt8, half* bias,
             int n, int np, int heads, int stride, unsigned* pvOvf,
             half* seerQ, half* seerK, float seerQs,
-            cudaStream_t stream);
+            cudaStream_t stream));
 
 }  // namespace toutgin8h12
 #endif

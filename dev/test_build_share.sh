@@ -60,6 +60,8 @@ if [ -n "$src" ]; then
   if [[ $all == *" -DLF_BUILD_NO_H90_ATTN=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/no90"; fi
   if [[ $all == *" -DLF_BUILD_NO_SM120=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/no120"; fi
   if [[ $all == *" -DLF_BUILD_NO_SM100=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/no100"; fi
+  if [[ $all == *" -DLF_BUILD_NO_SM89_120=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/no89_120"; fi
+  if [[ $all == *" -DLF_BUILD_NO_SM90PLUS=1 "* ]]; then echo "$port $(basename "$src" .cu)" >> "$dir/no90plus"; fi
   if [[ $all == *" -DLF_AF2_ONLY=1 "* ]]; then echo "$(basename "$src" .cu)" >> "$dir/only"; fi
   if [ -f "$dir/fail" ] && [ "$port $(basename "$src" .cu)" = "$(cat "$dir/fail")" ]; then exit 1; fi
 fi
@@ -108,7 +110,7 @@ targets() {
   r="$(sandbox targets)"
   for f in flash90_4x4_8_tu flash90_4x4_8_hot_tu flash90_4x4_16_hot_tu flash90_long flash90_d32_tu tok90_tu kshard1_tu diffusion_driver_tu \
            gout90_{hot,bias,gin,gin_bias}_tu {ginw90,ginw90_many,tinw90,toutw90,atom90,upswiglu90}_tu ada384_{attn,pair,trans}_tu \
-           mpfa12_tu mx8grid12_tu mx8tri12_tu mx8wide12_tu tc5attn2_tu tc5f16_tu tc5grid128_tu tc5wide_tu; do
+           mpfa12_tu mx8grid12_tu mx8tri12_tu mx8wide12_tu tc5attn2_tu tc5f16_tu tc5grid128_tu tc5wide_tu dtf16_12_tu fg2r64_sm12_tu gin8h12_tu opmfused12_tu; do
     echo "// $f" > "$r/af3/src/$f.cu"
   done
   local extra=' (gout90(_hot|_bias|_gin|_gin_bias)?|tout90(_hot)?|ginw90(_many)?|tinw90|toutw90|atom90|upswiglu90)_tu$'
@@ -167,6 +169,24 @@ targets() {
   NVCC_APPEND_FLAGS="-gencode arch=compute_100a,code=sm_100a" run "$r" af3
   [ ! -s "$r/bin/no100" ]
   want "sm100 appended" "$(grep -Ec ' (tc5attn2_tu|tc5f16_tu|tc5grid128_tu|tc5wide_tu)$' "$r/bin/calls")" 4
+  : > "$r/bin/no89_120"; : > "$r/bin/no90plus"
+  test_archs="80"
+  run "$r" af3
+  if grep -Eq ' (dtf16_12_tu|fg2r64_sm12_tu|gin8h12_tu|opmfused12_tu)$' "$r/bin/calls"; then return 1; fi
+  want "sm80 no89_120" "$(grep -c '^af3 af3$' "$r/bin/no89_120")" 1
+  want "sm80 no90plus" "$(grep -c '^af3 af3$' "$r/bin/no90plus")" 1
+  : > "$r/bin/no89_120"; : > "$r/bin/no90plus"
+  test_archs="89"
+  run "$r" af3
+  [ ! -s "$r/bin/no89_120" ]
+  want "sm89 keeps gin8h12" "$(grep -Ec ' gin8h12_tu$' "$r/bin/calls")" 1
+  want "sm89 omits opm12" "$(grep -Ec ' opmfused12_tu$' "$r/bin/calls")" 0
+  : > "$r/bin/no89_120"; : > "$r/bin/no90plus"
+  test_archs="90"
+  run "$r" af3
+  [ ! -s "$r/bin/no90plus" ]
+  want "sm90 keeps opm12" "$(grep -Ec ' opmfused12_tu$' "$r/bin/calls")" 1
+  want "sm90 omits gin8h12" "$(grep -Ec ' gin8h12_tu$' "$r/bin/calls")" 0
 }
 shard_retry() {
   local r scenario expected links status

@@ -43,7 +43,7 @@ struct Plan {
   bool evictFirst = false;
 };
 
-#if LF_TRIPROD8_WIDE
+#if LF_TRIPROD8_WIDE && !defined(LF_BUILD_NO_SM120)
 bool ready12();
 void warm12();
 Plan choose12(const Shape& s, int sms, size_t l2Bytes);

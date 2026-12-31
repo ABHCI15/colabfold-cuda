@@ -36,6 +36,7 @@
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include "h90_api.h"
 
 namespace fg2r64_sm12 {
 constexpr int D = 64;
@@ -79,21 +80,21 @@ constexpr int BK48_RR2_MIN_N = 512;
 
 // Load-time probe + dynamic SMEM configuration outside CUDA Graph capture.
 // Verifies cc in {120, 121}, per-SM SMEM >= 100 KB, and native sm_120/sm_121 device code.
-void warm();
+LF_SM120_NOOP(void warm());
 
 // Fast cached readiness query. Safe inside CUDA Graph capture once warm() has run at load time.
-bool ready(bool capturing);
+LF_SM120_FALSE(bool ready(bool capturing));
 
-void launchHalf(bool spec, bool allowBk32,
+LF_SM120_ACTION(void launchHalf(bool spec, bool allowBk32,
                 const half* qkvg, const half* bias, int biasStride, half* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                int sw, cudaStream_t stream);
+                int sw, cudaStream_t stream));
 
-void launchBf16(bool allowBk32,
+LF_SM120_ACTION(void launchBf16(bool allowBk32,
                 const half* qkvg, const half* bias, int biasStride, __nv_bfloat16* out,
                 int n, int heads, float scale, const float* qBias, size_t rows,
                 size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
-                int sw, cudaStream_t stream);
+                int sw, cudaStream_t stream));
 }  // namespace fg2r64_sm12
 #endif

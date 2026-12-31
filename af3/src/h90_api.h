@@ -27,11 +27,13 @@
 #define LF_SM120_FALSE(...) inline __VA_ARGS__ { return false; }
 #define LF_SM120_ZERO(...) inline __VA_ARGS__ { return 0; }
 #define LF_SM120_RET(val, ...) inline __VA_ARGS__ { return (val); }
+#define LF_SM120_NOOP(...) inline __VA_ARGS__ {}
 #else
 #define LF_SM120_ACTION(...) __VA_ARGS__
 #define LF_SM120_FALSE(...) __VA_ARGS__
 #define LF_SM120_ZERO(...) __VA_ARGS__
 #define LF_SM120_RET(val, ...) __VA_ARGS__
+#define LF_SM120_NOOP(...) __VA_ARGS__
 #endif
 
 // Non-sm_100 builds omit the sm_100a tcgen05 translation units.
@@ -52,4 +54,32 @@
 #define LF_SM100_FALSE(...) __VA_ARGS__
 #define LF_SM100_NOOP(...) __VA_ARGS__
 #define LF_SM100_UNSUP(...) __VA_ARGS__
+#endif
+
+// Builds excluding both sm_89 and sm_120/sm_121 omit shared sm_89+sm_120 units.
+#if defined(LF_BUILD_NO_SM89_120)
+#include <cstdio>
+#include <cstdlib>
+#define LF_SM89_120_ACTION(...) inline __VA_ARGS__ { \
+  std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__); \
+  std::exit(1); \
+}
+#define LF_SM89_120_FALSE(...) inline __VA_ARGS__ { return false; }
+#else
+#define LF_SM89_120_ACTION(...) __VA_ARGS__
+#define LF_SM89_120_FALSE(...) __VA_ARGS__
+#endif
+
+// Builds targeting only pre-Hopper (< sm_90) omit sm_90+ TMA fused OPM units.
+#if defined(LF_BUILD_NO_SM90PLUS)
+#include <cstdio>
+#include <cstdlib>
+#define LF_SM90PLUS_ACTION(...) inline __VA_ARGS__ { \
+  std::fprintf(stderr, "%s requires an sm_90a+ image\n", __func__); \
+  std::exit(1); \
+}
+#define LF_SM90PLUS_FALSE(...) inline __VA_ARGS__ { return false; }
+#else
+#define LF_SM90PLUS_ACTION(...) __VA_ARGS__
+#define LF_SM90PLUS_FALSE(...) __VA_ARGS__
 #endif

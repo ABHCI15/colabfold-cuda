@@ -7,28 +7,29 @@
 #include <cstdint>
 #include <cstddef>
 #include <cuda_runtime.h>
+#include "h90_api.h"
 #include <cuda_fp16.h>
 namespace gin8h12 {
 constexpr size_t SMEM = 49152;          // two 16 KB weight stages and a warp's 2 KB of staging each: two blocks an SM
 constexpr float XN_SCALE_H = 1.f;       // (= f8k::XN_SCALE_H, pairTransition8hK's: the LayerNorm'd rows e4m3 as they are)
 // both forms' code is in the binary for this card (sm_120 / sm_121 SASS, not an older architecture's PTX the driver runs, its
 // body compiled out) and their shared memory raised - asked once, eagerly
-bool ready(int cc);
+LF_SM89_120_FALSE(bool ready(int cc));
 // Wq f16 [128 k][512 n] -> W8 e4m3 [384 n][128 k] (q, k and v, K-contiguous), quarter q at 2^kq[q]
-void quantize(const half* Wq, uint8_t* W8, const int kq[3], cudaStream_t stream);
+LF_SM89_120_ACTION(void quantize(const half* Wq, uint8_t* W8, const int kq[3], cudaStream_t stream));
 // gridInK's contract in AF3's form (128 channels, 512 columns, no gate bias, k and v e4m3 into kv8; vt8: v there instead, transposed - gridInK's VT16, whole grid rows), rows
 // 32-bit; inv: the quarters' 2^-kq; noGate: q, k and v alone (Track A's gate made by the output projection)
-void launch(bool pairBf16, const float* pair, const float* lnScale, const float* lnOffset, const uint8_t* W8, const half* Wq,
+LF_SM89_120_ACTION(void launch(bool pairBf16, const float* pair, const float* lnScale, const float* lnOffset, const uint8_t* W8, const half* Wq,
             const float inv[3], half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads,
             int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t wRows, bool noGate, unsigned* pvOvf,
-            float q8s, cudaStream_t stream);      // q8s: q in e4m3 times q8s (fusedtriangle.cuh's GRID_Q8), 0: f16
+            float q8s, cudaStream_t stream));      // q8s: q in e4m3 times q8s (fusedtriangle.cuh's GRID_Q8), 0: f16
 #if LF_GIN8H_SEER_SM12 && LF_GRIDIN8H_SM12
 // 0-ULP fused 64-token Seer Q/K mean writer inside gridIn8hSm12K (VT=true, sm_120/sm_121)
-bool readySeer(int cc);
-void launchSeer(bool pairBf16, const float* pair, const float* lnScale, const float* lnOffset, const uint8_t* W8, const half* Wq,
+LF_SM89_120_FALSE(bool readySeer(int cc));
+LF_SM89_120_ACTION(void launchSeer(bool pairBf16, const float* pair, const float* lnScale, const float* lnOffset, const uint8_t* W8, const half* Wq,
                 const float inv[3], half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads,
                 int stride, bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t wRows, bool noGate, unsigned* pvOvf,
-                float q8s, half* seerQ, half* seerK, float seerQs, cudaStream_t stream);
+                float q8s, half* seerQ, half* seerK, float seerQs, cudaStream_t stream));
 #endif
 }  // namespace gin8h12
 #endif

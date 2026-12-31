@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "h90_api.h"
 
 namespace goutgin12 {
 
@@ -32,11 +33,11 @@ inline constexpr size_t SMEM     = 2 * STAGE + (size_t)WARPS * 16 * C * 2; // 98
 static_assert(SMEM == 98304 && SMEM + 1024 <= (100 << 10), "fits sm_120 100 KB SMEM");
 
 // Per-device SMEM + sm_120 SASS readiness check (call outside CUDA Graph capture).
-bool ready();
+LF_SM120_FALSE(bool ready());
 
 // Launch fused GridRow Out (go12::gridOutGK) + GridCol In (gp12::gridInPK, LF_GRID_LINES).
 // Bit-exact 0-ULP to go12::gridOutGK followed by gp12::gridInPK (tr=true, LF_GRID_LINES=1, BF16 pair).
-bool launch(const half* gathered, const half* Wout, const half* WqRow,
+LF_SM120_FALSE(bool launch(const half* gathered, const half* Wout, const half* WqRow,
             const float* lnScaleRow, const float* lnOffsetRow,
             const float* qbRow, const float* obRow,
             void* pair,
@@ -44,19 +45,19 @@ bool launch(const half* gathered, const half* Wout, const half* WqRow,
             const half* WqCol, const half* WbCol,
             uint8_t* outQ8, uint8_t* k8, uint8_t* vt8, half* bias,
             int n, int heads, int stride, bool swap, float q8s,
-            cudaStream_t stream);
+            cudaStream_t stream));
 
 #if LF_GRID_STRIP12
-bool readyStrip();
+LF_SM120_FALSE(bool readyStrip());
 
-bool launchStrip(const half* gathered, const half* Wout, const half* WqRow,
+LF_SM120_FALSE(bool launchStrip(const half* gathered, const half* Wout, const half* WqRow,
                  const float* lnScaleRow, const float* lnOffsetRow,
                  const float* qbRow, const float* obRow,
                  void* pair,
                  const float* lnScaleCol, const float* lnOffsetCol,
                  const half* WbCol, half* bias2,
                  int n, int row0, int rows, int heads, int stride, bool swap,
-                 cudaStream_t stream);
+                 cudaStream_t stream));
 #endif
 
 }  // namespace goutgin12

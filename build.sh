@@ -152,6 +152,14 @@ omit_sm100=""
 if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_10* && "$archflags" != *compute_10* ]]; then
   omit_sm100=1
 fi
+omit_sm89_120=""
+if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_89* && "$archflags" != *compute_89* && "$archflags" != *sm_12* && "$archflags" != *compute_12* ]]; then
+  omit_sm89_120=1
+fi
+omit_sm90plus=""
+if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_9* && "$archflags" != *compute_9* && "$archflags" != *sm_1* && "$archflags" != *compute_1* ]]; then
+  omit_sm90plus=1
+fi
 # Splitting a large driver produces small device images that fatbinary can leave uncompressed.
 # Keep the toolkit's native format. archflags also enters the executable and object stamps.
 if [ -n "$uncompressed" ]; then
@@ -853,6 +861,8 @@ for port in "${ports[@]}"; do
       [ -z "$omit_h90_attn" ] || target_defs+=(-DLF_BUILD_NO_H90_ATTN=1)
       [ -z "$omit_sm120" ] || target_defs+=(-DLF_BUILD_NO_SM120=1)
       [ -z "$omit_sm100" ] || target_defs+=(-DLF_BUILD_NO_SM100=1)
+      [ -z "$omit_sm89_120" ] || target_defs+=(-DLF_BUILD_NO_SM89_120=1)
+      [ -z "$omit_sm90plus" ] || target_defs+=(-DLF_BUILD_NO_SM90PLUS=1)
       ;;
   esac
   af2_only=""; af2_only_flag=()
@@ -974,8 +984,14 @@ for port in "${ports[@]}"; do
         af3:mpfa12_tu.cu|af3:mx8diff12_tu.cu|af3:mx8diff2_12_tu.cu|af3:mx8glu3_12_tu.cu|\
         af3:mx8gout12_tu.cu|af3:mx8grid12_tu.cu|af3:mx8hyb12_tu.cu|af3:mx8touttin12_tu.cu|\
         af3:mx8trans12_tu.cu|af3:mx8tri12_tu.cu|af3:mx8triin12_tu.cu|af3:mx8triout12_tu.cu|\
-        af3:mx8wide12_tu.cu)
+        af3:mx8wide12_tu.cu|\
+        af3:dtf16_12_tu.cu|af3:fg2r64_sm12_tu.cu|af3:goutgin12_tu.cu|af3:goutgin8h12_tu.cu|\
+        af3:toutgin8h12_tu.cu|af3:triprod8w12_tu.cu)
           [ -z "$omit_sm120" ] || continue ;;
+        af3:gin8h12_tu.cu)
+          [ -z "$omit_sm89_120" ] || continue ;;
+        af3:opmfused12_tu.cu)
+          [ -z "$omit_sm90plus" ] || continue ;;
         af3:tc5atom_tu.cu|af3:tc5attn2_tu.cu|af3:tc5diff16_tu.cu|af3:tc5diffup_tu.cu|\
         af3:tc5f16_tu.cu|af3:tc5fp8_tu.cu|af3:tc5glu_tu.cu|af3:tc5grid128_tu.cu|\
         af3:tc5gridwide_tu.cu|af3:tc5msa_tu.cu|af3:tc5wide_tu.cu)

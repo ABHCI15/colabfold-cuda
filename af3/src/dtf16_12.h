@@ -12,21 +12,22 @@
 #if LF_DT_F16_SM12
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "h90_api.h"
 
 namespace dtf16_12 {
 
 // Returns true iff native sm_120a/sm_121a device code is present, TMA encoding is available
 // (zero -lcuda link dependency), and dynamic SMEM attributes succeed for all tiles.
 // Call once outside CUDA graph capture.
-bool ready();
+LF_SM120_FALSE(bool ready());
 
 // One-time transpose of a column slice [0..K) x [colOff..colOff+N) from row-major W [K, ldw]
 // into contiguous K-major Wt [N, K] for TMA loading.
-void packWeightSlice(const half* wInOut, half* wtOut, int K, int N, int ldw, int colOff, cudaStream_t stream);
+LF_SM120_ACTION(void packWeightSlice(const half* wInOut, half* wtOut, int K, int N, int ldw, int colOff, cudaStream_t stream));
 
 // Exact FP16-input / FP32-accum GEMM: Y[0..M, 0..N) = alpha * X[M, K] @ Wt[N, K]^T
 // with row stride ldy on Y. Bit-exact to cublasGemmEx(CUBLAS_COMPUTE_32F).
-bool launchGemm(const half* X, const half* Wt, half* Y, int M, int N, int K, int ldy, float alpha, cudaStream_t stream);
+LF_SM120_FALSE(bool launchGemm(const half* X, const half* Wt, half* Y, int M, int N, int K, int ldy, float alpha, cudaStream_t stream));
 
 }  // namespace dtf16_12
 #endif
