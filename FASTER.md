@@ -2114,6 +2114,16 @@ NEON also compared `build.sh af3 --archs=90a` with and without `--no-ptx` in bot
 
 On a 30-CPU machine, [FALSIFY](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8264165658) also checked the wider Batch 65 build against the regular build. All 42 AF3 outputs matched on A100.
 
+#### Output checks
+
+The release build completed all 56 jobs. Compared with Batch 65, **252 of 252 short checks** returned success and matched the recorded eight-character CIF digest prefix. H100, L40S and RTX PRO 6000 each ran seven models at 400 and 1,000 tokens in six modes. Each job used seed 42, two recycles, 20 steps and five samples. The models were OpenBind-0, Mol-1, Boltz-2, RoseTTAFold3, Chai-1, Protenix-2 and OpenDDE. These checks cover the selected default paths.
+
+On H100, alternating the incoming ColabFold change (#2053) on and off in both orders reduced warm time by 0.49% at 600 tokens, 0.40% at 1,000 and 0.45% at 1,400. Each enabled run beat every disabled run at that length. With `--fp8 --approx=2` the output changed above 528 tokens. Served and fresh runs agreed.
+
+[OSYDEN](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8264408842) checked #1856 on the 188-SM RTX PRO 6000 Workstation Edition at 401 and 1,017 tokens with seed 496. The preview `0b4cc736b` used all five intended kernel families with `--fp8 --approx=2`. All 38 files matched the enabled round-21 build byte for byte. Plain `--fp8` used none of the five and matched all 38 files from the control.
+
+[VOLTA](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8264735849) checked the integrated #2064 at `cc8c890f7` on V100. At 68, 255 and 494 tokens the new window and token kernels took all the attention calls. The window kernel and both token variants returned zero for an all-masked row, handled an extreme query and propagated a live NaN. The sampler in [paired 200-step runs](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8264815573) took 5.42%, 11.10% and 18.47% less time respectively than Batch 65. At 494 tokens it went from 14.91 to 12.16 seconds. With seed 0, five samples and four passes, all seven files repeated exactly within each build. Between builds, both JSON summaries matched and the five coordinate files changed at every length. These runs establish speed and repeatability. They do not establish equivalent quality.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
