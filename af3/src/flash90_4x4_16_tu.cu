@@ -1710,7 +1710,8 @@ static void run16_4x4(const Params& p, int sms, cudaStream_t stream, bool usePdl
           return;
         }
       }
-      if constexpr (!decltype(spTag)::value) {
+      // (with LF_FL16_4X4_OPT use16dQwgP8 is usePair8 here, and that branch has returned)
+      if constexpr (!decltype(spTag)::value && !(LF_FL16_4X4_OPT && fl16Qwg16 > 0 && fl16Bs3 != 0)) {
         if (usePair8) {
           auto k = fl16HotK<F16x4<LAST, decltype(rhTag)::value, false, false, false, false, BT, 1, GATED>>();
           static thread_local bool ready = false;

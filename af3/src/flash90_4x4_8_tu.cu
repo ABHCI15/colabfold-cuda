@@ -4882,7 +4882,7 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
 #endif
   const bool doSplit8 = !spWide && ((flSplit8 >= 0) ? (flSplit8 != 0) : (useV8tPack || sms >= 132));
   SplitTail st = doSplit8 ? computeSplitTail(p.n, p.rows, p.heads, grid) : SplitTail{};
-  static const int fl8_1f = 1;
+  static constexpr int fl8_1f = 1;   // (constexpr: a form it rules out is not compiled, 2 s of cicc each)
   static const int fl8Qwg = -1;
   static const int fl8QwgMinN = 700;
   static const int fl8Pair8 = 1;
@@ -5043,7 +5043,7 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
                 launchPdl4Bal(k, dim3((unsigned)gridP8), dim3(640), SMEM8T_P8, p, bal, st, stream, pdlUse);
                 return;
               }
-              if (CAN_1F_QWG && fl8_1f) {
+              if constexpr (CAN_1F_QWG && fl8_1f != 0) {
 #if LF_FL_SP_PASSES != 0
                 if (spRun) {
                   static thread_local bool sReady = false;
@@ -5100,7 +5100,7 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
           return;
         }
         if (useQwg8) {
-          if (CAN_1F_QWG && fl8_1f) {
+          if constexpr (CAN_1F_QWG && fl8_1f != 0) {
 #if LF_FL_SP_PASSES != 0
             if (spRun) {
               static thread_local bool sReady = false;
@@ -5120,7 +5120,7 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
           }
           return;
         }
-        if (CAN_1F && fl8_1f) {
+        if constexpr (CAN_1F && fl8_1f != 0) {
           auto k = fl8HotK<F8x4<LAST, E5, decltype(rhTag)::value, true, decltype(spTag)::value, 2, CAN_1F, false, BT>>();
           static thread_local bool ready = false;
           setSmemOnce4(k, ready, SM);
@@ -5178,7 +5178,7 @@ static void run8_4x4Impl(const Params& p, int sms, bool gatherE8, cudaStream_t s
       else         goBt0(std::false_type{});
       return;
     }
-    if (CAN_1F && fl8_1f) {
+    if constexpr (CAN_1F && fl8_1f != 0) {
       auto k = fl8HotK<F8x4<LAST, (E5 && V8T_M != 0), decltype(rhTag)::value, decltype(apTag)::value, decltype(spTag)::value, V8T_M, CAN_1F, false>>();
       static thread_local bool ready = false;
       setSmemOnce4(k, ready, SM);
