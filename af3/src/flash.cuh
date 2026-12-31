@@ -6342,6 +6342,112 @@ inline bool flashGrid2R16Sm12Try(const half* qkvg, const half* bias, int stride,
   }
 }
 #endif
+#include "flash_d16_sp.h"
+#if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
+namespace flash_d16_sp {
+// Deterministic transactional pre-capture allocation of fixed bounded selector buffers (2.25 MiB total:
+// bMax 256 KiB + spBuf 2.00 MiB for MAX_SLICE_ROWS=256 x MAX_HEADS=16).
+// On OOM or unexpected capture-time missing buffers, rolls back any partial allocation and fails
+// only the current job via lfFailJob() (never calling lfExit(1) or CK() directly, keeping --serve alive,
+// and never silently flipping sparse <-> dense).
+inline void prepareBuffers() {
+  auto& st = STATE;
+  if (!st.hooked) {
+    FORGET_HOOKS.push_back([] {
+      auto& s = STATE;
+      if (float* p = s.bMax) { s.bMax = nullptr; CK(lfFree(p)); }
+      if (uint32_t* p = s.spBuf) { s.spBuf = nullptr; CK(lfFree(p)); }
+    });
+    st.hooked = true;
+  }
+  prepareBuffersImpl<cudaError_t>(
+      st, capturingNow(), cudaSuccess, cudaErrorMemoryAllocation,
+      [](auto** p, size_t bytes) -> cudaError_t { return keptMalloc(p, bytes); },
+      [](void* p) -> cudaError_t { return lfFree(p); },
+      [](cudaError_t err) {
+        if (cudaPeekAtLastError() == err) (void)cudaGetLastError();
+      },
+      [](size_t totalBytes) {
+        scratchReportOOM("flash_d16_sp.buf", totalBytes);
+        lfFailJob("flash_d16_sp: out of device memory allocating selector buffers");
+      },
+      [](cudaError_t err, const char* msg) {
+        if (err == cudaSuccess) {
+          lfFailJob(msg);
+        }
+        lfFailJob(std::string(msg) + ": " + cudaGetErrorString(err));
+      });
+}
+inline void checkLaunch(cudaError_t err, const char* stage) {
+  if (err == cudaSuccess) return;
+  if (cudaPeekAtLastError() == err) (void)cudaGetLastError();
+  lfFailJob(std::string("flash_d16_sp: ") + stage + " launch failed: " + cudaGetErrorString(err));
+}
+}  // namespace flash_d16_sp
+inline bool flashGridD16SpEnvOk() {
+  const auto& spPol = flash_d16_sp::policy();
+  return flash_d16_sp::archSupported(ccOf()) &&
+#if LF_FG2R64_L2_SM12
+         !fg2r64l2::IN_CONF_HEAD &&
+#endif
+#if LF_FG2R64_ADA
+         !fg2r64_ada::IN_CONF_HEAD &&
+#endif
+#if LF_TC5_ATTN2
+         !tc5attn2::IN_CONF_HEAD &&
+#endif
+         sparseAllowed() && approxAllowed(2) && approxAllowed(spPol.approx) && lfmath::allowApprox() &&
+         flash_d16_sp::STATE.passActive && flash_d16_sp::STATE.blockOk;
+}
+template <class OT>
+inline bool flashGridD16SpTry(const half* qkvg, const half* bias, int stride, OT* out,
+                              int n, int heads, size_t rows, float scale, const float* qBias,
+                              size_t rs, size_t ps, size_t ors, size_t ops) {
+  if constexpr (!std::is_same_v<OT, half> && !std::is_same_v<OT, __nv_bfloat16>) {
+    return false;
+  } else {
+    if (!bias || !qkvg || !out || !flashGridD16SpEnvOk()) return false;
+    const auto& spPol = flash_d16_sp::policy();
+    if (!flash_d16_sp::callEligible(n, heads, 16, rows, stride, bias != nullptr, false, false, false, spPol)) {
+      return false;
+    }
+    if (((rs | ps | ors | ops) & 7) != 0) return false;
+    if (rs != (size_t)n * 4 * (size_t)heads * 16 || ps != (size_t)4 * (size_t)heads * 16) return false;
+    if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15u) != 0) return false;
+    if (qBias && (((uintptr_t)qBias & 3u) != 0)) return false;
+    if (!fitsSmem(flash_d16_sp::SMEM_BYTES) || !flash_d16_sp::ready(capturingNow())) return false;
+    if ((flash_d16_sp::STATE.row0 & (flash_d16_sp::RR - 1)) != 0) return false;
+    flash_d16_sp::prepareBuffers();
+    const int sw = (n >= 3500) ? 4 : FA2_SW_SMALL;
+    const uint64_t* spMasks = reinterpret_cast<const uint64_t*>(
+        flash_d16_sp::STATE.spBuf + flash_d16_sp::HEADER_U32);
+    const char* consumerStage = std::is_same_v<OT, half> ? "flashGridD16SpK<half>" : "flashGridD16SpK<bf16>";
+    return flash_d16_sp::runStagedLaunch<cudaError_t>(
+        rows, flash_d16_sp::STATE.row0, cudaSuccess, consumerStage,
+        [&]() -> cudaError_t {
+          return flash_d16_sp::launchBiasMax(bias, stride, n, heads, flash_d16_sp::STATE.bMax, STREAM);
+        },
+        [&](size_t at, size_t r, int sliceRow0) -> cudaError_t {
+          return flash_d16_sp::launchSelectMasks(
+              qkvg + at * rs, flash_d16_sp::STATE.bMax, n, heads, (int)r, sliceRow0, scale, qBias,
+              flash_d16_sp::STATE.chainFloor, spPol.massPct, spPol.minK,
+              (uint32_t)spPol.diag, spPol.jStride, flash_d16_sp::STATE.spBuf, STREAM);
+        },
+        [&](size_t at, size_t r) -> cudaError_t {
+          if constexpr (std::is_same_v<OT, half>) {
+            return flash_d16_sp::launchHalfSp(qkvg + at * rs, bias, stride, out + at * ors, n, heads, scale, qBias,
+                                              r, rs, ps, ors, ops, sw, spMasks, STREAM);
+          } else {
+            return flash_d16_sp::launchBf16Sp(qkvg + at * rs, bias, stride, out + at * ors, n, heads, scale, qBias,
+                                              r, rs, ps, ors, ops, sw, spMasks, STREAM);
+          }
+        },
+        [](cudaError_t err, const char* stage) {
+          flash_d16_sp::checkLaunch(err, stage);
+        });
+  }
+}
+#endif
 template <int D>
 void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
                          int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias = nullptr) {
@@ -6491,6 +6597,15 @@ void flashGridHalfLaunch(const half* qkvg, const half* bias, int stride, const f
       // as the 32-wide ones - --bench-grid16 0.737 -> 0.549 ms at 500 tokens, 41.8 -> 30.4 at 2,000, 61.5 -> 35.1 at
       // 6,000 (256 rows); output relRMS 3.7e-4 from the f32-score kernel's (the 32-wide form's was 3.9e-4)
       if constexpr (D == 16) {
+#if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
+        if (!flashRegStaged() && !mask && !FLASH_QHI) {
+          const size_t W = (size_t)heads * 16;
+          if (flashGridD16SpTry<half>(qkvg, bias, stride, out, n, heads, rows, scale, qBias,
+                                      (size_t)n * 4 * W, 4 * W, (size_t)n * W, W)) {
+            break;
+          }
+        }
+#endif
         if (!flashRegStaged() && !mask && rows >= 32) {   // (unmasked, r0 and tr unread)
           if (fl90::use(n, rows)) {      // (a Hopper card: flash90.cuh at 16-wide heads - 0.282 against 0.429 ms a call at 512 tokens, 1.78 against 3.00 at 1,024)
             fl90::run<half, 16>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, (size_t)n * heads * D, (size_t)heads * D); break;
@@ -6580,6 +6695,13 @@ inline bool flashNarrow(const float* mask) { return !mask && !flashRegStaged(); 
 inline size_t flashGrid2RDirectMinRows(int n, int heads, int D) {
   if (flashRegStaged() || FLASH_QHI) return SIZE_MAX;
   if (D == 16) {
+#if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
+    if (flashGridD16SpEnvOk() && fitsSmem(flash_d16_sp::SMEM_BYTES) &&
+        flash_d16_sp::ready(capturingNow()) &&
+        flash_d16_sp::callEligible(n, heads, 16, 1, (n + 7) & ~7, true, false, false, false)) {
+      return 1;
+    }
+#endif
     if (fitsSmem(2 * fa2Stage<16, 2, 48, 2, 2>())) return 32;
     return fl90::use(n, 64) ? 64 : SIZE_MAX;
   }
@@ -6609,6 +6731,11 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
   }
 #if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
   if (D == 16 && tc5attn2::flashTc16DirectRun<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, ors, ops)) return true;
+#endif
+#if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
+  if (D == 16 && flashGridD16SpTry<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops)) {
+    return true;
+  }
 #endif
 #if LF_FG2R16_SM12 && defined(LF_AF3_MAIN_TU)
   if (D == 16 && flashGrid2R16Sm12Try<OT>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rs, ps, ors, ops)) {

@@ -5231,6 +5231,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
     return;
   }
+#if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
+  flash_d16_sp::GridScope flashD16SpScope(
+      D == 16 && std::is_same_v<T, half> && (MASK_ALL_ONES || !mask) &&
+      !mg::splitting(pair) && !GRID_JOIN.want && flash_d16_sp::isEligibleBlock(pre.c_str()));
+#endif
   size_t pairs = (size_t)n * n; int Wd = heads * D;
   if constexpr (std::is_same_v<T, half>) {
 #if LF_TRIATTN128_SM12 && LF_TA128_FUSED && defined(LF_AF3_MAIN_TU)
@@ -5560,6 +5565,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       if (bwAlign && R < (size_t)n) R -= R % bwAlign;
 #endif
       int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);          // (multi-GPU: this rank's rows or columns)
+#if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
+      // Keep RR=2 row-pair alignment without ever raising low-VRAM R < 2:
+      // skip flash_d16_sp for the whole block if chunked R < RR or glo is odd; round R >= RR down to RR.
+      if (flash_d16_sp::STATE.passActive && flash_d16_sp::STATE.blockOk &&
+          !flash_d16_sp::alignChunkRows(R, (size_t)n, glo)) {
+        flash_d16_sp::STATE.blockOk = false;
+      }
+#endif
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
       // Pick one Q/K width for the full grid, including a last chunk below MIN_BLOCKS.
       const bool useMla8 = f8 && pair_mla::active8(n) && !gateBias && !fusedGin && !lean && glo == 0 && ghi == n &&
@@ -5574,6 +5587,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           : chunkPairs * (size_t)(2 * Wd);
 #endif
       for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
+#if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
+        flash_d16_sp::STATE.row0 = (int)r0;
+#endif
         size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
         half* qkvgOut = (fusedRowGin && r0 == 0 && prs == pairs) ? tout90::FUSE_GIN.out
                       : (fusedColGin && r0 == 0 && prs == pairs) ? gout90::FUSE_GIN.out
@@ -6983,6 +6999,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
   if (GRID_JOIN.want) GRID_JOIN.rows = R;
   float scale = 1.f / sqrtf((float)D);
   int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);            // (multi-GPU: this rank's rows or columns)
+#if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
+  // Keep RR=2 row-pair alignment without ever raising low-VRAM R < 2:
+  // skip flash_d16_sp for the whole block if chunked R < RR or glo is odd; round R >= RR down to RR.
+  if (flash_d16_sp::STATE.passActive && flash_d16_sp::STATE.blockOk &&
+      !flash_d16_sp::alignChunkRows(R, (size_t)n, glo)) {
+    flash_d16_sp::STATE.blockOk = false;
+  }
+#endif
 #if LF_MXFP8_GRID_SM12 && LF_MXFP8_GRID_BIAS_SM12 && defined(LF_AF3_MAIN_TU)
   auto emitFallbackBias = [&] {
     if constexpr (std::is_same_v<T, half>) {
@@ -7076,6 +7100,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                        pairs <= UINT_MAX && !qkvg.empty() && lenW(qkvg) == 4 * C * C && ddeproj89::eligible(pre, n);
 #endif
   for (size_t r0 = glo, rows; r0 < (size_t)ghi; r0 += rows) {
+#if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
+    flash_d16_sp::STATE.row0 = (int)r0;
+#endif
     rows = chunkRows((size_t)ghi - r0);
     const size_t prs = rows * n;
     const T* act = streamNorm || gFused || anyFused80 || mx8PairIn || gridWaFull ? nullptr : norm + r0 * n * C;

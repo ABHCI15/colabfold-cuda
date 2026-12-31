@@ -751,6 +751,9 @@ static int foldMain(int argc, char** argv) {
     seer::FL16_CHAIN_FLOOR_MASK = 0;
 #endif
 #endif
+#if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
+    flash_d16_sp::resetJobState();
+#endif
     diffdrv::resetInputBg80();
   if (waitInput) {          // the exporter writes model.idx last, by a rename
     std::string idx = inputs[which] + "/model.idx";
@@ -1033,6 +1036,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_FG2R64_SM12
     fg2r64_sm12::warm();
+#endif
+#if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
+    flash_d16_sp::warm();
 #endif
 #if LF_GRIDIN16_80_ANY
     grid16_80::warm();
@@ -1916,6 +1922,48 @@ static int foldMain(int argc, char** argv) {
       narrowGraph = &molGraph;
 #endif
     bool recycledEagerly = false, graphRefused = false;     // (a capture is sized by an eager recycle pass before it)
+#if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
+    const auto& flashD16SpPol = flash_d16_sp::policy();
+    const int flashD16SpLimit = flash_d16_sp::passLimit(lastPass, flashD16SpPol.passes);
+    const auto flashD16BlockHasD16 = [&](const char* pfx) {
+      return M.has(std::string(pfx) + ".pairAttention1.dimension") &&
+             (int)M.meta(std::string(pfx) + ".pairAttention1.dimension") == 16;
+    };
+    int flashD16TmplLive = 0;
+    if (M.has("template.passes")) {
+      for (int k = 0; k < (int)M.meta("template.passes"); ++k) {
+        if (M.meta("template." + std::to_string(k) + ".repeat") != 0.) ++flashD16TmplLive;
+      }
+    } else {
+      flashD16TmplLive = 1;
+    }
+    const bool flashD16SpHasTmpl = (flashD16TmplLive > 0) &&
+        (flashD16BlockHasD16("trunk.template.blocks.2") || flashD16BlockHasD16("trunk.template.blocks.0"));
+    const bool flashD16SpModelD16 =
+        flashD16SpHasTmpl ||
+        flashD16BlockHasD16("trunk.msaBlocks.2") || flashD16BlockHasD16("trunk.msaBlocks.0") ||
+        flashD16BlockHasD16("trunk.pairformerBlocks.2") || flashD16BlockHasD16("trunk.pairformerBlocks.0");
+    const bool flashD16SpArchReady =
+        sparseAllowed() && approxAllowed(2) && lfmath::allowApprox() &&
+        flash_d16_sp::archSupported(ccOf()) && flash_d16_sp::ready(false);
+    const bool flashD16SpJob = flashD16SpModelD16 && sparseAllowed() && approxAllowed(2) && lfmath::allowApprox() &&
+        flash_d16_sp::jobPolicyEligible(
+            fast, proc().f32, sparseAllowed(), lfmath::allowApprox(), proc().approx,
+            ccOf(), flashD16SpArchReady, sharded(t), recycleTolerance, t.n, lastPass, flashD16SpPol);
+    flash_d16_sp::STATE.resetJob();
+    // Unwinding-safe RAII guard: resets TLS flags noexcept without cudaDeviceSynchronize()
+    // (trunkGraph is destroyed noexcept by trunkGraphGuard; bMax/spBuf are freed by FORGET_HOOKS when idle).
+    flash_d16_sp::FlashD16SpGuard flashD16SpGuard{flashD16SpJob};
+    if (flashD16SpJob) {
+      // Deterministic transactional pre-allocation (2.25 MiB fixed bounded buffers) before graph capture:
+      // fails only the current job via lfFailJob on OOM (leaving --serve alive) instead of silently flipping sparse <-> dense.
+      flash_d16_sp::prepareBuffers();
+      if (M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n) {
+        flash_d16_sp::STATE.chainFloor = flash_d16_sp::computeChainFloorMask(
+            M.i("batch.asymId"), t.n, flashD16SpPol.shortChain);
+      }
+    }
+#endif
 #if LF_FL_SP_PASSES != 0
     const int flSpLimit = !sparseAllowed() ? 0 : (LF_FL_SP_PASSES < 0) ? lastPass : std::min(LF_FL_SP_PASSES, lastPass);
     fl90::SPARSE_PASS = false;
@@ -2386,6 +2434,15 @@ static int foldMain(int argc, char** argv) {
         triquad::beginPass(pass, lastPass);
       }
 #endif
+#if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
+      const bool wantFlashD16Sp = flashD16SpJob && (pass < flashD16SpLimit);
+      if (pass == 0) {
+        flash_d16_sp::STATE.passActive = wantFlashD16Sp;
+      } else if (wantFlashD16Sp != flash_d16_sp::STATE.passActive) {
+        if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+        flash_d16_sp::STATE.passActive = wantFlashD16Sp;
+      }
+#endif
       opm0::pass(t, pass, lastPass);
       drawMsa(t);                   // (this pass's MSA rows, before - never inside - the captured graph)
       if (pass == 0) {
@@ -2426,6 +2483,9 @@ static int foldMain(int argc, char** argv) {
 #else
           (LF_FL_SP_PASSES != 0 && !trunkGraph && pass == lastPass && fast && hopperKernels() && t.n >= LF_FL_SP_MIN_N && recycleTolerance <= 0) ||
 #endif
+#if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
+          (flashD16SpJob && !trunkGraph && pass == lastPass) ||
+#endif
           // (and from 192 tokens to 255 the first three passes, with 7 recycles or more: a pass's kernels there outlast
           // the launches that queue them, so three eager passes leave the GPU enough queued work to hide the capture and
           // instantiation below - ~8 ms of host time that left the GPU idle after one. OpenBind-0 on an H100 at 200
@@ -2453,6 +2513,9 @@ static int foldMain(int argc, char** argv) {
       CK(cudaGraphLaunch(trunkGraph, STREAM));
       afterPass(pass); if (converged(pass)) break;
     }
+#if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
+    flash_d16_sp::STATE.passActive = false;
+#endif
 #if LF_FL_SP_PASSES != 0
     fl90::SPARSE_PASS = false;
 #if LF_FL16_SEER_ADAPT != 0
@@ -3902,6 +3965,9 @@ static int foldMain(int argc, char** argv) {
         tk90::TOK90_V512 = false; tk90::TOK90_VT8 = nullptr; tk90::TOK90_VT8_SCALE = 0.f;
         tk90::TOK90_VT8_RAN = false; tk90::TOK90_QK8 = nullptr; tk90::TOK90_BIAS_E8 = false;
         diffdrv::resetServedJob();
+#if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
+        flash_d16_sp::resetJobState();
+#endif
 #if LF_PAIR_MLA && defined(LF_AF3_MAIN_TU)
         pair_mla::endBlock();  // Templates and MSA can run before the next beginBlock.
 #endif
