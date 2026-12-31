@@ -21,7 +21,7 @@
 #include "../../af3/src/kshard.h"
 #include <random>
 #include "denoise_call.cuh"
-#include "../../cpp/af3/src/rigid.cuh"
+#include "../../af3/src/rigid_part.cuh"
 
 namespace be2 {
 

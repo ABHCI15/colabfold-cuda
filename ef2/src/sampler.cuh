@@ -63,7 +63,7 @@ inline std::vector<double> noiseSchedule(const SamplerSettings& s, double sigmaD
   return out;
 }
 
-#include "../../cpp/af3/src/rigid.cuh"   // rigidAlign, shared with boltz2's sampler
+#include "../../af3/src/rigid_part.cuh"   // rigidAlign, shared with boltz2's sampler
 #include "../../af3/src/rigidpolar.cuh"   // rigidAlignPolarK: a sample a block
 
 // A sampler step's update on the device (the host's arithmetic, float64): the masked centroid out, the step's rotation, shift and noise in

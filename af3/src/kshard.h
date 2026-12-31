@@ -66,7 +66,7 @@
 #ifdef LF_DIFF_OWNER
 #define LF_OWN_DIFF (LF_DIFF_OWNER)
 #elif defined(LF_KSHARD)
-#define LF_OWN_DIFF (LF_KSHARD == 0)      // (the readers of LF_DT_OFF: always in the driver)
+#define LF_OWN_DIFF LF_OWN(0)             // (programs whose driver never writes LF_DT_OFF: with part 0's kernels, LF_ZERO_PART)
 #else
 #define LF_OWN_DIFF 1
 #endif
