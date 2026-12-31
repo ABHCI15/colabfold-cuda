@@ -34,6 +34,12 @@ __pycache__/
 /build.pid
 /.kcut/
 /.dcut/
+# ...and the scratch directories build.sh mktemps beside itself (build.sh:89, :258, :1275).
+# Their EXIT traps remove them, so these only cover a build that never ran one: SIGKILL,
+# the OOM killer that build_memory_mib exists to avoid, a power loss.
+/.jobs.*/
+/.deps.*/
+/.cuda-device.*/
 omm/nbtest
 omm/omm-md
 omm/openmm/lib/
