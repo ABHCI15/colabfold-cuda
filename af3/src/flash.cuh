@@ -4717,23 +4717,33 @@ inline bool flash8Small89Shape(int n, int heads, size_t rows, int stride) {
 }
 #endif
 #if LF_FLASH8_ADA_BFW && defined(LF_AF3_MAIN_TU)
-// Datacenter NVIDIA L4 only (58 SMs, 24 GB): exclude 12 GB 58-SM consumer laptop Ada GPUs (e.g. RTX 4080 Laptop).
-inline bool flash8AdaBfwIsL4() {
-  static LF_TLS int ok = -1;
-  if (ok < 0) {
-    if (capturingNow()) return false;
+// One device query for both accumulation modes. Name checks exclude mobile
+// and GeForce devices with the same SM counts. A capture cannot fill the cache.
+enum class BfwAdaCard { Unknown, Other, L4, Workstation };
+inline BfwAdaCard flash8AdaBfwCard() {
+  static LF_TLS BfwAdaCard card = BfwAdaCard::Unknown;
+  if (card == BfwAdaCard::Unknown) {
+    if (capturingNow()) return BfwAdaCard::Other;
     int d = 0;
     cudaDeviceProp prop{};
-    if (cudaGetDevice(&d) != cudaSuccess || cudaGetDeviceProperties(&prop, d) != cudaSuccess) {
-      ok = 0;
-    } else {
-      ok = (prop.major == 8 && prop.minor == 9 && prop.multiProcessorCount == 58 &&
-            prop.totalGlobalMem >= (20ull << 30) &&
-            std::strstr(prop.name, "L4") != nullptr && std::strstr(prop.name, "L40") == nullptr) ? 1 : 0;
+    card = BfwAdaCard::Other;
+    if (cudaGetDevice(&d) == cudaSuccess && cudaGetDeviceProperties(&prop, d) == cudaSuccess &&
+        prop.major == 8 && prop.minor == 9) {
+      if (prop.multiProcessorCount == 58 && prop.totalGlobalMem >= (20ull << 30) &&
+          std::strstr(prop.name, "L4") != nullptr && std::strstr(prop.name, "L40") == nullptr)
+        card = BfwAdaCard::L4;
+#if LF_FLASH8_ADA_BFW_WS_FP32
+      if (prop.multiProcessorCount >= 58 && prop.multiProcessorCount < 128 &&
+          (!std::strcmp(prop.name, "NVIDIA RTX 4000 Ada Generation") ||
+           !std::strcmp(prop.name, "NVIDIA RTX 4500 Ada Generation") ||
+           !std::strcmp(prop.name, "NVIDIA RTX 5000 Ada Generation")))
+        card = BfwAdaCard::Workstation;
+#endif
     }
   }
-  return ok == 1;
+  return card;
 }
+inline bool flash8AdaBfwIsL4() { return flash8AdaBfwCard() == BfwAdaCard::L4; }
 inline bool flash8AdaBfwFp32Try(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
                                 half* out, int n, int NK, int heads, size_t rows, const float* qBias,
                                 bool useSpec, bool nogate, bool q8, int sw
@@ -4745,10 +4755,12 @@ inline bool flash8AdaBfwFp32Try(const half* qkvg, const uint8_t* K8, const uint8
 #endif
                                 ) {
   const int sms = gemm16Sms();
-  const bool smsOk = sms >= LF_FLASH8_ADA_BFW_SMS || (LF_FLASH8_ADA_BFW_L4 && flash8AdaBfwIsL4()) || (LF_FLASH8_ADA_BFW_LT128 && sms >= 58 && sms < 128);
+  const bool smsOk = sms >= LF_FLASH8_ADA_BFW_SMS || (LF_FLASH8_ADA_BFW_L4 && flash8AdaBfwIsL4()) ||
+                     (LF_FLASH8_ADA_BFW_WS_FP32 && flash8AdaBfwCard() == BfwAdaCard::Workstation) ||
+                     (LF_FLASH8_ADA_BFW_LT128 && sms >= 58 && sms < 128);
   if (ccOf() != 89 || !smsOk || !q8 || qBias || rows == 0 || heads <= 0 || !bias || !qkvg || !K8 || !Vt8 || !out)
     return false;
-#if LF_FLASH8_ADA_BFW_LT128 && LF_F8_SMALL_SM89
+#if (LF_FLASH8_ADA_BFW_LT128 || LF_FLASH8_ADA_BFW_WS_FP32) && LF_F8_SMALL_SM89
   // On 60-SM Ada, keep flash8Small89 below 1024. The L4 (58 SMs) and 66-SM cards gain from BFW here.
   if (sms == 60 && !useSpec && !nogate && flash8Small89Shape(n, heads, rows, stride)) return false;
 #endif

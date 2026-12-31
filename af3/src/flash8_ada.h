@@ -17,7 +17,7 @@
 #error "LF_FLASH8H_ADA_OPT must be 0 or 1"
 #endif
 #ifndef LF_FLASH8_ADA_BFW_SMS
-#define LF_FLASH8_ADA_BFW_SMS 128      // (RTX 4090 128 SMs / 72 MB L2 timed; <128 SMs still to be timed)
+#define LF_FLASH8_ADA_BFW_SMS 128      // (general threshold, with smaller-card exceptions below)
 #endif
 // At 140 SMs and above the two accumulation modes use independent
 // thresholds for an odd number of 64-query tiles. Even counts are unchanged.
@@ -38,6 +38,9 @@
 #endif
 #ifndef LF_FLASH8_ADA_BFW_LT128
 #define LF_FLASH8_ADA_BFW_LT128 0      // opt-in for 58..127-SM Ada (timed on L4 58-SM 16F/32F=1.035x & RTX 4070 Ti S 66-SM fmla32=0; consumer fmla32=1 TBD)
+#endif
+#ifndef LF_FLASH8_ADA_BFW_WS_FP32
+#define LF_FLASH8_ADA_BFW_WS_FP32 0   // desktop RTX Ada on 58..127 SMs, FP32 sums only. Keep LT128 as the broader experiment.
 #endif
 #ifndef LF_FLASH8_ADA_BFW_L4
 #define LF_FLASH8_ADA_BFW_L4 1         // default-ON for datacenter NVIDIA L4 only (58 SMs, >=20 GiB, name contains "L4" and not "L40"; excludes 12 GB 58-SM laptop Ada GPUs) from n >= LF_FLASH8_ADA_BFW_MIN_LT128 (1000); 59..127-SM consumer fmla32=1 stays opt-in via LT128
