@@ -14,9 +14,21 @@ ARMS = ("torch", "float32", "fast")
 
 
 def metrics(scores, labels):
+    scores = list(scores)
+    labels = list(labels)
     n = len(labels)
+    if len(scores) != n:
+        raise ValueError(f"scores and labels length mismatch: {len(scores)} != {n}")
     k = n // 100
+    if k <= 0:
+        raise ValueError(f"need at least 100 compounds for EF1%, got {n}")
+    if any(type(label) is not int or label not in (0, 1) for label in labels):
+        raise ValueError("labels must be integer 0 or 1")
+    if any(not finite_number(s) for s in scores):
+        raise ValueError("scores must be finite numbers")
     active = sum(labels)
+    if not 0 < active < n:
+        raise ValueError(f"need both active and inactive compounds, got {active}/{n} active")
     below = n - active
     wins = hits = seen = 0
     for _, group in groupby(sorted(zip(scores, labels), reverse=True), key=lambda pair: pair[0]):
@@ -48,6 +60,8 @@ def finite_number(x):
 
 def score(root, t, rows):
     names = [t + "_" + r["cid"] for r in rows]
+    if len(rows) != 1000 or len(set(names)) != 1000:
+        raise ValueError(f"{t}: expected 1000 unique compounds")
     y = [int(r["active"]) for r in rows]
     if sum(y) != 125 or any(label not in (0, 1) for label in y):
         raise ValueError(t)
@@ -65,8 +79,9 @@ def score(root, t, rows):
             if not finite_number(wall) or wall <= 0:
                 raise ValueError(f"{p}: invalid wall time")
             for name, entry in d["scores"].items():
+                rc = entry.get("rc", 0)
                 if (
-                    "error" in entry or entry.get("rc", 0) != 0
+                    "error" in entry or type(rc) is not int or rc != 0
                     or not finite_number(entry.get("prob")) or not 0 <= entry["prob"] <= 1
                     or not finite_number(entry.get("value"))
                 ):
@@ -84,7 +99,10 @@ def score(root, t, rows):
         ranked = {a: ranks(v) for a, v in values.items()}
         for a, b in (("float32", "torch"), ("fast", "torch"), ("fast", "float32")):
             prefix = field if b == "float32" else f"{a}_vs_boltz_{field}"
-            result[prefix + "_rho"] = statistics.correlation(ranked[a], ranked[b])
+            try:
+                result[prefix + "_rho"] = statistics.correlation(ranked[a], ranked[b])
+            except statistics.StatisticsError as e:
+                raise ValueError(f"{t}: constant {field} predictions for {a} vs {b}") from e
             result[prefix + "_mae"] = statistics.mean(abs(x - y) for x, y in zip(values[a], values[b]))
     # Preserve the input order when two probabilities tie.
     top = [set(sorted(names, key=lambda n: -scores[a][n]["prob"])[:10]) for a in ("float32", "fast")]
