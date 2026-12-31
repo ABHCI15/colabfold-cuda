@@ -31,6 +31,8 @@
 #include "msa_attn90.h"    // (Hopper --approx: E4M3 Main MSA Row/Col Attention + outLn90E8, LF_AF2_MSA90)
 #if defined(LF_AF2_SP) && LF_AF2_SP != 0
 #include "af2_sp_sel.h"
+#else
+#define LF_AF2_SP_ON 0
 #endif
 #include "msa_colpack90.h" // (Hopper --approx: Pre-packed contiguous ColAttn E8/F16 + compact uint8 G8, LF_AF2_COLPACK90)
 #include "rowfp8_90.h"     // (Hopper --fp8 non-approx: FP32-accum E4M3 Main MSA Row Attention + outLn90E8F32, LF_AF2_ROW_FP8)
