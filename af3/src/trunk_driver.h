@@ -35,13 +35,18 @@
 #else
 #define LF_TD_MPFA
 #endif
+#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+#define LF_TD_STRIP12 , goutgin12::GridStripPlan*
+#else
+#define LF_TD_STRIP12
+#endif
 #define LF_TRUNK_ALL(T) \
   LF_TRUNK_INST void runTrunk<T>(Trunk&, const std::function<void(const char*, const float*, size_t)>& LF_TD_NARROW); \
   LF_TRUNK_INST void pairUpdates<T>(float*, const float*, int, int, const std::string&, bool, bool, int, bool LF_TD_NEXT); \
   LF_TRUNK_INST float* singleTrack<T>(float*, const float*, const float*, int, int, int, const std::string&, const float*, int, int, float*); \
   LF_TRUNK_INST void transition<T>(float*, size_t, int, int, const std::string&, T*, size_t); \
   LF_TRUNK_INST void triangle<T>(float*, const float*, int, int, const std::string&, bool, bool); \
-  LF_TRUNK_INST void gridAttention<T>(float*, const float*, int, int, int, int, const std::string&, bool, bool, bool LF_TD_ROW LF_TD_COL LF_TD_TG8 LF_TD_MPFA);
+  LF_TRUNK_INST void gridAttention<T>(float*, const float*, int, int, int, int, const std::string&, bool, bool, bool LF_TD_ROW LF_TD_COL LF_TD_TG8 LF_TD_MPFA LF_TD_STRIP12);
 LF_TRUNK_ALL(half)
 LF_TRUNK_ALL(float)
 #undef LF_TRUNK_ALL
@@ -51,3 +56,4 @@ LF_TRUNK_ALL(float)
 #undef LF_TD_COL
 #undef LF_TD_TG8
 #undef LF_TD_MPFA
+#undef LF_TD_STRIP12

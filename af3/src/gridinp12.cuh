@@ -606,6 +606,34 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
   GRID_Q8.lines = LF_GRID_LINES;
   return true;
 }
+
+#if LF_GRID_STRIP12 && LF_GRID_IN_P12_Q16
+inline bool biasRowsReady() {
+  if (ccMajor() != 12 || !fitsSmem(SMEM)) return false;
+  static LF_TLS int ptx16 = -1;
+  if (ptx16 < 0) {
+    if (capturingNow()) return false;
+    cudaFuncAttributes a; CK(cudaFuncGetAttributes(&a, gridInP16K<false, false>)); ptx16 = a.ptxVersion;
+    if (ptx16 == 120 || ptx16 == 121) smemAttr((gridInP16K<false, false>), SMEM);
+  }
+  return ptx16 == 120 || ptx16 == 121;
+}
+inline bool runBiasRows(const float* pair, const float* lnScale, const float* lnOffset,
+                        int n, size_t q0, size_t rows, bool tr,
+                        const half* Wb, half* bias, int heads, int stride, bool swap) {
+  if (!bias || !Wb || heads <= 0 || heads > 8 || (stride & 7) != 0 || rows == 0 || (rows % (size_t)n) != 0) return false;
+  if (((uintptr_t)pair | (uintptr_t)lnScale | (uintptr_t)lnOffset | (uintptr_t)Wb | (uintptr_t)bias) & 15) return false;
+  if (!biasRowsReady()) return false;
+  const unsigned g = (unsigned)(rows / (size_t)n);
+  const unsigned grid = (g * (((unsigned)n + 15u) / 16u) + WARPS - 1) / WARPS;
+  gridInP16K<false, false><<<grid, 32 * WARPS, SMEM, STREAM>>>(
+      reinterpret_cast<const __nv_bfloat16*>(pair), lnScale, lnOffset, nullptr,
+      nullptr, nullptr, nullptr, n, (int)(q0 / (size_t)n), (int)g, 0, tr, Wb, bias, heads, stride, swap);
+  CK(cudaGetLastError());
+  return true;
+}
+#endif
+
 #if LF_GRID_IN_P12_Q16 && LF_GRID_IN_P12_GATED_SM89
 // Gated Q8+K8+VT8+G16 2-CTA/SM form for Ada (sm_89): bit-exact to gridInK<..., false, true, false> with q8s != 0
 inline bool runGatedQ8(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, half* out, int n, size_t q0, size_t rows, bool tr,

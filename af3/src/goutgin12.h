@@ -4,6 +4,12 @@
 #ifndef LF_GOUT_GIN_SM12
 #define LF_GOUT_GIN_SM12 1       // 1: 0-ULP 1-CTA/SM 16x16 fused GridRow Out + GridCol In on sm_120 plain --fp8
 #endif
+#ifndef LF_GRID_STRIP12
+#define LF_GRID_STRIP12 0        // 1: bounded-VRAM 640 B/pair grid.strip12 + bias-only Row->Col fusion on n>=2049 sm_120
+#endif
+#if LF_GRID_STRIP12 != 0 && LF_GRID_STRIP12 != 1
+#error "LF_GRID_STRIP12 must be 0 or 1"
+#endif
 #ifndef LF_GOUT_GIN_SM12_MIN
 #define LF_GOUT_GIN_SM12_MIN 725 // matches LF_GRID_CHAIN_F8_HI_SM12_FROM (pair >= 134 MB > 128 MB L2)
 #endif
@@ -39,6 +45,19 @@ bool launch(const half* gathered, const half* Wout, const half* WqRow,
             uint8_t* outQ8, uint8_t* k8, uint8_t* vt8, half* bias,
             int n, int heads, int stride, bool swap, float q8s,
             cudaStream_t stream);
+
+#if LF_GRID_STRIP12
+bool readyStrip();
+
+bool launchStrip(const half* gathered, const half* Wout, const half* WqRow,
+                 const float* lnScaleRow, const float* lnOffsetRow,
+                 const float* qbRow, const float* obRow,
+                 void* pair,
+                 const float* lnScaleCol, const float* lnOffsetCol,
+                 const half* WbCol, half* bias2,
+                 int n, int row0, int rows, int heads, int stride, bool swap,
+                 cudaStream_t stream);
+#endif
 
 }  // namespace goutgin12
 #endif

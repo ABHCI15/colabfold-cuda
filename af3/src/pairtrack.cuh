@@ -5318,6 +5318,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
                    , bool allowMpfa = true
 #endif
+#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+                   , goutgin12::GridStripPlan* stripPlan = nullptr
+#endif
                    ) {
 #if LF_FL_SP_PASSES && LF_FL_SP_SEER && defined(LF_AF3_MAIN_TU)
   // A later chunk must never borrow a bias summary from another grid.
@@ -5397,6 +5400,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         !M.flag("trunk.dialect.bf16TriAttBias") && !GRID_JOIN.want && !hopperKernels() &&
         (MASK_ALL_ONES || !mask) && !mg::splitting(pair) && !shortPair(pairs, C) &&
         (!tr || !RESIDUAL_UNTRANSPOSED || into(pair) != pair) &&
+#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+        !(stripPlan && stripPlan->active) &&
+#endif
         !tout90::FUSE_GIN.done && !gout90::FUSE_GIN.done &&
         !pairfuse80::FUSE_GIN.done && !pairfuse80::FUSE_GOUT_GIN.done && !f8a::FUSE_GIN_G8.done &&
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
@@ -5462,6 +5468,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       const bool fusedRowGin8h12 = false;
 #endif
       const bool fusedGin = fusedRowGin || fusedColGin || fusedRowGin80 || fusedColGin80 || fusedRowGinG8 || fusedColGin12 || fusedColGin8h12 || fusedRowGin8h12;
+#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+      const bool stripActive = stripPlan && stripPlan->active && stripPlan->arena && stripPlan->n == n &&
+                               stripPlan->heads == heads && stripPlan->stride == stride;
+      const bool stripColBias = stripActive && tr && stripPlan->fuseBias2 && stripPlan->bias2Done && stripPlan->bias2;
+#else
+      constexpr bool stripActive = false;
+      constexpr bool stripColBias = false;
+#endif
       half* bias = fusedRowGin ? tout90::FUSE_GIN.bias
                  : fusedColGin ? gout90::FUSE_GIN.bias
                  : fusedRowGin80 ? pairfuse80::FUSE_GIN.bias
@@ -5475,6 +5489,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
 #if LF_TOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && LF_TRIOUT_G8 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
                  : fusedRowGin8h12 ? toutgin8h12::FUSE.bias
+#endif
+#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+                 : stripColBias ? stripPlan->bias2
 #endif
                  : scratch<half>("grid.bias", (size_t)heads * n * stride);
       const float* gateBias = hasW(pre + ".gatingQueryBias") ? W(pre + ".gatingQueryBias") : nullptr;
@@ -5522,8 +5539,17 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                  C == 128 && Wd == 128 && heads == 4 && D == 32 && n >= 240 && tc5a::ready())
           ? wideVCorrSm100(Wh(qkvg), W(pre + ".actNormOffset"), C, Wd) : nullptr;
 #endif
-      if (fusedGin) {
-        // toutGin90K already wrote bias with inline zero-padding to stride
+      if (fusedGin || stripColBias) {
+        // toutGin90K / goutGin12StripK already wrote bias with inline zero-padding to stride
+      } else if (stripActive && !lean) {
+#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+        if (n < stride) CK(cudaMemsetAsync(bias, 0, (size_t)heads * n * stride * 2, STREAM));
+        if (!gp12::runBiasRows(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"),
+                               n, 0, pairs, tr, Wh(wb), bias, heads, stride, tr && swapBias)) {
+          fprintf(stderr, "grid.strip12: runBiasRows failed (fail-closed)\n");
+          lfExit(1);
+        }
+#endif
 #if LF_GRID_LEAN_DIRECT4_SM89 && !LF_PAIR_FP16
       } else if (lean && heads == 4 && PAIR16 && mg::WORLD == 1 && ccOf() == 89 && stride - n <= n) {
         // Same projection and chunk boundaries without the 16-column FP32 scratch.
@@ -5723,6 +5749,25 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       if (bwAlign && R < (size_t)n) R -= R % bwAlign;
 #endif
       int glo, ghi; mg::myShare(pair, n, 1, glo, ghi);          // (multi-GPU: this rank's rows or columns)
+#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+      if (stripActive) { R = stripPlan->R; }
+      std::vector<std::pair<size_t, size_t>> stripSched;
+      if (stripActive) {
+        if (glo != 0 || ghi != n || R == 0 || (R & 15) != 0) {
+          fprintf(stderr, "grid.strip12: invalid strip bounds (fail-closed)\n"); lfExit(1);
+        }
+        for (size_t s0 = 0; s0 < (size_t)n; ) {
+          const size_t rem = (size_t)n - s0;
+          if (rem <= R) { stripSched.push_back({s0, rem}); break; }
+          const size_t nextRem = rem - R;
+          const size_t take = (nextRem < 64 && R >= 128) ? (R - 64) : R;
+          stripSched.push_back({s0, take});
+          s0 += take;
+        }
+      }
+      const size_t loopEnd = stripActive ? stripSched.size() : (size_t)ghi;
+      (void)loopEnd;
+#endif
 #if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
       // Keep RR=2 row-pair alignment without ever raising low-VRAM R < 2:
       // skip flash_d16_sp for the whole block if chunked R < RR or glo is odd; round R >= RR down to RR.
@@ -5759,11 +5804,23 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_SPARSE_GRID80 && defined(LF_AF3_MAIN_TU)
       GridWideBias gridWideBias;
 #endif
+#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+      for (size_t sIdx = stripActive ? 0 : (size_t)glo;
+           stripActive ? (sIdx < stripSched.size()) : (sIdx < (size_t)ghi);
+           sIdx += stripActive ? 1 : R) {
+        const size_t r0 = stripActive ? stripSched[sIdx].first : sIdx;
+#if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
+        flash_d16_sp::STATE.row0 = (int)r0;
+#endif
+        const size_t rows = stripActive ? stripSched[sIdx].second : std::min(R, (size_t)ghi - r0);
+        const size_t prs = rows * n;
+#else
       for (size_t r0 = glo; r0 < (size_t)ghi; r0 += R) {
 #if LF_FLASH_D16_SP && defined(LF_AF3_MAIN_TU)
         flash_d16_sp::STATE.row0 = (int)r0;
 #endif
         size_t rows = std::min(R, (size_t)ghi - r0), prs = rows * n;
+#endif
         half* qkvgOut = (fusedRowGin && r0 == 0 && prs == pairs) ? tout90::FUSE_GIN.out
                       : (fusedColGin && r0 == 0 && prs == pairs) ? gout90::FUSE_GIN.out
                       : (fusedRowGin80 && r0 == 0 && prs == pairs) ? pairfuse80::FUSE_GIN.out
@@ -5777,6 +5834,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
 #if LF_TOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && LF_TRIOUT_G8 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
                       : (fusedRowGin8h12 && r0 == 0 && prs == pairs) ? toutgin8h12::FUSE.out
+#endif
+#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+                      : stripActive ? reinterpret_cast<half*>(stripPlan->arena + stripPlan->offQ8)
 #endif
 #if LF_GRID_QG_PACK
                       : scratch<half>(qkvgScratch, (std::min(R, (size_t)n) * n + 128) * qStrideAlloc);   // padding: the last query block
@@ -5792,6 +5852,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
 #if LF_TOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && LF_TRIOUT_G8 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
                      : (fusedRowGin8h12 && r0 == 0 && prs == pairs) ? toutgin8h12::FUSE.kv8
+#endif
+#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+                     : stripActive ? (stripPlan->arena + stripPlan->offK8)
 #endif
 #if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
                      : f8 ? scratch<uint8_t>((reuseTg8 && kv8AllocBytes <= pairs * (size_t)Wd) ? kv8Scratch : "grid.kv8", kv8AllocBytes) : nullptr;
@@ -5866,6 +5929,15 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #if LF_ROWCOL16
         if (!tr && !whole) gout90::ROWCOL16 = {};
 #endif
+#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+        if (stripActive) {
+          if (!go12::GATE_OUT12.want || !gridQ8Built() || !flash8LinesReady(n, 4)) {
+            fprintf(stderr, "grid.strip12: missing GATE_OUT12/gridQ8/linesReady (fail-closed)\n"); lfExit(1);
+          }
+          GRID_Q8.qs = scale * LOG2E;
+          GRID_Q8.takesLines = true;
+        }
+#endif
 #if LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16
 #ifndef LF_GRID_LINES_CHUNK_SM12
 #define LF_GRID_LINES_CHUNK_SM12 0  // Allow the high-SM sm_120 LINES layout on single-device chunks.
@@ -5913,6 +5985,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
 #if LF_TOUT_GIN8H_SM12 && LF_GRIDIN8H_SM12 && LF_GRID_VT16 && LF_GATE_OUT_SM12 && LF_TRIOUT_G8 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
                      : (fusedRowGin8h12 && r0 == 0 && prs == pairs) ? toutgin8h12::FUSE.vt8
+#endif
+#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+                     : stripActive ? (stripPlan->arena + stripPlan->offVt8)
 #endif
                      : vtDone ? scratch<uint8_t>("attn.vt8", rows * Wd * ((n + 63) / 64 * 64)) : nullptr;
         // GeForce Blackwell, v not written transposed (--no-fp8): gridInK at 16 warps and 16-column stages, 256 rows a block, from 3.5
@@ -6095,6 +6170,19 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           fl90::PV_HACC_USED = true;
           mla8Done = true;
 #endif
+#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+        } else if (stripActive) {
+          if (!vtDone || !vt8 || !kv8 || !qkvgOut || !GRID_Q8.takesLines || GRID_Q8.qs == 0.f ||
+              !gp12::run(pair, W(pre + ".actNormScale"), W(pre + ".actNormOffset"), Wh(qkvg),
+                         qkvgOut, n, r0 * n, prs, tr, nullptr, nullptr, heads, stride, false,
+                         kv8, vt8, 0, prs, GRID_Q8.qs) || !GRID_Q8.lines) {
+            fprintf(stderr, "grid.strip12: compact gp12::run failed (fail-closed, n=%d r0=%zu rows=%zu tr=%d lines=%d)\n",
+                    n, r0, rows, (int)tr, (int)GRID_Q8.lines);
+            lfExit(1);
+          }
+          CK(cudaGetLastError());
+          GRID_Q8.done = true;
+#endif
         } else if (g128I8) {
           if (r0 == (size_t)glo)
             grid128_80::runIn(pair, pre, gateBias, qkvgOut, bias, n, stride, heads, tr, tr && swapBias, 0, pairs, r0 * n, r0 * n + prs);
@@ -6221,7 +6309,11 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #else
         constexpr bool useRowCol16Buf = false;
 #endif
-        half* gathered = useRowCol8Buf
+        half* gathered =
+#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+            stripActive ? reinterpret_cast<half*>(stripPlan->arena + stripPlan->offGath) :
+#endif
+            useRowCol8Buf
             ? reinterpret_cast<half*>(scratch<uint8_t>("gridrow.gathered", pairs * (size_t)Wd))
             : scratch<half>(useRowCol16Buf ? "gridrow16.gathered" : "grid.gathered", std::min(R, (size_t)n) * n * Wd);
 #if LF_ROWCOL8
@@ -6275,7 +6367,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
         if (f8) {
 #if LF_GRID_QG_PACK
-          if (!(fusedRowGinG8 && r0 == 0 && prs == pairs) &&
+          if (!stripActive && !(fusedRowGinG8 && r0 == 0 && prs == pairs) &&
               (size_t)prs * (vtDone ? (size_t)Wd : (size_t)(2 * Wd)) > kv8AllocBytes) {
             fprintf(stderr, "grid attention: grid.kv8 (%zu B) smaller than required (%zu B, vtDone=%d)\n",
                     kv8AllocBytes, (size_t)prs * (vtDone ? (size_t)Wd : (size_t)(2 * Wd)), (int)vtDone);
@@ -6534,6 +6626,21 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
           }
         }
 #endif
+#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+        if (stripActive && !tr && stripPlan->fuseBias2) {
+          if (into(pair) != pair || !go12::GATE_OUT12.att || !lines ||
+              !goutgin12::tryRunStrip(*stripPlan, gathered, Wh(pre + ".outputProjection"), go12::GATE_OUT12.Wq,
+                                      go12::GATE_OUT12.gamma, go12::GATE_OUT12.beta, go12::GATE_OUT12.qb, outBias,
+                                      pair, bias, n, (int)r0, (int)rows, heads, stride, &stripPlan->bias2Zeroed)) {
+            fprintf(stderr, "grid.strip12: tryRunStrip failed after row commit check (fail-closed, n=%d r0=%zu rows=%zu)\n",
+                    n, r0, rows);
+            lfExit(1);
+          }
+          outFused80 = true;
+          go12::GATE_OUT12.out = true;
+          stripPlan->stripDoneRows += rows;
+        }
+#endif
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
         if (!outFused80 && !fl90::GATE_OUT.in && into(pair) == pair && !tr && whole && !fusedGin && !g128I8 &&
             C == 128 && Wd == 128 && f8 && vtDone && go12::GATE_OUT12.att && goutgin12::FUSE.want) {
@@ -6658,6 +6765,20 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         go12::GATE_OUT12 = go12::GateOut12{};
 #endif
       }
+#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+      if (stripActive && !tr && stripPlan->fuseBias2) {
+        if (stripPlan->stripDoneRows != (size_t)n) {
+          fprintf(stderr, "grid.strip12: incomplete row bias2 (%zu != %d)\n", stripPlan->stripDoneRows, n);
+          lfExit(1);
+        }
+        stripPlan->bias2Done = true;
+      }
+      if (stripActive && tr && lean) {
+        releaseScratch({ "grid.strip12", "grid.bias2" });
+        stripPlan->arena = nullptr;
+        stripPlan->bias2 = nullptr;
+      }
+#endif
       // (on a card short of room given back: the next triangle's blocks size themselves by what is free)
 #if LF_ROWCOL8 || LF_ROWCOL16
       if (lean) releaseScratch({ "grid.qkvg", "grid.gathered", "gridrow.gathered", "gridrow16.gathered", "grid.kv8", "attn.vt8", "grid.sp." });
@@ -9286,6 +9407,9 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
   bool transDone = false;
   if (M.has(pre + ".pairAttention1.heads")) {
     int heads = (int)M.meta(pre + ".pairAttention1.heads"), D = (int)M.meta(pre + ".pairAttention1.dimension");
+#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+    goutgin12::GridStripPlan stripPlan{};
+#endif
     if constexpr (std::is_same_v<T, half>) {
       const std::string colPre = pre + ".pairAttention2";
       if (hopperKernels() && !isDeadGridAttention(pre + ".pairAttention1") && !isDeadGridAttention(colPre) &&
@@ -9379,8 +9503,105 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                                         Wh(colQkvg), Wh(colWb), colQb, nullptr, nullptr, n, heads, 0 };
         }
       }
+// flash8L128Sm12Ready is absent when the L128 kernels are disabled.
+#if LF_GRID_STRIP12 && LF_F8L128_SM12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+      stripPlan = {};
+      if (!isDeadGridAttention(pre + ".pairAttention1") && !isDeadGridAttention(colPre) && !tc5a::ready() &&
+          strcmp(MEM_PHASE, "diffusion") != 0 &&
+#if LF_PAIR_MLA
+          !pair_mla::active8(n) &&
+#endif
+          goutgin12::canArmStrip(n, C, heads, D, gridBiasStride(n),
+                                 D == 32 && (MASK_ALL_ONES || !mask) && fp8Attn(),
+                                 PAIR16, gridFp8Approx(C, n), MASK_ALL_ONES || !mask, mg::splitting(pair),
+                                 RESIDUAL_INTO, RESIDUAL_UNTRANSPOSED, TIGHT_STACK, SCRATCH_NS,
+                                 gridFusedFits(), M.flag("trunk.dialect.bf16TriAttBias"),
+                                 go12::on() && fitsSmem(go12::gridOutGSmem()), gridQ8Built(), flash8LinesReady(n, 4),
+                                 flash8L128Sm12Ready())) {
+        const size_t nkS = ((size_t)n + 63u) & ~63u;
+        const int stS = gridBiasStride(n);
+        const size_t biasBytes = (size_t)heads * (size_t)n * (size_t)stS * sizeof(half);
+        const size_t pairsS = (size_t)n * (size_t)n;
+        const bool leanS = shortPair(pairsS, C) || mg::splitting(pair);
+        const size_t raw16Bytes = leanS ? std::max<size_t>(1, std::min(pairsS, CHUNK / 16)) * 16u * sizeof(float) : 0u;
+        const char* lvKey = strcmp(MEM_PHASE, "confidence") == 0 ? "grid.strip12.conf" : "grid.strip12";
+        const size_t candR[4] = { 256, 192, 160, 128 };
+        const size_t otherRes = othersReserved(lvKey);
+        const auto lvIt = LEVERS.find(lvKey);
+        const bool lvDec = (lvIt != LEVERS.end() && lvIt->second.decided);
+        const bool lvTaken = (lvDec && lvIt->second.taken);
+        const size_t lvRes = lvTaken ? lvIt->second.reserved : 0;
+        auto sizeOf = [&](size_t rTry, size_t& szQ8, size_t& szK8, size_t& aB, size_t& req) {
+          szQ8 = ((rTry * (size_t)n * 128u + 15u) & ~size_t(15));
+          szK8 = ((rTry * 128u * nkS + 15u) & ~size_t(15));
+          const size_t szGath = ((rTry * (size_t)n * 256u + 15u) & ~size_t(15));
+          aB = szQ8 + szK8 + szK8 + szGath;
+          req = aB + biasBytes + biasBytes + raw16Bytes;
+        };
+        auto checkRoom = [&](size_t aB, size_t req) {
+          if (leanS) return roomFor(req + otherRes, { {"grid.strip12", aB}, {"grid.bias2", biasBytes}, {"grid.bias", biasBytes}, {"grid.raw16", raw16Bytes} });
+          return roomFor(req + otherRes, { {"grid.strip12", aB}, {"grid.bias2", biasBytes}, {"grid.bias", biasBytes} });
+        };
+        auto commitLever = [&](size_t aB) {
+          if (leanS) return leverForScratch(lvKey, { {"grid.strip12", aB}, {"grid.bias2", biasBytes}, {"grid.bias", biasBytes}, {"grid.raw16", raw16Bytes} });
+          return leverForScratch(lvKey, { {"grid.strip12", aB}, {"grid.bias2", biasBytes}, {"grid.bias", biasBytes} });
+        };
+        size_t chosenR = 0, chosenA = 0, chosenQ8 = 0, chosenK8 = 0;
+        // Honor already-decided lever before probing so shared-slot growth or shifted otherRes
+        // cannot drift R upward mid-fold or inside CUDA graph capture.
+        if (lvDec && lvTaken) {
+          for (size_t rTry : candR) {
+            size_t szQ8 = 0, szK8 = 0, aB = 0, req = 0;
+            sizeOf(rTry, szQ8, szK8, aB, req);
+            if (req <= lvRes) {
+              chosenR = rTry; chosenA = aB; chosenQ8 = szQ8; chosenK8 = szK8;
+              break;
+            }
+          }
+        }
+        if (!lvDec || (lvTaken && !chosenR && !capturingNow())) {
+          for (size_t rTry : candR) {
+            size_t szQ8 = 0, szK8 = 0, aB = 0, req = 0;
+            sizeOf(rTry, szQ8, szK8, aB, req);
+            if (checkRoom(aB, req)) {
+              chosenR = rTry; chosenA = aB; chosenQ8 = szQ8; chosenK8 = szK8;
+              break;
+            }
+          }
+        }
+        if (chosenR && commitLever(chosenA)) {
+          stripPlan.active = true;
+          stripPlan.fuseBias2 = true;
+          stripPlan.swap = swap;
+          stripPlan.n = n;
+          stripPlan.heads = heads;
+          stripPlan.stride = stS;
+          stripPlan.R = chosenR;
+          stripPlan.offQ8 = 0;
+          stripPlan.offK8 = chosenQ8;
+          stripPlan.offVt8 = chosenQ8 + chosenK8;
+          stripPlan.offGath = chosenQ8 + chosenK8 + chosenK8;
+          stripPlan.arenaBytes = chosenA;
+          stripPlan.arena = scratch<uint8_t>("grid.strip12", chosenA);
+          if (stripPlan.fuseBias2) {
+            const std::string colWb = paddedColumns(colPre + ".pairBiasProjection", C, heads, 16);
+            stripPlan.bias2 = scratch<half>("grid.bias2", biasBytes / sizeof(half));
+            stripPlan.lnScaleCol = W(colPre + ".actNormScale");
+            stripPlan.lnOffsetCol = W(colPre + ".actNormOffset");
+            stripPlan.WbCol = Wh(colWb);
+          }
+        } else if (!chosenR && !lvDec) {
+          size_t minQ8 = 0, minK8 = 0, minA = 0, minReq = 0;
+          sizeOf(128u, minQ8, minK8, minA, minReq);
+          (void)commitLever(minA);
+        }
+      }
+#endif
 #if LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
       goutgin12::FUSE = {};
+#if LF_GRID_STRIP12
+      if (!stripPlan.active)
+#endif
       if (!isDeadGridAttention(pre + ".pairAttention1") && !isDeadGridAttention(colPre) && !tc5a::ready() &&
 #if LF_PAIR_MLA
           !pair_mla::active8(n) &&
@@ -9498,10 +9719,36 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #endif
                         ) &&
                         !isDeadGridAttention(pre + ".pairAttention2") ? &row90 : nullptr;
-    gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap, haveTgQkvg, bridge);
+    gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap, haveTgQkvg, bridge
+#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+#if (LF_GOUTW_GLU90 || LF_PAIR_COL_LN90) && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
+                     , nullptr
+#endif
+#if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
+                     , false
+#endif
+#if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
+                     , true
+#endif
+                     , (std::is_same_v<T, half> ? &stripPlan : nullptr)
+#endif
+                     );
     stage("grid.row");
 #else
-    gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap, haveTgQkvg); stage("grid.row");
+    gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention1", false, swap, haveTgQkvg
+#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+#if (LF_GOUTW_GLU90 || LF_PAIR_COL_LN90) && defined(LF_AF3_MAIN_TU) && !LF_E8_SAT && !LF_PAIR_FP16
+                     , nullptr
+#endif
+#if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
+                     , false
+#endif
+#if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
+                     , true
+#endif
+                     , (std::is_same_v<T, half> ? &stripPlan : nullptr)
+#endif
+                     ); stage("grid.row");
 #endif
 #if LF_MXFP8_GOUT_SM12 && LF_GOUT_IF2_SM12 && defined(LF_AF3_MAIN_TU)
     if (!mx8go12::ROW_COL_IN.done) mx8go12::ROW_COL_IN = {};
@@ -9766,6 +10013,12 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
 #endif
 #if LF_GRID_REUSE_TG8_SM89 && LF_GRID_QG_PACK
                      , haveTgG8
+#endif
+#if LF_GRID_STRIP12 && LF_GOUT_GIN_SM12 && LF_GRID_LINES && LF_GRID_IN_P12 && LF_GRID_VT16 && LF_GRID_LINES_HI_SM12 && LF_GATE_OUT_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
+#if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
+                     , true
+#endif
+                     , (std::is_same_v<T, half> ? &stripPlan : nullptr)
 #endif
                      );
 #if LF_GOUT16_GIN_WIDE && LF_PAIR_ROW90
