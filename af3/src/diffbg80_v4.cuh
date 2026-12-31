@@ -173,12 +173,13 @@ __global__ void prepBiasRowMaxW16K(const half* __restrict__ bias, int biasStride
   const bool ok = (k < n);
   float v = ok ? __half2float(bias[((size_t)h * (size_t)n + (size_t)q) * (size_t)biasStride + (size_t)k]) : -INFINITY;
 
+  const unsigned halfMask = halfId ? 0xffff0000u : 0x0000ffffu;
   float mx = v;
 #pragma unroll
-  for (int m = 8; m > 0; m >>= 1) mx = nanMaxf(mx, __shfl_xor_sync(0xffffffffu, mx, m, 16));
+  for (int m = 8; m > 0; m >>= 1) mx = nanMaxf(mx, __shfl_xor_sync(halfMask, mx, m, 16));
   float e = (ok && isfinite(mx)) ? exp2f(v - mx) : 0.f;
 #pragma unroll
-  for (int m = 8; m > 0; m >>= 1) e += __shfl_xor_sync(0xffffffffu, e, m, 16);
+  for (int m = 8; m > 0; m >>= 1) e += __shfl_xor_sync(halfMask, e, m, 16);
   if (r == 0) {
     const size_t idx = ((size_t)h * (size_t)n + (size_t)q) * (size_t)nkPad + (size_t)kb;
     const bool badNonNeg = !isfinite(mx) && !(mx < 0.f);
@@ -275,13 +276,14 @@ __global__ void prepBiasColW16K(const half* __restrict__ bias, int biasStride,
     for (int q = 0; q < n; ++q) sum += __half2float(col[(size_t)q * (size_t)biasStride]);
     sum /= (float)n;
   }
+  const unsigned halfMask = halfId ? 0xffff0000u : 0x0000ffffu;
   float mx = sum;
 #pragma unroll
-  for (int m = 8; m > 0; m >>= 1) mx = nanMaxf(mx, __shfl_xor_sync(0xffffffffu, mx, m, 16));
+  for (int m = 8; m > 0; m >>= 1) mx = nanMaxf(mx, __shfl_xor_sync(halfMask, mx, m, 16));
   float w = (ok && isfinite(mx)) ? exp2f(sum - mx) : 0.f;
   float z = w;
 #pragma unroll
-  for (int m = 8; m > 0; m >>= 1) z += __shfl_xor_sync(0xffffffffu, z, m, 16);
+  for (int m = 8; m > 0; m >>= 1) z += __shfl_xor_sync(halfMask, z, m, 16);
   const float outW = (mx != mx) ? mx : ((z > 0.f) ? (w / z) : 0.f);
   bColW[((size_t)h * (size_t)nk + (size_t)kb) * 16u + (size_t)r] = outW;
 }
