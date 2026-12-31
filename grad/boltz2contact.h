@@ -273,11 +273,12 @@ static inline bool atomWithin32Exact(float ax, float ay, float az, float bx, flo
   return (double)dist32({ax, ay, az}, {bx, by, bz}) < E.cutoff;
 }
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(__CUDACC__)
+#if defined(__x86_64__) && !defined(__CUDACC__) && \
+    ((defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 9) || (defined(__clang__) && __clang_major__ >= 10))
 #define B2C_X86_RUNTIME_SIMD 1
 static inline int b2cSimdLevel() noexcept {
   static const int level = []() noexcept -> int {
-#if defined(__AVX512F__)
+#if defined(__AVX512F__) && defined(__FMA__)
     return 2;
 #else
     __builtin_cpu_init();
