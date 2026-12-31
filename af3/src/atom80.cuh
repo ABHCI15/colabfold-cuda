@@ -21,6 +21,7 @@
 #include <map>
 #include <set>
 #include <tuple>
+#include <type_traits>
 #include "tc5atom.h"
 
 #ifndef LF_ATOM80
@@ -29,6 +30,36 @@
 #ifndef LF_ATOM80_SAMPLE_LOADS
 #define LF_ATOM80_SAMPLE_LOADS 1
 #endif
+// Extra targets for conditioning reuse in the fused W10 FFN epilogue only.
+// Values 1, 2, 4, 8, 16 select sm_86, 87, 89 (with LF_ATOM80_SM89), 120a, 121a.
+#ifndef LF_ATOM80_SAMPLE_LOADS_EXT
+#define LF_ATOM80_SAMPLE_LOADS_EXT 0
+#endif
+#if (LF_ATOM80_SAMPLE_LOADS_EXT) < 0 || (LF_ATOM80_SAMPLE_LOADS_EXT) > 31
+#error "LF_ATOM80_SAMPLE_LOADS_EXT must be a mask in 0..31"
+#endif
+// Check the value seen by the preprocessor, which treats unknown names as zero.
+static_assert(
+    !std::is_same_v<std::remove_cv_t<decltype((LF_ATOM80_SAMPLE_LOADS_EXT))>, bool> &&
+    (LF_ATOM80_SAMPLE_LOADS_EXT) >= 0 && (LF_ATOM80_SAMPLE_LOADS_EXT) <= 31 &&
+    (LF_ATOM80_SAMPLE_LOADS_EXT) == (
+#if (LF_ATOM80_SAMPLE_LOADS_EXT) & 1
+      1 +
+#endif
+#if (LF_ATOM80_SAMPLE_LOADS_EXT) & 2
+      2 +
+#endif
+#if (LF_ATOM80_SAMPLE_LOADS_EXT) & 4
+      4 +
+#endif
+#if (LF_ATOM80_SAMPLE_LOADS_EXT) & 8
+      8 +
+#endif
+#if (LF_ATOM80_SAMPLE_LOADS_EXT) & 16
+      16 +
+#endif
+      0),
+    "LF_ATOM80_SAMPLE_LOADS_EXT must be a mask in 0..31");
 #ifndef LF_ATOM80_S5
 #define LF_ATOM80_S5 1
 #endif
@@ -831,7 +862,17 @@ struct QkvW10Args {
 #else
 #define LF_ATOM80_SAMPLE_DEVICE 0
 #endif
-#if LF_ATOM80_SAMPLE_DEVICE
+#if (LF_ATOM80_SAMPLE_LOADS) && defined(__CUDA_ARCH__) && LF_OWN(5) && LF_ATOM80_S5_ARCH && \
+    ((__CUDA_ARCH__ == 860  && ((LF_ATOM80_SAMPLE_LOADS_EXT) & 1)) || \
+     (__CUDA_ARCH__ == 870  && ((LF_ATOM80_SAMPLE_LOADS_EXT) & 2)) || \
+     (__CUDA_ARCH__ == 890  && ((LF_ATOM80_SAMPLE_LOADS_EXT) & 4)) || \
+     (__CUDA_ARCH__ == 1200 && ((LF_ATOM80_SAMPLE_LOADS_EXT) & 8)) || \
+     (__CUDA_ARCH__ == 1210 && ((LF_ATOM80_SAMPLE_LOADS_EXT) & 16)))
+#define LF_ATOM80_FFN_SAMPLE_DEVICE 1
+#else
+#define LF_ATOM80_FFN_SAMPLE_DEVICE LF_ATOM80_SAMPLE_DEVICE
+#endif
+#if LF_ATOM80_FFN_SAMPLE_DEVICE
 // During normalization, keep a query's conditioning in registers
 // across samples. Each warp handles eight rows and writes the usual sample-major layout.
 struct SampleCond {
@@ -1470,7 +1511,7 @@ atomFfnW10K(const FqW10Args p)
     if constexpr (!SACT) cpWait<0>();
     __syncthreads();
     const int c4 = lane << 2;
-#if LF_ATOM80_SAMPLE_DEVICE
+#if LF_ATOM80_FFN_SAMPLE_DEVICE
     sampleRows<SACT>(warp, q0, p.q1, c4, p.nextQScale, p.nextQShift, p.nextKScale, p.nextKShift, p.tg,
                      [&](int lr, int sw, const SampleCond& cond) {
       const int baseRow = sw * p.q1 + q0, qr = q0 + lr;
@@ -1485,7 +1526,7 @@ atomFfnW10K(const FqW10Args p)
         float4 xv = SACT ? *reinterpret_cast<const float4*>(sAct + (size_t)(sw * 16 + lr) * 128 + c4)
                          : *reinterpret_cast<const float4*>(p.act + (size_t)row * 128 + c4);
         const float4 a4 = u2f4(*reinterpret_cast<const uint2*>(sFfnH + xSw128(sw * 16 + lr, c4)));
-#if LF_ATOM80_SAMPLE_DEVICE
+#if LF_ATOM80_FFN_SAMPLE_DEVICE
         const float4 tgv = SACT ? cond.tg : *reinterpret_cast<const float4*>(sTg + lr * 128 + c4);
 #else
         const float4 tgv = SACT ? __ldg(reinterpret_cast<const float4*>(p.tg + (size_t)qr * 128 + c4))
@@ -1507,7 +1548,7 @@ atomFfnW10K(const FqW10Args p)
         for (int o = 16; o; o >>= 1) qv += __shfl_xor_sync(~0u, qv, o);
         const float inv = rsqrtf(qv * (1.f / 128.f) + 1e-5f);
         const float n0 = d0 * inv, n1 = d1 * inv, n2 = d2 * inv, n3 = d3 * inv;
-#if LF_ATOM80_SAMPLE_DEVICE
+#if LF_ATOM80_FFN_SAMPLE_DEVICE
         const float4 qs = cond.qs, qh = cond.qh, ks = cond.ks, kh = cond.kh;
 #else
         const float4 qs = __ldg(reinterpret_cast<const float4*>(p.nextQScale + (size_t)qr * 128 + c4));
@@ -1515,7 +1556,7 @@ atomFfnW10K(const FqW10Args p)
 #endif
         const float q0v = qs.x * n0 + qh.x, q1v = qs.y * n1 + qh.y, q2v = qs.z * n2 + qh.z, q3v = qs.w * n3 + qh.w;
         hq = f4u2(q0v, q1v, q2v, q3v);
-#if !LF_ATOM80_SAMPLE_DEVICE
+#if !LF_ATOM80_FFN_SAMPLE_DEVICE
         const float4 ks = __ldg(reinterpret_cast<const float4*>(p.nextKScale + (size_t)qr * 128 + c4));
         const float4 kh = __ldg(reinterpret_cast<const float4*>(p.nextKShift + (size_t)qr * 128 + c4));
 #endif
@@ -1536,7 +1577,7 @@ atomFfnW10K(const FqW10Args p)
       }
       *reinterpret_cast<uint2*>(sFfnH + xSw128(sw * 16 + lr, c4)) = hq;
       *reinterpret_cast<uint2*>(sXk   + xSw128(sw * 16 + lr, c4)) = hk;
-#if LF_ATOM80_SAMPLE_DEVICE
+#if LF_ATOM80_FFN_SAMPLE_DEVICE
     });
 #else
     }
@@ -1602,6 +1643,7 @@ atomFfnW10K(const FqW10Args p)
 ;
 #endif
 
+#undef LF_ATOM80_FFN_SAMPLE_DEVICE
 #undef LF_ATOM80_SAMPLE_DEVICE
 
 // 2-Head CTA AtomAttention on sm_80+ (128 th = 4 warps = 2 adjacent heads x 2 query halves, 32 KB SMEM):
