@@ -3284,6 +3284,7 @@ addBf16FloatDualLnTc512K(__nv_bfloat16* __restrict__ z, const float* __restrict_
 // Split 2-stage ZERO-o direct-into-z MoE combine + DualLn (0-BYTE exact to combine80Mx8K + addBf16FloatDualLnTc512K):
 //   1. combineDirectZp512K: 0 B SMEM -> 64 warps/SM for TOPK=7 random YbQ gathers (__ldg, uint4), writes BF16 zp once.
 //   2. dualLnTc512NoOK: reads L2-hot BF16 zp (skips FP32 o read AND skips redundant zp write!), writes out2 + paBiasOut.
+template <bool OP_BF16 = false>
 __global__ void __launch_bounds__(128, 8)
 combineDirectZp512K(__nv_bfloat16* __restrict__ z, const float* __restrict__ sharedO,
                     const uint8_t* __restrict__ Yq, const uint8_t* __restrict__ Ysc,
@@ -3315,18 +3316,31 @@ combineDirectZp512K(__nv_bfloat16* __restrict__ z, const float* __restrict__ sha
       }
     }
   }
-  const float4* s4 = reinterpret_cast<const float4*>(sharedO + r * 512u);
   uint4* z4 = reinterpret_cast<uint4*>(z + (outRowOff + r) * 512u);
+  if constexpr (OP_BF16) {
+    const uint4* sB = reinterpret_cast<const uint4*>(reinterpret_cast<const __nv_bfloat16*>(sharedO) + r * 512u);
 #pragma unroll
-  for (int j = 0; j < 2; ++j) {
-    float zv[8];
-    unpackBf16x8(z4[sl * 2 + j], zv);
-    const float4 o0 = s4[sl * 4 + j * 2 + 0], o1 = s4[sl * 4 + j * 2 + 1];
-    zv[0] += o0.x + a[j * 8 + 0]; zv[1] += o0.y + a[j * 8 + 1];
-    zv[2] += o0.z + a[j * 8 + 2]; zv[3] += o0.w + a[j * 8 + 3];
-    zv[4] += o1.x + a[j * 8 + 4]; zv[5] += o1.y + a[j * 8 + 5];
-    zv[6] += o1.z + a[j * 8 + 6]; zv[7] += o1.w + a[j * 8 + 7];
-    z4[sl * 2 + j] = packBf16x8(zv);
+    for (int j = 0; j < 2; ++j) {
+      float zv[8], ov[8];
+      unpackBf16x8(z4[sl * 2 + j], zv);
+      unpackBf16x8(__ldg(&sB[sl * 2 + j]), ov);
+#pragma unroll
+      for (int q = 0; q < 8; ++q) zv[q] += ov[q] + a[j * 8 + q];
+      z4[sl * 2 + j] = packBf16x8(zv);
+    }
+  } else {
+    const float4* s4 = reinterpret_cast<const float4*>(sharedO + r * 512u);
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      float zv[8];
+      unpackBf16x8(z4[sl * 2 + j], zv);
+      const float4 o0 = s4[sl * 4 + j * 2 + 0], o1 = s4[sl * 4 + j * 2 + 1];
+      zv[0] += o0.x + a[j * 8 + 0]; zv[1] += o0.y + a[j * 8 + 1];
+      zv[2] += o0.z + a[j * 8 + 2]; zv[3] += o0.w + a[j * 8 + 3];
+      zv[4] += o1.x + a[j * 8 + 4]; zv[5] += o1.y + a[j * 8 + 5];
+      zv[6] += o1.z + a[j * 8 + 6]; zv[7] += o1.w + a[j * 8 + 7];
+      z4[sl * 2 + j] = packBf16x8(zv);
+    }
   }
 }
 
@@ -3469,7 +3483,12 @@ inline bool combineDualLnHookFn(void* vctx, size_t p0, size_t np, size_t totalP,
   if ((p0 & 127u) != 0 || (p0 + np != totalP && (np & 127u) != 0)) return false;
   if ((((uintptr_t)c->z | (uintptr_t)sharedO | (uintptr_t)Yq) & 15u) != 0) return false;
   const size_t padNp = (p0 + np == totalP && c->padN > totalP) ? (np + (c->padN - totalP)) : np;
-  combineDirectZp512K<<<blocks(np, 4), 128, 0, STREAM>>>(c->z, sharedO, Yq, Ysc, posSlot, wsel, valid, np, p0);
+#if LF_OFOLD_MOE120_SHARED_BF16
+  if (moe120::cdlHook().opIsBf16) {
+    combineDirectZp512K<true><<<blocks(np, 4), 128, 0, STREAM>>>(c->z, sharedO, Yq, Ysc, posSlot, wsel, valid, np, p0);
+  } else
+#endif
+  combineDirectZp512K<false><<<blocks(np, 4), 128, 0, STREAM>>>(c->z, sharedO, Yq, Ysc, posSlot, wsel, valid, np, p0);
   if (c->out2Mx8) {
 #if PF80_HAS_MX8
     dualLnTc512NoOK<true, true><<<blocks(padNp, 16), 128, 0, STREAM>>>(
