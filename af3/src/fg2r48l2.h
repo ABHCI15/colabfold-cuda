@@ -39,6 +39,10 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#if defined(LF_BUILD_NO_SM8X_120) && LF_BUILD_NO_SM8X_120
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 namespace fg2r48l2 {
 constexpr int D = 48;
@@ -51,6 +55,88 @@ constexpr size_t KV_BYTES = (size_t)BK * D * 2;                    // 4,608 B pe
 constexpr size_t STAGE = 2 * KV_BYTES + (size_t)BQ * BK * 2;       // 21,504 B
 constexpr size_t SMEM = 2 * STAGE;                                 // 43,008 B (42.0 KB)
 
+#if defined(LF_BUILD_NO_SM8X_120) && LF_BUILD_NO_SM8X_120
+inline bool ready(int) { return false; }
+#if LF_FG2R48_L2_SM8X
+#define FG2R48L2_SM8X_HOST 1
+inline void launchHalfSm8x(bool, const half*, const half*, int, half*,
+                           int, int, float, const float*, size_t, cudaStream_t) {
+  std::fprintf(stderr, "Error: fg2r48l2::launchHalfSm8x called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+#else
+#define FG2R48L2_SM8X_HOST 0
+#endif
+inline void launchOut8(bool, const half*, const half*, int, uint8_t*,
+                       int, int, float, const float*, size_t, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: fg2r48l2::launchOut8 called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+inline void launchHalf(bool, const half*, const half*, int, half*,
+                       int, int, float, const float*, size_t, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: fg2r48l2::launchHalf called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+#ifndef LF_TOK_PACK12
+#define LF_TOK_PACK12 1
+#endif
+#ifndef LF_TOK_PACK_SM89
+#define LF_TOK_PACK_SM89 1
+#endif
+#ifndef LF_TOK_PACK12_HI_SM12
+#define LF_TOK_PACK12_HI_SM12 1
+#endif
+#if LF_TOK_PACK12
+constexpr size_t PACK_SMEM = 8 * KV_BYTES + (size_t)BQ * BK * 2;
+static_assert(2 * (PACK_SMEM + 1024) <= 100 << 10, "two blocks an SM");
+constexpr size_t packBlocks(int n, size_t pairs) { return ((size_t)((n + 31) / 32) * pairs + WARPS - 1) / WARPS; }
+inline bool readyPack(int) { return false; }
+template <class OT>
+inline void launchPack(bool, const half*, const half*, int, OT*, int, int, float, const float*,
+                       size_t, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: fg2r48l2::launchPack called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+#endif
+#if LF_CHAI_DIFF_SM12
+inline bool readyQkvOnly(int) { return false; }
+inline void launchHalfQkvOnly(bool, const half*, const half*, int, half*,
+                              int, int, float, const float*, size_t, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: fg2r48l2::launchHalfQkvOnly called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+#if LF_TOK_PACK12
+inline bool readyPackQkvOnly(int) { return false; }
+inline void launchPackHalfQkvOnly(bool, const half*, const half*, int, half*,
+                                  int, int, float, const float*, size_t, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: fg2r48l2::launchPackHalfQkvOnly called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+#endif
+#endif
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM89
+inline bool readyE8(int) { return false; }
+inline void launchOut8E8(bool, const half*, const uint8_t*, int, uint8_t*,
+                         int, int, float, const float*, size_t, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: fg2r48l2::launchOut8E8 called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+inline void launchHalfE8(bool, const half*, const uint8_t*, int, half*,
+                         int, int, float, const float*, size_t, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: fg2r48l2::launchHalfE8 called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+#if LF_TOK_PACK12
+inline bool readyPackE8(int) { return false; }
+template <class OT>
+inline void launchPackE8(bool, const half*, const uint8_t*, int, OT*, int, int, float,
+                         const float*, size_t, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: fg2r48l2::launchPackE8 called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+#endif
+#endif
+#else
 // Check the loaded code and configure dynamic SMEM outside graph capture.
 // Probe both P*V variants for half on Ampere, and for both outputs on Ada and Blackwell.
 bool ready(int cc);
@@ -127,6 +213,7 @@ bool readyPackE8(int cc);
 template <class OT>
 void launchPackE8(bool useA16, const half* qkvg, const uint8_t* biasE8, int biasStride, OT* out, int n, int heads, float scale,
                   const float* qBias, size_t rows, unsigned* pvOvf, cudaStream_t stream);
+#endif
 #endif
 #endif
 }  // namespace fg2r48l2

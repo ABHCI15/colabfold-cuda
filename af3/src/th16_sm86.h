@@ -9,6 +9,10 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if defined(LF_BUILD_NO_SM8X) && LF_BUILD_NO_SM8X
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 #ifndef LF_TRICONTRACT_H16_SM86
 #define LF_TRICONTRACT_H16_SM86 3
@@ -35,6 +39,18 @@ inline bool admits(int cc) {
 // (|a_c| < 4, |b_c| < 4 => |a_c * b_c| < 16 => sum over np <= 3840 is < 61,440 < 65,504).
 constexpr int MAX_NP = 3840;
 
+#if defined(LF_BUILD_NO_SM8X) && LF_BUILD_NO_SM8X
+inline bool ready(int, bool = false) { return false; }
+inline void launchScales(const float*, const float*, const half*, int, float*, int*, cudaStream_t) {
+  std::fprintf(stderr, "Error: th16_sm86::launchScales called in build without sm_8x kernels\n");
+  std::abort();
+}
+inline void launchRun(bool, int, size_t, int, float, const half*, const half*, __nv_bfloat16*,
+                      const float*, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: th16_sm86::launchRun called in build without sm_8x kernels\n");
+  std::abort();
+}
+#else
 // Verifies Ampere/Ada (sm_86/87/89) binary/PTX availability for all 4 kernels and caches
 // per-device atomic + TLS state. If capturing is true and uncached, fails closed without API calls.
 bool ready(int cc, bool capturing = false);
@@ -54,5 +70,6 @@ void launchScales(const float* lnS, const float* lnO, const half* Wp, int C,
 void launchRun(bool outgoing, int np, size_t cs, int K, float alpha,
                const half* a, const half* b, __nv_bfloat16* p,
                const float* epi, unsigned* ovf, cudaStream_t stream);
+#endif
 
 }  // namespace th16_sm86

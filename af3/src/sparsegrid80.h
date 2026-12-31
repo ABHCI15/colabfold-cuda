@@ -503,10 +503,15 @@ bool wideReady();
 // True iff the compiled binary contains sm_80..sm_88 Adaptive-K wide device code and SMEM attributes are set on the active device. Call outside capture.
 bool wideAdaptReady();
 #if LF_SPARSE_GRID80_LONG
+#if defined(LF_BUILD_NO_SM8X) && LF_BUILD_NO_SM8X
+inline bool wideLongReady() { return false; }
+inline bool wideAdaptLongReady() { return false; }
+#else
 // True iff the compiled binary contains sm_80 BK=16 long (N=4097..8192) device code and SMEM attributes are set. Call outside capture.
 bool wideLongReady();
 // True iff the compiled binary contains sm_80 BK=16 Adaptive-K long device code and SMEM attributes are set. Call outside capture.
 bool wideAdaptLongReady();
+#endif
 #endif
 
 #ifndef LF_SPARSE_GRID80_RECALL
@@ -564,12 +569,21 @@ bool launchWideBf16(const half* qkvg, const half* bias, int stride, __nv_bfloat1
                     int n, int heads, size_t rows, float scale, bool trOut,
                     void* metaBuf, unsigned* pvOvf, cudaStream_t stream, const WideBiasReuse* reuse = nullptr);
 #if LF_SPARSE_GRID80_LONG
+#if defined(LF_BUILD_NO_SM8X) && LF_BUILD_NO_SM8X
+inline bool launchWideLongF16(const half*, const half*, int, half*,
+                              int, int, size_t, float, bool,
+                              void*, unsigned*, cudaStream_t, const WideBiasReuse* = nullptr) { return false; }
+inline bool launchWideLongBf16(const half*, const half*, int, __nv_bfloat16*,
+                               int, int, size_t, float, bool,
+                               void*, unsigned*, cudaStream_t, const WideBiasReuse* = nullptr) { return false; }
+#else
 bool launchWideLongF16(const half* qkvg, const half* bias, int stride, half* out,
                        int n, int heads, size_t rows, float scale, bool trOut,
                        void* metaBuf, unsigned* pvOvf, cudaStream_t stream, const WideBiasReuse* reuse = nullptr);
 bool launchWideLongBf16(const half* qkvg, const half* bias, int stride, __nv_bfloat16* out,
                         int n, int heads, size_t rows, float scale, bool trOut,
                         void* metaBuf, unsigned* pvOvf, cudaStream_t stream, const WideBiasReuse* reuse = nullptr);
+#endif
 #endif
 
 template <class OT>

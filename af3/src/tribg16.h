@@ -157,6 +157,11 @@ inline size_t bytesPerRow(int n) {
 #endif
 }
 
+#if defined(LF_BUILD_NO_SM70) && LF_BUILD_NO_SM70
+inline bool ready() { return false; }
+inline bool launch(const half*, const half*, int, half*,
+                   int, size_t, size_t, float, char*, cudaStream_t) { return false; }
+#else
 // Per-device TLS check: confirms cc == 70, native sm_70 PTX compiled in, and configures
 // preferred SMEM carveout outside any CUDA graph capture.
 bool ready();
@@ -166,6 +171,7 @@ bool ready();
 bool launch(const half* qkvg, const half* bias, int stride, half* out,
             int n, size_t r0Global, size_t rows, float scale,
             char* work, cudaStream_t stream);
+#endif
 
 }  // namespace tribg16
 

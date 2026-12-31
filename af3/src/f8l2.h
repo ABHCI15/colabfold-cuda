@@ -22,6 +22,10 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#if defined(LF_BUILD_NO_SM120) && LF_BUILD_NO_SM120
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 namespace f8l2 {
 constexpr int WARPS = 4, BK = 64, MT = 2, RR = 2, MINB = 2;
@@ -29,6 +33,16 @@ constexpr int BQ = 16 * MT * WARPS;                                  // 128 quer
 constexpr size_t STAGE = (size_t)RR * (BK * 32 + 32 * BK) + (size_t)BQ * BK * 2;
 constexpr size_t SMEM = 2 * STAGE;                                   // 49,152 B = 48 KB (2 CTAs/SM <= 101,376 B)
 
+#if defined(LF_BUILD_NO_SM120) && LF_BUILD_NO_SM120
+inline bool ready() { return false; }
+inline void launch(bool, bool,
+                   const half*, const uint8_t*, const uint8_t*, const half*, int,
+                   half*, int, int, int, size_t, float, const float*,
+                   int, cudaStream_t) {
+  std::fprintf(stderr, "Error: f8l2::launch called in build without sm_120 kernels\n");
+  std::abort();
+}
+#else
 // Verifies native sm_120/sm_121 SASS (ptxVersion >= 120) and raises dynamic SMEM for all 4 instantiations
 // (<SPEC=false/true> x <NOGATE=false/true>) on the calling thread's device. Called once per thread outside capture.
 bool ready();
@@ -37,5 +51,6 @@ void launch(bool spec, bool nogate,
             const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int biasStride,
             half* out, int n, int NK, int heads, size_t rows, float scale, const float* qBias,
             int sw, cudaStream_t stream);
+#endif
 }  // namespace f8l2
 #endif

@@ -27,6 +27,11 @@ static constexpr int QW = 32;
 static constexpr int BK = 16;
 static constexpr int RR = 2;
 
+#if defined(LF_BUILD_NO_SM70) && LF_BUILD_NO_SM70
+inline bool ready() { return false; }
+inline bool launch(const half*, const half*, int, half*,
+                   int, int, size_t, float, const float*, cudaStream_t) { return false; }
+#else
 // Per-device TLS check: confirms cc == 70, native sm_70 cubin (including multi-arch fatbins)
 // with real static SMEM allocated (rejecting lower-PTX empty stubs). Capture-safe (read-only queries).
 bool ready();
@@ -36,6 +41,7 @@ bool ready();
 // Returns false without launching on unsupported arch/alignment/args (caller falls back to flashGridHalf<32>).
 bool launch(const half* qkvg, const half* bias, int stride, half* out,
             int n, int heads, size_t rows, float scale, const float* qBias, cudaStream_t stream);
+#endif
 
 }  // namespace trinative32
 

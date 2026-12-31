@@ -130,7 +130,11 @@ inline void clearChainFloor() {
 }
 
 // Per-device TLS readiness check: cc == 70, native sm_70 cubin (rejects lower-PTX stubs). Capture-safe.
+#if defined(LF_BUILD_NO_SM70) && LF_BUILD_NO_SM70
+inline bool ready() { return false; }
+#else
 bool ready();
+#endif
 
 inline bool eligible(int cc, int n, int heads, int d, int ns) {
   if (!ON || cc != 70 || heads <= 0 || heads > HEADS_MAX || d != D_HEAD || ns <= 0) return false;
@@ -173,6 +177,13 @@ inline size_t stepBytes(int n, int heads, int ns) {
   return stepLayout(n, heads, ns).totalBytes;
 }
 
+#if defined(LF_BUILD_NO_SM70) && LF_BUILD_NO_SM70
+inline bool prepStaticBias(const half*, int, float*, int, int, cudaStream_t) { return false; }
+inline bool launchStep(const half*, const half*, int, const float*,
+                       half*, int, int, int, float,
+                       const float*, const uint64_t*,
+                       void*, cudaStream_t, cudaError_t* = nullptr) { return false; }
+#else
 // Stage 1 (called ONCE per block per fold during trunk cache build — NOT inside step loop!).
 // Computes evolved 5-term static bias summary B_eff[h, qw, kb] and flags nonfinite B via NaN.
 bool prepStaticBias(const half* bias, int stride, float* bEff,
@@ -184,6 +195,7 @@ bool launchStep(const half* qkvg, const half* bias, int stride, const float* bEf
                 half* out, int n, int heads, int ns, float scale,
                 const float* qBias, const uint64_t* chainFloor4,
                 void* stepWork, cudaStream_t stream, cudaError_t* outErr = nullptr);
+#endif
 
 }  // namespace difflse16
 #endif  // LF_DIFFLSE16

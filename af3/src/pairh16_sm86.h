@@ -9,6 +9,10 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if defined(LF_BUILD_NO_SM8X_120) && LF_BUILD_NO_SM8X_120
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 #ifndef LF_PAIRH16_SM86
 #define LF_PAIRH16_SM86 0
@@ -37,6 +41,60 @@ constexpr size_t WOUT_SC_ELEMS  = (size_t)C128;            // 128 floats
 constexpr size_t WQ_WT_ELEMS    = (size_t)C128 * 512;      // 65,536 halves ([128][512])
 constexpr size_t WQ_SC_ELEMS    = (size_t)512;             // 512 floats
 
+#if defined(LF_BUILD_NO_SM8X_120) && LF_BUILD_NO_SM8X_120
+inline bool ready(int, bool = false) { return false; }
+inline bool readyGoutGin(int, bool = false) { return false; }
+inline void packTriIn(const half*, const half*, const half*, const float*, const float*,
+                      half*, float*, cudaStream_t) {
+  std::fprintf(stderr, "Error: pairh16_sm86::packTriIn called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+inline void packWout(const half*, const float*, const float*, half*, float*, cudaStream_t) {
+  std::fprintf(stderr, "Error: pairh16_sm86::packWout called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+inline void packWq(const half*, const float*, const float*, half*, float*, cudaStream_t) {
+  std::fprintf(stderr, "Error: pairh16_sm86::packWq called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+inline void launchTriInBf16(bool, const float*, const float*, const float*, const float*,
+                            const half*, const float*, __nv_bfloat16*, __nv_bfloat16*, half*,
+                            int, int, size_t, int, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: pairh16_sm86::launchTriInBf16 called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+inline void launchToutTin(const __nv_bfloat16*, const float*, const float*, const half*, const float*,
+                          half*, float*, const float*, const float*, const float*,
+                          const half*, const float*, __nv_bfloat16*, __nv_bfloat16*,
+                          int, int, size_t, int, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: pairh16_sm86::launchToutTin called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+#if LF_PAIRH16_SM86 && LF_PAIRH16_SM86_EXT
+inline void launchToutTinWide(const __nv_bfloat16*, const float*, const float*,
+                              const half*, half*, float*, const float*,
+                              const float*, const float*, const half*,
+                              __nv_bfloat16*, __nv_bfloat16*,
+                              int, int, size_t, int, cudaStream_t) {
+  std::fprintf(stderr, "Error: pairh16_sm86::launchToutTinWide called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+#endif
+inline void launchToutGin(const __nv_bfloat16*, const float*, const float*, const half*, const float*,
+                          const half*, float*, const float*, const float*, const half*, const float*,
+                          const half*, const float*, half*, half*,
+                          int, int, size_t, int, int, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: pairh16_sm86::launchToutGin called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+inline void launchGoutGin(const half*, const half*, const float*, float*,
+                          const float*, const float*, const half*, const float*,
+                          const half*, const float*, half*, half*,
+                          int, int, int, bool, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: pairh16_sm86::launchGoutGin called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+#else
 // Both queries check all four bridges and their packers. On added targets
 // only explicit calls use H16; AF3 keeps FP32 accumulators on the wide path.
 // Readiness is cached per device ordinal; during capture, uncached devices fail closed without probing.
@@ -103,5 +161,6 @@ void launchGoutGin(const half* gatheredRow, const half* WoutRow, const float* ob
                    half* qkvgCol, half* biasCol,
                    int n, int heads, int biasStride, bool swapBias,
                    unsigned* ovf, cudaStream_t stream);
+#endif
 
 }  // namespace pairh16_sm86

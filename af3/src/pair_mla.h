@@ -40,6 +40,10 @@
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
 #include "vsmooth_sm89.h"
+#if defined(LF_BUILD_NO_SM8X_120) && LF_BUILD_NO_SM8X_120
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 namespace pair_mla {
 
@@ -77,6 +81,56 @@ struct Workspace {
   half*  dWmlaCol = nullptr;  // [128, 384] packed [Q'(64)|K'(64)|V(128)|G(128)]
 };
 
+#if defined(LF_BUILD_NO_SM8X_120) && LF_BUILD_NO_SM8X_120
+inline int readyMask(int) { return 0; }
+inline bool solveBlock(const Workspace&, cublasHandle_t, cudaStream_t,
+                       const __nv_bfloat16*, int,
+                       const float*, const float*, const half*,
+                       const float*, const float*, const half*) { return false; }
+inline void launchToutGin80Mla(const __nv_bfloat16*, const float*, const float*,
+                               const half*, const half*, float*,
+                               const float*, const float*,
+                               const half*, const half*, const float*,
+                               half*, half*,
+                               int, int, size_t, int, int, cudaStream_t) {
+  std::fprintf(stderr, "Error: pair_mla::launchToutGin80Mla called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+inline void launchGridIn16Mla(bool, const __nv_bfloat16*, const float*, const float*,
+                              const half*, half*, int, int, int, int, bool,
+                              const half*, half*, int, int, bool,
+                              unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: pair_mla::launchGridIn16Mla called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+inline void launchFg2r16Mla(const half*, const half*, int, half*,
+                            int, int, float, size_t, int, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: pair_mla::launchFg2r16Mla called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+inline void launchGridInP16Q8Mla(const __nv_bfloat16*, const float*, const float*,
+                                 const half*, uint8_t*, half*, uint8_t*, uint8_t*,
+                                 int, int, int, int, bool,
+                                 const half*, half*, int, int, bool,
+                                 float, unsigned*, cudaStream_t
+#if LF_VSMOOTH_SM89
+                                 , const float* = nullptr
+#endif
+                                 ) {
+  std::fprintf(stderr, "Error: pair_mla::launchGridInP16Q8Mla called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+inline void launchFlash8hBfwMla(const uint8_t*, const half*, const uint8_t*, const uint8_t*,
+                                const half*, int, half*,
+                                int, int, int, size_t, int, unsigned*, cudaStream_t
+#if LF_VSMOOTH_SM89
+                                , const float* = nullptr
+#endif
+                                ) {
+  std::fprintf(stderr, "Error: pair_mla::launchFlash8hBfwMla called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+#else
 // Verify native device code and configure dynamic SMEM attributes. Call outside CUDA Graph capture.
 // Returns bitmask: bit 0 = 16-bit path ready, bit 1 = 8-bit sm_89 path ready.
 int readyMask(int cc);
@@ -130,6 +184,7 @@ void launchFlash8hBfwMla(const uint8_t* q8, const half* g16, const uint8_t* k8, 
                          , const float* vCorr = nullptr
 #endif
                          );
+#endif
 
 }  // namespace pair_mla
 #endif

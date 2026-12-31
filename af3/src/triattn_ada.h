@@ -30,6 +30,42 @@
 #endif
 
 #if LF_TRIATTN_ADA || LF_TRIATTN_ADA_FP16IN || LF_TRIATTN_ADA_FP16IN_H16
+#if defined(LF_BUILD_NO_SM8X) && LF_BUILD_NO_SM8X
+#include <cstdio>
+#include <cstdlib>
+namespace ada {
+#if LF_TRIATTN_ADA
+inline void launchPackQkvE4(int, const half*, uint8_t*, float, float, float, cudaStream_t) {
+  std::fprintf(stderr, "Error: ada::launchPackQkvE4 called in build without sm_8x kernels\n");
+  std::abort();
+}
+inline void launchGridInWide8H16(int, const float*, const float*, const float*,
+                                 const uint8_t*, const half*, float, float, float,
+                                 const half*, const float*, half*, uint8_t*, uint8_t*, half*,
+                                 int, int, int, unsigned, unsigned, bool, bool,
+                                 unsigned, unsigned, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: ada::launchGridInWide8H16 called in build without sm_8x kernels\n");
+  std::abort();
+}
+#endif
+#if LF_TRIATTN_ADA_FP16IN || LF_TRIATTN_ADA_FP16IN_H16
+inline void launchGridInWide16Ada(bool, int, const float*, const float*, const float*,
+                                  const half*, const half*, const float*,
+                                  half*, uint8_t*, uint8_t*, half*,
+                                  int, int, int, unsigned, unsigned, bool, bool,
+                                  unsigned, unsigned, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: ada::launchGridInWide16Ada called in build without sm_8x kernels\n");
+  std::abort();
+}
+#endif
+inline void launchFlash8hAdaV2(bool, int, bool, const half*, const uint8_t*, const uint8_t*,
+                               const half*, int, __nv_bfloat16*, int, int, int, size_t, float,
+                               int, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: ada::launchFlash8hAdaV2 called in build without sm_8x kernels\n");
+  std::abort();
+}
+}  // namespace ada
+#else
 namespace ada {
 
 #if LF_TRIATTN_ADA
@@ -68,4 +104,5 @@ void launchFlash8hAdaV2(bool trOut, int rr, bool fmaExp,
                         int sw, unsigned* pvOvf, cudaStream_t stream);
 
 }  // namespace ada
+#endif
 #endif

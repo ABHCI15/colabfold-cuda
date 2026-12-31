@@ -77,6 +77,10 @@
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include "deadqk.h"
+#if defined(LF_BUILD_NO_SM8X_120) && LF_BUILD_NO_SM8X_120
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 namespace fg2rl2 {
 constexpr int WARPS = (LF_FG2R_L2_SM12 == 2) ? 6 : 4;
@@ -93,6 +97,101 @@ constexpr bool ST3_SM89 = (LF_FG2R_L2_SM12 != 2 && LF_FG2R_L2_SM89 && LF_FG2RL2_
 constexpr bool ST3_SM80 = (LF_FG2R_L2_SM12 != 2 && LF_FG2R_L2_SM80 != 0);
 constexpr bool ST3_SM86 = (LF_FG2R_L2_SM12 != 2 && LF_FG2R_L2_SM86 != 0);
 constexpr size_t SMEM = (ST3_SM12 || ST3_SM89 || ST3_SM80 || ST3_SM86) ? (3 * STAGE) : (2 * STAGE);
+
+#if defined(LF_BUILD_NO_SM8X_120) && LF_BUILD_NO_SM8X_120
+inline bool ready(int) { return false; }
+inline void launchHalf(bool, const half*, const half*, int, half*,
+                       int, int, float, const float*, size_t,
+                       size_t, size_t, size_t, size_t,
+                       int, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: fg2rl2::launchHalf called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+inline void launchBf16(const half*, const half*, int, __nv_bfloat16*,
+                       int, int, float, const float*, size_t,
+                       size_t, size_t, size_t, size_t,
+                       int, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: fg2rl2::launchBf16 called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+#if LF_DEAD_QK_HEADS
+inline void launchHalfLive(bool, const half*, const half*, int, half*,
+                           int, int, int, float, const float*, size_t,
+                           size_t, size_t, size_t, size_t,
+                           int, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: fg2rl2::launchHalfLive called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+inline void launchBf16Live(const half*, const half*, int, __nv_bfloat16*,
+                           int, int, int, float, const float*, size_t,
+                           size_t, size_t, size_t, size_t,
+                           int, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: fg2rl2::launchBf16Live called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+#endif
+#if LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
+constexpr int RR4 = 4;
+constexpr size_t STAGE_RR4 = (size_t)RR4 * 2 * BK * 32 * 2 + (size_t)BQ * LDB * 2;
+constexpr size_t SMEM_RR4 = 3 * STAGE_RR4;
+static_assert(SMEM_RR4 == 73728 && SMEM_RR4 + 1024 <= (100 << 10), "fits sm_120 100 KB SMEM");
+static_assert((size_t)WARPS * RR4 * 16 * 64 <= SMEM_RR4, "epilogue Os fits stages");
+inline bool readyRR4() { return false; }
+inline void launchHalfRR4(bool, const half*, const half*, int, half*,
+                          int, int, float, const float*, size_t,
+                          size_t, size_t, size_t, size_t,
+                          int, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: fg2rl2::launchHalfRR4 called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+inline void launchBf16RR4(const half*, const half*, int, __nv_bfloat16*,
+                          int, int, float, const float*, size_t,
+                          size_t, size_t, size_t, size_t,
+                          int, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: fg2rl2::launchBf16RR4 called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+#if LF_DEAD_QK_HEADS
+inline void launchHalfRR4Live(bool, const half*, const half*, int, half*,
+                              int, int, int, float, const float*, size_t,
+                              size_t, size_t, size_t, size_t,
+                              int, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: fg2rl2::launchHalfRR4Live called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+inline void launchBf16RR4Live(const half*, const half*, int, __nv_bfloat16*,
+                              int, int, int, float, const float*, size_t,
+                              size_t, size_t, size_t, size_t,
+                              int, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: fg2rl2::launchBf16RR4Live called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+#endif
+#if LF_MOL1_F8L128_SM12 && LF_FG2R_L2_SM12 == 1 && LF_FG2RL2_RR4_SM12
+inline bool readyF8RR4(cudaStream_t) { return false; }
+inline bool launchBf16F8RR4(const half*, const uint8_t*, const uint8_t*, const uint8_t*,
+                            const half*, int, __nv_bfloat16*, int, int, int,
+                            size_t, int, size_t, size_t, unsigned*, cudaStream_t) { return false; }
+#endif
+#endif
+#if LF_SEER_SM89 && LF_SEER_SM89_WIDE && LF_FG2R_L2_SM89
+inline bool readySparse(int) { return false; }
+inline void launchHalfSparse(bool, const half*, const half*, int, half*,
+                             int, int, float, const float*, size_t,
+                             size_t, size_t, size_t, size_t,
+                             int, unsigned*, const uint64_t*, int, cudaStream_t) {
+  std::fprintf(stderr, "Error: fg2rl2::launchHalfSparse called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+inline void launchBf16Sparse(const half*, const half*, int, __nv_bfloat16*,
+                             int, int, float, const float*, size_t,
+                             size_t, size_t, size_t, size_t,
+                             int, unsigned*, const uint64_t*, int, cudaStream_t) {
+  std::fprintf(stderr, "Error: fg2rl2::launchBf16Sparse called in build without sm_8x/sm_120 kernels\n");
+  std::abort();
+}
+#endif
+#else
 
 // Returns true iff native device code is present (ptxVersion == 80 && binaryVersion == 80 on sm_80, ptxVersion == 86 && binaryVersion == 86 on sm_86, ptxVersion == 89 on sm_89, >= 120 on sm_12x) and dynamic SMEM is configured
 // for all 3 instantiations (<half, false>, <half, true>, <__nv_bfloat16, false>). Called once outside capture.
@@ -167,6 +266,7 @@ void launchBf16Sparse(const half* qkvg, const half* bias, int biasStride, __nv_b
                       int n, int heads, float scale, const float* qBias, size_t rows,
                       size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
                       int sw, unsigned* pvOvf, const uint64_t* itemMask, int T64, cudaStream_t stream);
+#endif
 #endif
 }  // namespace fg2rl2
 #endif

@@ -9,6 +9,10 @@
 #include <cstdint>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if LF_DIFF_ATTN80_PVI8 && defined(LF_BUILD_NO_SM8X) && LF_BUILD_NO_SM8X
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 #ifndef LF_DIFF_ATTN80_PVI8
 #define LF_DIFF_ATTN80_PVI8 0
@@ -44,7 +48,7 @@ inline bool eligible(int cc, int n, int heads, int D) {
          D == 48 && heads > 0 && n >= 256 && n <= 4096;
 }
 
-#if LF_DIFF_ATTN80_PVI8
+#if LF_DIFF_ATTN80_PVI8 && !(defined(LF_BUILD_NO_SM8X) && LF_BUILD_NO_SM8X)
 bool ready(int cc);
 void quantizeBias8(const half* biasHalf, int stride16, int8_t* blockBuf,
                    int n, int heads, cudaStream_t stream);
@@ -52,6 +56,14 @@ bool run(const half* qkvg, const int8_t* biasI8Block, int biasStride8,
          const float* qBias, half* out, uint8_t* ws,
          int n, int heads, int rows, float scale,
          unsigned* ovf, cudaStream_t stream);
+#elif LF_DIFF_ATTN80_PVI8
+inline bool ready(int) { return false; }
+inline void quantizeBias8(const half*, int, int8_t*, int, int, cudaStream_t) {
+  std::fprintf(stderr, "Error: diffattn80_pvi8::quantizeBias8 called in build without sm_8x kernels\n");
+  std::abort();
+}
+inline bool run(const half*, const int8_t*, int, const float*, half*, uint8_t*,
+                int, int, int, float, unsigned*, cudaStream_t) { return false; }
 #else
 inline bool ready(int) { return false; }
 inline void quantizeBias8(const half*, int, int8_t*, int, int, cudaStream_t) {}

@@ -9,6 +9,10 @@
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#if defined(LF_BUILD_NO_SM8X) && LF_BUILD_NO_SM8X
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 #ifndef LF_DIFF_QKV_MC_I8
 #define LF_DIFF_QKV_MC_I8 0
@@ -16,6 +20,32 @@
 
 namespace diff_qkv_mc_i8 {
 
+#if defined(LF_BUILD_NO_SM8X) && LF_BUILD_NO_SM8X
+inline bool ready(int) { return false; }
+inline bool eligible(int, int, int, int, int, int, int) { return false; }
+inline int activeMode() { return LF_DIFF_QKV_MC_I8; }
+inline size_t packedWeightBytes(int C, int N_out) {
+  return ((size_t)N_out * (size_t)C + 255u) & ~size_t(255u);
+}
+inline size_t packedScaleBytes(int N_out) {
+  return (((size_t)N_out * sizeof(float) + 255u) & ~size_t(255u)) +
+         (((size_t)768u * sizeof(float) + 255u) & ~size_t(255u));
+}
+inline size_t scratchBytes(int ns, int nTok, int C, int) {
+  const size_t rows = (size_t)ns * (size_t)nTok;
+  return ((rows * (size_t)C + 255u) & ~size_t(255u)) +
+         ((rows * sizeof(float) + 255u) & ~size_t(255u));
+}
+inline void packWeight(const half*, int, int, int, int8_t*, float*, cudaStream_t) {
+  std::fprintf(stderr, "Error: diff_qkv_mc_i8::packWeight called in build without sm_8x kernels\n");
+  std::abort();
+}
+inline void run(int, const half*, const half*, int, const int8_t*, const float*,
+                half*, int, int, int, int, int, unsigned char*, unsigned*, cudaStream_t) {
+  std::fprintf(stderr, "Error: diff_qkv_mc_i8::run called in build without sm_8x kernels\n");
+  std::abort();
+}
+#else
 // Returns true iff compiled PTX supports sm_80+ IMMA (false on compute_75-only builds).
 bool ready(int cc);
 
@@ -46,5 +76,6 @@ void run(int cc, const half* X, const half* wHalf, int ldW,
          const int8_t* w8, const float* sW,
          half* Y, int ldY, int ns, int nTok, int C, int N_out,
          unsigned char* work, unsigned* ovf, cudaStream_t stream);
+#endif
 
 }  // namespace diff_qkv_mc_i8

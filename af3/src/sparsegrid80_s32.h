@@ -9,9 +9,31 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if defined(LF_BUILD_NO_SM8X) && LF_BUILD_NO_SM8X
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 namespace sparsegrid80_s32 {
 
+#if defined(LF_BUILD_NO_SM8X) && LF_BUILD_NO_SM8X
+inline bool ready(int, int, int, int) { return false; }
+inline bool useS32Flash() { return false; }
+inline void launchPoolQk(const half*, float*, float*, float*, float*,
+                         int, int, int, int, int, int, cudaStream_t) {
+  std::fprintf(stderr, "Error: sparsegrid80_s32::launchPoolQk called in build without sm_8x kernels\n");
+  std::abort();
+}
+inline bool launchTopK(const float*, const float*, const float*, const float*,
+                       const float*, const float*, const float*, int32_t*,
+                       int, int, int, int, int, float, cudaStream_t) { return false; }
+inline bool launchFlashHalf(const half*, const half*, int, const int32_t*, half*,
+                            int, int, float, size_t, size_t, size_t, size_t, size_t,
+                            int, int, unsigned*, cudaStream_t) { return false; }
+inline bool launchFlashBf16(const half*, const half*, int, const int32_t*, __nv_bfloat16*,
+                            int, int, float, size_t, size_t, size_t, size_t, size_t,
+                            int, int, unsigned*, cudaStream_t) { return false; }
+#else
 // Check kernel images and shared memory on SM80, SM86 and optionally SM89. Cache the current device.
 // Must be called outside any CUDA Graph capture (invoked by sparsegrid80::wideReady()).
 bool ready(int cc, int nkKeep, int nkLong, int hybExp);
@@ -49,5 +71,6 @@ bool launchFlashBf16(
     size_t rowsTotal, size_t rowStride, size_t posStride,
     size_t outRowStride, size_t outPosStride,
     int nkKeep, int hybExp, unsigned* pvOvf, cudaStream_t stream);
+#endif
 
 }  // namespace sparsegrid80_s32

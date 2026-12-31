@@ -165,9 +165,13 @@ inline void clearChainFloor() {
   for (int i = 0; i < MASK_WORDS; ++i) CHAIN_FLOOR[i] = 0ull;
 }
 
+#if defined(LF_BUILD_NO_SM70) && LF_BUILD_NO_SM70
+inline bool ready() { return false; }
+#else
 // Per-device TLS check: confirms cc == 70, native sm_70 cubin (including multi-arch fatbins)
 // with real static SMEM allocated (rejecting lower-PTX empty stubs). Capture-safe.
 bool ready();
+#endif
 
 inline bool eligible(int cc, int n, int heads, int d, size_t rows, const char* pre) {
   if (!ON || cc != 70 || heads <= 0 || heads > 16 || d != D_HEAD || rows == 0) return false;
@@ -253,6 +257,12 @@ inline size_t bytesPerRow(int n, int heads) {
   return qkMult * (size_t)heads * nk16 * (size_t)D_HEAD * sizeof(half) + mask + 64u;
 }
 
+#if defined(LF_BUILD_NO_SM70) && LF_BUILD_NO_SM70
+inline bool launch(const half*, const half*, int, half*,
+                   int, int, size_t, size_t, float,
+                   const float*, const uint64_t*,
+                   void*, cudaStream_t, cudaError_t* = nullptr) { return false; }
+#else
 // Launch 4-stage TriLSE16 exact-key sparse attention on contiguous [rows, n, 4*heads*32] qkvg
 // and [heads, n, stride] log2-scaled bias -> [rows, n, heads*32] out.
 // Returns false without launching on null/unaligned buffers or unsupported args (caller falls back).
@@ -260,6 +270,7 @@ bool launch(const half* qkvg, const half* bias, int stride, half* out,
             int n, int heads, size_t r0, size_t rows, float scale,
             const float* qBias, const uint64_t* chainFloor4,
             void* work, cudaStream_t stream, cudaError_t* outErr = nullptr);
+#endif
 
 }  // namespace trilse16
 

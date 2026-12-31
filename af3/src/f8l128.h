@@ -25,6 +25,10 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#if defined(LF_BUILD_NO_SM89_120) && LF_BUILD_NO_SM89_120
+#include <cstdio>
+#include <cstdlib>
+#endif
 
 namespace f8l128 {
 constexpr int WARPS = 4;
@@ -36,6 +40,42 @@ constexpr int LDB = 64;               // swizzled Bias (zero bank conflicts, fit
 constexpr size_t STAGE = (size_t)RR * (BK * 32 + 32 * BK) + (size_t)BQ * LDB * 2;  // 24,576 B
 constexpr size_t SMEM = 2 * STAGE;                                                  // 49,152 B
 
+#if defined(LF_BUILD_NO_SM89_120) && LF_BUILD_NO_SM89_120
+inline bool ready() { return false; }
+#if LF_F8L128_SM89
+inline bool readySm89() { return false; }
+#endif
+inline void launchLines(bool, const half*, const uint8_t*, const uint8_t*, const half*,
+                        int, half*, int, int, int, size_t, int, cudaStream_t) {
+  std::fprintf(stderr, "Error: f8l128::launchLines called in build without sm_89/sm_120 kernels\n");
+  std::abort();
+}
+inline void launchGrid(bool, bool, const half*, const uint8_t*, const uint8_t*,
+                       const half*, int, half*, int, int, int, size_t,
+                       int, bool, cudaStream_t) {
+  std::fprintf(stderr, "Error: f8l128::launchGrid called in build without sm_89/sm_120 kernels\n");
+  std::abort();
+}
+#if LF_F8L128_SM12 && LF_F8L128_RR4_SM12
+constexpr int RR4 = 4;
+constexpr size_t STAGE_RR4 = (size_t)RR4 * (BK * 32 + 32 * BK) + (size_t)BQ * LDB * 2;
+constexpr size_t SMEM_RR4 = 2 * STAGE_RR4;
+static_assert(SMEM_RR4 == 65536 && SMEM_RR4 + 1024 <= (100 << 10), "fits sm_120 100 KB SMEM");
+static_assert((size_t)WARPS * RR4 * 16 * (32 * 4 + 32) <= SMEM_RR4, "epilogue Es fits stages");
+inline bool readyRR4() { return false; }
+inline void launchLinesRR4(bool, const half*, const uint8_t*, const uint8_t*, const half*,
+                           int, half*, int, int, int, size_t, int, cudaStream_t) {
+  std::fprintf(stderr, "Error: f8l128::launchLinesRR4 called in build without sm_89/sm_120 kernels\n");
+  std::abort();
+}
+inline void launchGridRR4(bool, bool, const half*, const uint8_t*, const uint8_t*,
+                          const half*, int, half*, int, int, int, size_t,
+                          int, bool, cudaStream_t) {
+  std::fprintf(stderr, "Error: f8l128::launchGridRR4 called in build without sm_89/sm_120 kernels\n");
+  std::abort();
+}
+#endif
+#else
 // Returns true iff native sm_12x device code is present and dynamic SMEM is configured for all 6 instantiations.
 bool ready();
 #if LF_F8L128_SM89
@@ -66,6 +106,7 @@ void launchLinesRR4(bool spec, const half* q, const uint8_t* K8, const uint8_t* 
 void launchGridRR4(bool spec, bool nogate, const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
                    const half* bias, int biasStride, half* out, int n, int NK, int heads, size_t rows,
                    int sw, bool qgPack, cudaStream_t stream);
+#endif
 #endif
 }  // namespace f8l128
 #endif

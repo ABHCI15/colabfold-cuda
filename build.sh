@@ -179,6 +179,18 @@ omit_sm86=""
 if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_86* && "$archflags" != *compute_86* ]]; then
   omit_sm86=1
 fi
+omit_sm70=""
+if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_70* && "$archflags" != *compute_70* ]]; then
+  omit_sm70=1
+fi
+omit_sm8x=""
+if [[ -z "${NVCC_PREPEND_FLAGS-}${NVCC_APPEND_FLAGS-}" && "$archflags" != *sm_8[0-9]* && "$archflags" != *compute_8[0-9]* ]]; then
+  omit_sm8x=1
+fi
+omit_sm8x_120=""
+if [ -n "$omit_sm8x" ] && [ -n "$omit_sm120" ]; then
+  omit_sm8x_120=1
+fi
 # Splitting a large driver produces small device images that fatbinary can leave uncompressed.
 # Keep the toolkit's native format. archflags also enters the executable and object stamps.
 if [ -n "$uncompressed" ]; then
@@ -974,6 +986,11 @@ for port in "${ports[@]}"; do
       esac
       ;;
   esac
+  if [ "$port" = af3 ]; then
+    [ -z "$omit_sm70" ] || target_defs+=(-DLF_BUILD_NO_SM70=1)
+    [ -z "$omit_sm8x" ] || target_defs+=(-DLF_BUILD_NO_SM8X=1)
+    [ -z "$omit_sm8x_120" ] || target_defs+=(-DLF_BUILD_NO_SM8X_120=1)
+  fi
   wide_af3=""
   if [ "$port" = af3 ]; then
     if [ "$wide_override" = 1 ]; then
@@ -1141,21 +1158,28 @@ for port in "${ports[@]}"; do
         af3:glu90_tu.cu|af3:goutw90_tu.cu|af3:msapwa90_tu.cu|af3:st90_tu.cu|af3:tin90_tu.cu|\
         af2:colattn90_tu.cu|af2:colfp8_90_tu.cu|af2:msa_attn90_tu.cu|af2:msa_colpack90_tu.cu|\
         af2:msa_rowqkvg90_tu.cu|af2:msatr90_3wg_tu.cu|af2:opm90_af2_tu.cu|af2:qkvg90_tu.cu|af2:rowfp8_90_tu.cu|\
-        af3:trioutin16_tu.cu|ef2:ef2gemm90_tu.cu|ef2:pass90_tu.cu|ef2:trioutin16_tu.cu)
+        af3:trioutin16_tu.cu|af3:glu90_wide.cu|ef2:ef2gemm90_tu.cu|ef2:pass90_tu.cu|ef2:trioutin16_tu.cu)
           [ -z "$omit_h90_attn" ] || continue ;;
         af3:mpfa12_tu.cu|af3:mx8diff12_tu.cu|af3:mx8diff2_12_tu.cu|af3:mx8glu3_12_tu.cu|\
         af3:mx8gout12_tu.cu|af3:mx8grid12_tu.cu|af3:mx8hyb12_tu.cu|af3:mx8touttin12_tu.cu|\
         af3:mx8trans12_tu.cu|af3:mx8tri12_tu.cu|af3:mx8triin12_tu.cu|af3:mx8triout12_tu.cu|\
         af3:mx8wide12_tu.cu|\
-        af3:dtf16_12_tu.cu|af3:fg2r64_sm12_tu.cu|af3:goutgin12_tu.cu|af3:goutgin8h12_tu.cu|\
+        af3:dtf16_12_tu.cu|af3:f8l2_tu.cu|af3:fg2r64_sm12_tu.cu|af3:goutgin12_tu.cu|af3:goutgin8h12_tu.cu|\
         af3:toutgin8h12_tu.cu|af3:triprod8w12_tu.cu|\
         af2:af2fp8gemm12_tu.cu|af2:af2msatr12_tu.cu|af2:af2opm12_tu.cu|af2:af2pairtr12_tu.cu|\
         ef2:ef2mx8_tu.cu|rfd4p:triin8_12_tu.cu)
           [ -z "$omit_sm120" ] || continue ;;
-        af3:gin8h12_tu.cu|af3:flash8_ada_tu.cu|af3:gout_trans8h_ada_tu.cu|\
+        af3:f8l128_tu.cu|af3:gin8h12_tu.cu|af3:flash8_ada_tu.cu|af3:gout_trans8h_ada_tu.cu|\
         af2:af2_msa_ada_tu.cu|af2:af2_opm_ada_tu.cu|af2:af2flash8_12_tu.cu|af2:af2grid12_tu.cu|\
         ef2:ef2trans12_tu.cu)
           [ -z "$omit_sm89_120" ] || continue ;;
+        af3:difflse16_tu.cu|af3:diffnative48_tu.cu|af3:tribg16_tu.cu|af3:trilse16_tu.cu|af3:trinative32_tu.cu)
+          [ -z "$omit_sm70" ] || continue ;;
+        af3:diff_qkv_mc_i8_tu.cu|af3:diffattn80_pvi8_tu.cu|af3:th16_sm86_tu.cu|af3:trimul_chroute_q4_tu.cu|\
+        af3:triattn_ada_tu.cu|af3:sparsegrid80_long_tu.cu|af3:sparsegrid80_s32_tu.cu)
+          [ -z "$omit_sm8x" ] || continue ;;
+        af3:fg2r48l2_tu.cu|af3:fg2rl2_tu.cu|af3:pairh16_sm86_tu.cu|af3:pair_mla_tu.cu)
+          [ -z "$omit_sm8x_120" ] || continue ;;
         af3:diff_ada_fp8_tu.cu|af3:gridin_wide_ada_tu.cu|af3:seer_sm89_tu.cu|af3:trans_wide_ada_tu.cu|\
         af2:af2_attn89_tu.cu|af2:af2_pair_ada_tu.cu|\
         ef2:ef2trans89pc_tu.cu|ef2:ef2triout89_tu.cu|ef2:ef2triprod8h_tu.cu)
