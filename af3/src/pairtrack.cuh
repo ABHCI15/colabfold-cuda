@@ -1408,6 +1408,85 @@ inline const float* plan(int np, size_t cs, int C, const float* lnS, const float
 #define LF_UP_PAGE_SM89 1
 #endif
 namespace widegemm80 {
+#if LF_UP_PAGE_SM89 == 2 && defined(LF_AF3_MAIN_TU) && !LF_WIDE_H16_SM89 && !LF_PAIR_FP16
+// LF_UP_PAGE_SM89=2: the down projection by pages too, with the bytes of the one cublasGemmEx call over the chunk.
+// cuBLAS picks its kernel by the row count, and its bf16 kernels sum k in different orders (the "sliced1x2" ones in
+// two f32 accumulators over alternate 32-wide slices, "sliced1x4" in four over 16-wide slices, the six others tried
+// in one), so a page through cublasGemmEx can round differently from the chunk. A page keeps the chunk's bytes when
+// it runs the algorithm cuBLAS takes for the whole chunk and that is one kernel. The whole chunk's algorithm is asked
+// for as cublasGemmEx asks (cuBLASLt's API trace of this binary: one result, the handle's 64 MiB of workspace,
+// 16-byte alignment, no Gaussian implementations). Taken: only algorithm 30 on a sliced1x2 tile without split-K or
+// workspace, which is what was compared (L40, cuBLAS 12.8.4, 448 x 1792 and 320 x 1280: pages of 4,544 to 27,300
+// rows against whole calls of 160,000 to 1,000,000 rows, no difference). Null: no such plan for this chunk; the
+// caller keeps the one call. Both what cublasGemmEx asks and what an algorithm number means are that library's, so
+// another cuBLAS gets no plan: --define=LF_UP_PAGE_CUBLAS=<its version number> (0: any) after a byte gate on it.
+#ifndef LF_UP_PAGE_CUBLAS
+#define LF_UP_PAGE_CUBLAS 120804
+#endif
+struct DownPages { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b[2], c[2]; cublasLtMatmulAlgo_t algo; bool ok; };
+inline const DownPages* transDownPages(int C, int I, size_t r, size_t page, size_t last, const void* Wd, const void* X, const void* Y) {
+  if (r > (size_t)INT_MAX || (((uintptr_t)Wd | (uintptr_t)X | (uintptr_t)Y) & 15) != 0 || (C & 7) != 0 || (I & 7) != 0) { return nullptr; }
+  static const bool lib = LF_UP_PAGE_CUBLAS == 0 || cublasLtGetVersion() == (size_t)LF_UP_PAGE_CUBLAS;
+  if (!lib) { return nullptr; }
+  static LF_TLS std::map<std::tuple<int, int, size_t>, DownPages> plans;      // (by shape, never by address)
+  static LF_TLS cublasLtMatmulDesc_t op = nullptr;
+  const auto key = std::make_tuple(C, I, r);
+  auto it = plans.find(key);
+  if (it == plans.end()) {
+    if (capturingNow()) { return nullptr; }                                   // (no new plan inside a capture)
+    const cublasLtHandle_t lt = (cublasLtHandle_t)H;
+    if (!op) { CB(cublasLtMatmulDescCreate(&op, CUBLAS_COMPUTE_32F, CUDA_R_32F)); }
+    DownPages pl{};
+    pl.op = op;
+    cublasLtMatrixLayout_t wb, wc;
+    CB(cublasLtMatrixLayoutCreate(&pl.a, CUDA_R_16BF, C, I, C));
+    CB(cublasLtMatrixLayoutCreate(&wb, CUDA_R_16BF, I, r, I));
+    CB(cublasLtMatrixLayoutCreate(&wc, CUDA_R_16BF, C, r, C));
+    // (the handle's workspace is the 64 MiB that af3.cu and side_stream.h give it; a handle without one asks with 4 MiB)
+    cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
+    const uint64_t ws = (uint64_t)64 << 20, mask = ~((uint64_t)1 << 32);
+    const uint32_t al = 16;
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws)));
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_A_BYTES, &al, sizeof(al)));
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_B_BYTES, &al, sizeof(al)));
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_C_BYTES, &al, sizeof(al)));
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MIN_ALIGNMENT_D_BYTES, &al, sizeof(al)));
+    CB(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_IMPL_MASK, &mask, sizeof(mask)));
+    cublasLtMatmulHeuristicResult_t res{}; int got = 0;
+    pl.ok = cublasLtMatmulAlgoGetHeuristic(lt, op, pl.a, wb, wc, wc, pref, 1, &res, &got) == CUBLAS_STATUS_SUCCESS && got == 1 &&
+            res.state == CUBLAS_STATUS_SUCCESS && res.workspaceSize == 0;
+    CB(cublasLtMatmulPreferenceDestroy(pref)); CB(cublasLtMatrixLayoutDestroy(wb)); CB(cublasLtMatrixLayoutDestroy(wc));
+    if (pl.ok) {
+      int id = -1, tile = 0, splitk = 0; uint32_t red = 1; size_t sz;
+      pl.ok = cublasLtMatmulAlgoConfigGetAttribute(&res.algo, CUBLASLT_ALGO_CONFIG_ID, &id, sizeof(id), &sz) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmulAlgoConfigGetAttribute(&res.algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmulAlgoConfigGetAttribute(&res.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmulAlgoConfigGetAttribute(&res.algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red), &sz) == CUBLAS_STATUS_SUCCESS &&
+              id == 30 && splitk == 1 && red == CUBLASLT_REDUCTION_SCHEME_NONE &&
+              (tile == CUBLASLT_MATMUL_TILE_64x128 || tile == CUBLASLT_MATMUL_TILE_128x64 || tile == CUBLASLT_MATMUL_TILE_256x64);
+    }
+    const size_t rows[2] = {page, last};
+    for (int k = 0; k < 2 && pl.ok; ++k) {
+      CB(cublasLtMatrixLayoutCreate(&pl.b[k], CUDA_R_16BF, I, rows[k], I));
+      CB(cublasLtMatrixLayoutCreate(&pl.c[k], CUDA_R_16BF, C, rows[k], C));
+      cublasLtMatmulHeuristicResult_t ck{};
+      pl.ok = cublasLtMatmulAlgoCheck(lt, op, pl.a, pl.b[k], pl.c[k], pl.c[k], &res.algo, &ck) == CUBLAS_STATUS_SUCCESS &&
+              ck.state == CUBLAS_STATUS_SUCCESS && ck.workspaceSize == 0;
+    }
+    pl.algo = res.algo;
+    if (!pl.ok) {                                                             // (the entry alone is kept, one a shape)
+      CB(cublasLtMatrixLayoutDestroy(pl.a));
+      for (int k = 0; k < 2; ++k) {
+        if (pl.b[k]) { CB(cublasLtMatrixLayoutDestroy(pl.b[k])); }
+        if (pl.c[k]) { CB(cublasLtMatrixLayoutDestroy(pl.c[k])); }
+      }
+      pl = DownPages{};
+    }
+    it = plans.emplace(key, pl).first;
+  }
+  return it->second.ok ? &it->second : nullptr;
+}
+#endif
 // Wide pair transition (C in {320, 448} on all non-Hopper sm_80+; C = 384 on RTX 30, 512 on RTX 30 and 50: useTransition).
 inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I, const std::string& pre,
                           bool neverWhole, size_t rowsMost) {
@@ -1488,15 +1567,37 @@ inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I,
     // Opt-in for 142-SM Ada (Mol-1): normalise and widen 142 x 128 rows at a time, each page into the first 142 row
     // tiles of xLn, instead of the whole chunk at once: the widening reads a page right after it is written. Both
     // kernels treat rows independently and every page starts on a 128-row tile, so the output bytes do not change.
-    // The last page takes the remainder (0.5 to 1.5 pages). The down projection below still runs once per chunk.
-    constexpr size_t page = 142 * 128;
+    // The last page takes the remainder (0.5 to 1.5 pages). With 1 the down projection below still runs once per chunk.
+    // With 2 a page is 71 x 128 rows (so chunks from 18,176 rows page, not from 36,352) and the down projection is
+    // paged too where transDownPages has a plan; without a plan the widening still runs in those pages.
+    constexpr size_t page = (LF_UP_PAGE_SM89 == 2 ? 71 : 142) * 128;
+    bool downPaged = false;
     if (ccOf() == 89 && gemm16Sms() == 142 && (C == 320 || C == 448) && r >= 2 * page) {
+#if LF_UP_PAGE_SM89 == 2 && !LF_PAIR_FP16
+      // =2: the down projection page by page as well, where cuBLAS has one kernel that gives a page the chunk's bytes
+      // (transDownPages). Every page then goes through the head of gated.
+      size_t last = r;
+      while (last >= page + page / 2) { last -= page; }
+      const P16* Wd = Wbf(pre + ".transition2");
+      const DownPages* dp = lenW(pre + ".transition2") == (size_t)I * (size_t)C
+                                ? transDownPages(C, I, r, page, last, Wd, gated, pairRow(dst, r0, C)) : nullptr;
+      downPaged = dp != nullptr;
+#endif
       for (size_t i = 0; i < r;) {
         const size_t count = r - i < page + page / 2 ? r - i : page;
         const float* xp = pairRow(xRow, i, C);
-        P16* gp = gated + i * (size_t)I;
+        P16* gp = downPaged ? gated : gated + i * (size_t)I;
         if (C == 320) { launchTransUpChunk<320>(xp, sc, of, Wg, xLn, gp, count, I); }
         else { launchTransUpChunk<448>(xp, sc, of, Wg, xLn, gp, count, I); }
+#if LF_UP_PAGE_SM89 == 2 && !LF_PAIR_FP16
+        if (dp) {
+          const int k = count == page ? 0 : 1;
+          const float one = 1.f;
+          P16* yp = reinterpret_cast<P16*>(pairRow(dst, r0 + i, C));
+          CB(cublasLtMatmul((cublasLtHandle_t)H, dp->op, &one, Wd, dp->a, gated, dp->b[k], &one, yp, dp->c[k], yp, dp->c[k],
+                            &dp->algo, nullptr, 0, STREAM));
+        }
+#endif
         i += count;
       }
     } else {
@@ -1507,6 +1608,7 @@ inline bool runTransition(const float* x, float* dst, size_t rows, int C, int I,
       else               { launchTransUpChunk<512>(xRow, sc, of, Wg, xLn, gated, r, I); }
 #if LF_UP_PAGE_SM89 && defined(LF_AF3_MAIN_TU) && !LF_WIDE_H16_SM89
     }
+    if (downPaged) { continue; }
 #endif
     linear<P16, P16>(gated, reinterpret_cast<P16*>(pairRow(dst, r0, C)), r, I, C, pre + ".transition2", false, 1.f);
   }
