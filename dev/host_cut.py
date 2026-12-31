@@ -37,6 +37,17 @@ def device_macros(texts):
     return names
 
 
+_RAW_STRING_OPEN = re.compile(r'"([^()\\\s]{0,16})\(')
+
+
+def _is_raw_string_prefix(t, i):
+    for prefix in ('u8R', 'uR', 'UR', 'LR', 'R'):
+        start = i - len(prefix)
+        if start >= 0 and t.startswith(prefix, start):
+            return start == 0 or not (t[start - 1].isalnum() or t[start - 1] == '_')
+    return False
+
+
 def skip(t, i):
     """The end of the comment, string, character or directive that starts at i, or 0."""
     c = t[i]
@@ -44,17 +55,23 @@ def skip(t, i):
         if t.startswith('//', i):
             j = t.find('\n', i)
             return len(t) if j < 0 else j
-        return t.index('*/', i + 2) + 2 if t.startswith('/*', i) else 0
-    if c == '"' and i and t[i - 1] == 'R':
-        tag = re.compile(r'"([^(]*)\(').match(t, i)[1]
-        return t.index(')' + tag + '"', i) + len(tag) + 2
+        if t.startswith('/*', i):
+            j = t.find('*/', i + 2)
+            return len(t) if j < 0 else j + 2
+        return 0
+    if c == '"' and _is_raw_string_prefix(t, i):
+        m = _RAW_STRING_OPEN.match(t, i)
+        if m:
+            tag = m[1]
+            j = t.find(')' + tag + '"', m.end())
+            return len(t) if j < 0 else j + len(tag) + 2
     if c == '"' or c == "'":
-        if c == "'" and i and t[i - 1].isalnum() and t[i + 1].isalnum() and t[i + 2] != "'":
+        if c == "'" and i and i + 2 < len(t) and t[i - 1].isalnum() and t[i + 1].isalnum() and t[i + 2] != "'":
             return i + 1                       # 1'000'000
         j = i + 1
-        while t[j] != c:
+        while j < len(t) and t[j] != c:
             j += 2 if t[j] == '\\' else 1
-        return j + 1
+        return min(j + 1, len(t))
     if c == '#' and not t[t.rfind('\n', 0, i) + 1:i].strip():
         j = i
         while True:
