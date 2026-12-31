@@ -204,7 +204,8 @@ def cut(t, device):
         if c != '{':
             i += 1
             continue
-        head = re.sub(r'//[^\n]*|/\*.*?\*/', ' ', t[start:i], flags=re.S).strip()
+        head = re.sub(r'^[ \t]*#[ \t]*(?:if|ifdef|ifndef|elif|else|endif)\b(?:[^\n\\]|\\\n|\\.)*$', '',
+                      re.sub(r'//[^\n]*|/\*.*?\*/', ' ', t[start:i], flags=re.S), flags=re.M).strip()
         if re.match(r'^(inline\s+)?namespace\b|^extern\s+"C"$', head):
             i += 1
             start = i

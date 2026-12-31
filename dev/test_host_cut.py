@@ -121,6 +121,35 @@ class CutTests(unittest.TestCase):
             host_cut.one(job)
             self.assertEqual(dst.read_text(), src.read_text())
 
+    def test_cut_host_with_conditional_params(self):
+        src = (
+            'inline bool foo(int a\n'
+            '#if FLAG_A && \\\n'
+            '    FLAG_B\n'
+            ', int b = 0\n'
+            '#else\n'
+            ', int c = 1\n'
+            '#endif\n'
+            ') {\n'
+            '  call(a);\n'
+            '  return true;\n'
+            '}\n'
+        )
+        out = self.cut(src)
+        self.assertNotIn('call(a)', out)
+        self.assertIn('#if FLAG_A && \\\n    FLAG_B\n, int b = 0\n#else\n, int c = 1\n#endif\n) ;', out)
+        # Conditional __device__ macro inside header must still exclude the cut.
+        dev = (
+            'inline void bar(int a\n'
+            '#if USE_DEV\n'
+            ', __device__ int* p\n'
+            '#endif\n'
+            ') {\n'
+            '  call(a);\n'
+            '}\n'
+        )
+        self.assertEqual(dev, self.cut(dev))
+
 
 if __name__ == '__main__':
     unittest.main()
