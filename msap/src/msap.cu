@@ -953,7 +953,12 @@ static const char* USAGE =
   "DEVELOPMENT\n"
   "  cf-msap --oracle=<dump dir> [--check]   dev/tools/oracle/dump_msap.py's subsample, its stages compared\n";
 
-int main(int argc, char** argv) {
+#if LF_KSHARD == 0
+int main(int argc, char** argv)
+#else
+static int partMain(int argc, char** argv)      // (never called: it names the kernels this part compiles)
+#endif
+{
   processSettings(argc, argv);     // (the process's own flags, out of argv: af3/src/common.cuh)
   FAST = true;                    // (the f16 path is the port; --f32 is the reference arm)
   std::string weights, oracle, a3m, out, breaksArg; int maxDepth = 512; bool embeddings = false, contactsOnly = false;

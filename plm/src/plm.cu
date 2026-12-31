@@ -741,7 +741,12 @@ static int run(int argc, char** argv) {
   return 0;
 }
 
-int main(int argc, char** argv) {
+#if LF_KSHARD == 0
+int main(int argc, char** argv)
+#else
+static int partMain(int argc, char** argv)      // (never called: it names the kernels this part compiles)
+#endif
+{
   try { return run(argc, argv); }
   catch (const std::exception& ex) { fprintf(stderr, "cf-plm: %s\n", ex.what()); return 1; }
 }
