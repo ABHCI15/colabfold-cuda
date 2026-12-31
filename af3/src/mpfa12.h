@@ -26,6 +26,13 @@
 #error "LF_MPFA12_RR3_SM12 must be 0 or 1"
 #endif
 
+#ifndef LF_MPFA_STATIC_PRIO_SM12
+#define LF_MPFA_STATIC_PRIO_SM12 0
+#endif
+#if LF_MPFA_STATIC_PRIO_SM12 != 0 && LF_MPFA_STATIC_PRIO_SM12 != 1
+#error "LF_MPFA_STATIC_PRIO_SM12 must be 0 or 1"
+#endif
+
 #if LF_MPFA12_SM12
 #include <cstddef>
 #include <cstdint>
