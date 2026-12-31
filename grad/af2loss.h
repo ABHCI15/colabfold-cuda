@@ -1677,15 +1677,25 @@ inline int clampAa(int a) { return a < 0 || a > 20 ? 20 : a; }
 
 inline Truth makeTruth(int L, const std::vector<int>& aatype, const std::vector<double>& residueIndex,
                        const std::vector<double>& pos37, const std::vector<double>& mask37, double resolution) {
+  if (L < 0) throw std::invalid_argument("makeTruth: negative L");
+  const size_t nL = (size_t)L;
+  if (nL > std::numeric_limits<size_t>::max() / 111) {
+    throw std::invalid_argument("makeTruth: L too large");
+  }
+  if (aatype.size() < nL || residueIndex.size() < nL || pos37.size() < nL * 111 || mask37.size() < nL * 37) {
+    throw std::invalid_argument("makeTruth: input vectors shorter than required for L");
+  }
   Truth T;
-  T.L = L; T.aatype = aatype; T.residueIndex = residueIndex; T.pos37 = pos37; T.mask37 = mask37; T.resolution = resolution;
-  T.seqMask.assign(L, 1);
-  T.gtFrames.assign((size_t)L * 96, 0); T.altFrames.assign((size_t)L * 96, 0); T.frameExists.assign((size_t)L * 8, 0);
-  T.pos14.assign((size_t)L * 42, 0); T.altPos14.assign((size_t)L * 42, 0); T.exists14.assign((size_t)L * 14, 0);
-  T.altExists14.assign((size_t)L * 14, 0); T.atomExists14.assign((size_t)L * 14, 0); T.ambiguous14.assign((size_t)L * 14, 0);
-  T.atomExists37.assign((size_t)L * 37, 0);
-  T.chi.assign((size_t)L * 8, 0); T.chiMask.assign((size_t)L * 4, 0);
-  T.pseudoBeta.assign((size_t)L * 3, 0); T.pseudoBetaMask.assign(L, 0);
+  T.L = L; T.resolution = resolution;
+  if (L == 0) return T;
+  T.aatype = aatype; T.residueIndex = residueIndex; T.pos37 = pos37; T.mask37 = mask37;
+  T.seqMask.assign(nL, 1);
+  T.gtFrames.assign(nL * 96, 0); T.altFrames.assign(nL * 96, 0); T.frameExists.assign(nL * 8, 0);
+  T.pos14.assign(nL * 42, 0); T.altPos14.assign(nL * 42, 0); T.exists14.assign(nL * 14, 0);
+  T.altExists14.assign(nL * 14, 0); T.atomExists14.assign(nL * 14, 0); T.ambiguous14.assign(nL * 14, 0);
+  T.atomExists37.assign(nL * 37, 0);
+  T.chi.assign(nL * 8, 0); T.chiMask.assign(nL * 4, 0);
+  T.pseudoBeta.assign(nL * 3, 0); T.pseudoBetaMask.assign(nL, 0);
   for (int i = 0; i < L; ++i) {
     const int a = clampAa(aatype[i]);
     const double* p = &pos37[(size_t)i * 111];
@@ -1866,11 +1876,17 @@ inline void unitBack(const double* v, double n, const double* g, double* out) {
 // gradient (times scale) into dpos
 inline double violationLoss(const Truth& T, const double* x, double scale, double* dx, Terms& out) {
   const int L = T.L;
+  if (L <= 0 || !x) return 0.0;
+  const size_t nL = (size_t)L;
+  if (nL > std::numeric_limits<size_t>::max() / 14 ||
+      T.atomExists14.size() < nL * 14 || T.residueIndex.size() < nL || T.aatype.size() < nL) {
+    throw std::invalid_argument("violationLoss: Truth buffers shorter than required for T.L");
+  }
   const double* ex = T.atomExists14.data();
   auto P = [&](int i, int k) { return x + (size_t)i * 42 + k * 3; };
   auto D = [&](int i, int k) { return dx + (size_t)i * 42 + k * 3; };
   double numAtoms = 0;
-  for (int k = 0; k < L * 14; ++k) numAtoms += ex[k];
+  for (size_t k = 0; k < nL * 14; ++k) numAtoms += ex[k];
   // between_residue_bond_loss: the three means
   double sCN = 0, mCN = 0, sCACN = 0, mCACN = 0, sCNCA = 0, mCNCA = 0;
   struct Pep {
@@ -2162,7 +2178,14 @@ inline double violationLoss(const Truth& T, const double* x, double scale, doubl
 // all_atom.find_optimal_renaming: 1 where the alternative naming is closer to the prediction (no gradient)
 inline std::vector<double> optimalRenaming(const Truth& T, const double* x) {
   const int L = T.L;
-  std::vector<double> alt(L, 0);
+  if (L <= 0 || !x) return {};
+  const size_t nL = (size_t)L;
+  if (nL > std::numeric_limits<size_t>::max() / 42 ||
+      T.ambiguous14.size() < nL * 14 || T.exists14.size() < nL * 14 ||
+      T.pos14.size() < nL * 42 || T.altPos14.size() < nL * 42) {
+    throw std::invalid_argument("optimalRenaming: Truth buffers shorter than required for T.L");
+  }
+  std::vector<double> alt(nL, 0);
   std::vector<int> amb;
   for (int i = 0; i < L; ++i)
     for (int a = 0; a < 14; ++a)
@@ -2435,6 +2458,10 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
   const int L = T.L, NL = P.layers;
   const size_t nLayers = NL > 0 ? (size_t)NL : 0;
   Terms out;
+  if (L <= 0) {
+    G = Grads{};
+    return out;
+  }
   auto zeros = [](std::vector<double>& v, size_t n) { v.assign(n, 0); };
   zeros(G.traj, nLayers * L * 12); zeros(G.scFrames, (size_t)L * 96); zeros(G.pos14, (size_t)L * 42);
   zeros(G.angles, nLayers * L * 14); zeros(G.unnormAngles, nLayers * L * 14);
