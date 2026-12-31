@@ -414,7 +414,7 @@ __global__ void templateTorsionFeatK(const int* tAatype, const float* tPos, cons
   __syncthreads();
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= L) return;
-  int aaRaw = tAatype[i], a = min(aaRaw, 20);
+  int aaRaw = tAatype[i], a = min(max(aaRaw, 0), 20);
   const float* p = tPos + (size_t)i * 37 * 3; const float* m = tMask + (size_t)i * 37;
   const float* pp = i > 0 ? tPos + (size_t)(i - 1) * 37 * 3 : zp; const float* pm = i > 0 ? tMask + (size_t)(i - 1) * 37 : zp;
   const float* atoms[7][4]; float tm[7];
