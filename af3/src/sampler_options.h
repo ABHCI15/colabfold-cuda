@@ -40,13 +40,20 @@ inline int diffusionFlag(const char* f, DiffusionOptions& o) {
     return true;
   };
   if (!strcmp(f, "--update=multistep")) { o.exponential = o.multistep = true; o.given = true; return 1; }
-  if (value("--schedule=", "karras", "geometric", o.geometric)) { o.scheduleGiven = o.given = true; return bad ? -1 : 1; }
-  if (value("--update=", "euler", "exponential", o.exponential)) { o.multistep = false; o.given = true; return bad ? -1 : 1; }
+  if (value("--schedule=", "karras", "geometric", o.geometric)) {
+    if (bad) return -1;
+    o.scheduleGiven = o.given = true; return 1;
+  }
+  if (value("--update=", "euler", "exponential", o.exponential)) {
+    if (bad) return -1;
+    o.multistep = false; o.given = true; return 1;
+  }
   if (!strcmp(f, "--no-churn")) { o.churn = false; o.given = true; return 1; }
   if (!strncmp(f, "--step-scale=", 13)) {
-    if (!lf::doubleFlag("--step-scale", f + 13, o.stepScale, 0)) return -1;
-    if (o.stepScale <= 0) { fprintf(stderr, "--step-scale takes a positive number, not %s\n", f + 13); return -1; }
-    o.given = true; return 1;
+    double s = 0;
+    if (!lf::doubleFlag("--step-scale", f + 13, s, 0)) return -1;
+    if (s <= 0) { fprintf(stderr, "--step-scale takes a positive number, not %s\n", f + 13); return -1; }
+    o.stepScale = s; o.given = true; return 1;
   }
   if (!strncmp(f, "--motif=", 8)) { o.motifFile = f + 8; return 1; }
   if (!strncmp(f, "--motif-until=", 14)) { if (!lf::doubleFlag("--motif-until", f + 14, o.motifUntil, 0)) return -1; return 1; }
@@ -58,13 +65,15 @@ inline int diffusionFlag(const char* f, DiffusionOptions& o) {
     // test (no comparison with a NaN is true, and inf is positive), "0x10:5" became 16, and "3:1e2"
     // became 1 step above rather than 100, since %d stops at the 'e' and still counts as converted
     const std::string at(f + 17, (size_t)(colon - (f + 17)));
-    if (!lf::doubleFlag("--schedule-split", at.c_str(), o.splitAt, 0)) { o.splitAt = 0; return -1; }
-    if (o.splitAt <= 0) {
+    double splitAt = 0;
+    int splitAbove = 0;
+    if (!lf::doubleFlag("--schedule-split", at.c_str(), splitAt, 0)) return -1;
+    if (splitAt <= 0) {
       fprintf(stderr, "--schedule-split takes a level above 0, not %s\n", at.c_str());
-      o.splitAt = 0; return -1;
+      return -1;
     }
-    if (!lf::intFlag("--schedule-split", colon + 1, o.splitAbove, 1)) { o.splitAt = 0; return -1; }
-    o.geometric = true; o.given = true; return 1;
+    if (!lf::intFlag("--schedule-split", colon + 1, splitAbove, 1)) return -1;
+    o.splitAt = splitAt; o.splitAbove = splitAbove; o.geometric = true; o.given = true; return 1;
   }
   return 0;
 }
