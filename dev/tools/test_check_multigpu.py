@@ -120,10 +120,16 @@ class CheckMultiGpuTest(unittest.TestCase):
                 Path(out).write_text("ATOM\n", encoding="utf-8")
                 return {"gpus": gpus, "ok": True, "wall_s": 0.1, "peak_mib": {}, "plddt": 90.0}
 
+            # The two *_vs_crystal comparisons and many_vs_one are different quantities: a tenth of an angstrom is an
+            # ordinary crystal RMSD (af3/gate-baseline.json records 0.489 for af3-5caj-template) but far outside the
+            # fold-to-fold band these two arms must agree within, and here they are two folds on the one GPU.
+            def fake_rmsd(a, b, chain_ids):
+                return 0.12 if "crystal" in str(b) else 0.0
+
             with mock.patch.object(sys, "argv", ["check-multigpu.py", "--skip-build", "--gpus=1", "--sizes=",
                                                  f"--out={td}"]), \
                  mock.patch.object(cm, "fold", side_effect=fake_fold), \
-                 mock.patch.object(cm, "rmsd", return_value=0.12), \
+                 mock.patch.object(cm, "rmsd", side_effect=fake_rmsd), \
                  mock.patch.object(cm.subprocess, "run",
                                    return_value=types.SimpleNamespace(returncode=0, stdout="GPU 0: Test\n", stderr="")):
                 cm.main()
