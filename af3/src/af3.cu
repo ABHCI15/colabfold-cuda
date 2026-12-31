@@ -967,6 +967,11 @@ static int foldMain(int argc, char** argv) {
     // (the model's own name, not its family's: each list below is of coarser sums or bytes whose accuracy was scored on those weights. A variant
     // - openfold3, helico, protenix1, nucleo1, opendde_v2 - keeps the finer path until its own weights are scored; GENIE listed them)
     const std::string m = family.empty() ? "" : lf::weights::dialectNamed(family).t->name;
+#if LF_TRI_NATIVE32 == 2 || LF_DIFF_NATIVE48 == 2
+    // R6 paired both widths on a native V100 build with explicit --no-fp8.
+    VOLTA_R6_MODEL = (m == "openbind0" || m == "boltz2") && proc().noFp8 && !proc().f32 &&
+                     proc().approx == 2 && !sparseAllowed() && ccOf() == 70 && loadedArch() == 70;
+#endif
 #if LF_TRICONTRACT_H16_SM86 == 3
     // R8 used explicit --no-fp8. Automatic precision can also run 16-bit on Ampere.
     // 82 SMs: the RTX 3090 R8 ran on, faster from 512 tokens. An A10G (80 SMs, slower memory) lost 3% of the trunk at 400 and 800.

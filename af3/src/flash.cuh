@@ -22,6 +22,9 @@
 #if defined(LF_AF3_MAIN_TU)
 #include "diffnative48.h"
 #include "trinative32.h"
+#if LF_TRI_NATIVE32 == 2 || LF_DIFF_NATIVE48 == 2
+inline LF_TLS bool VOLTA_R6_MODEL = false;
+#endif
 #endif
 #if LF_F8L128_SM12 && defined(LF_AF3_MAIN_TU)
 inline bool flash8L128Sm12Ready() {
@@ -6889,6 +6892,9 @@ void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* o
 #if LF_TRI_NATIVE32 && defined(LF_AF3_MAIN_TU)
     if (D == 32 && !mask && !FLASH_QHI && !FLASH_QLO && !FLASH_BIAS_ROWS &&
         (rows >= 2 || n > 192) && ccOf() == 70 &&
+#if LF_TRI_NATIVE32 == 2
+        VOLTA_R6_MODEL &&
+#endif
         trinative32::launch(qkvg, bias, stride, out, n, heads, rows, scale, qBias, STREAM)) {
       CK(cudaGetLastError());
     } else
@@ -6914,6 +6920,9 @@ void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* o
 #if LF_DIFF_NATIVE48 && defined(LF_AF3_MAIN_TU)
     else if (D == 48 && !mask && !FLASH_QHI && !FLASH_QLO && !FLASH_BIAS_ROWS && r0 == 0 && !tr &&
              ccOf() == 70 &&
+#if LF_DIFF_NATIVE48 == 2
+             VOLTA_R6_MODEL &&
+#endif
              diffnative48::launch(qkvg, bias, stride, out, n, heads, rows, scale, qBias, STREAM)) {}
 #endif
     else if (D == 48) flashGridHalfLaunch<48>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);

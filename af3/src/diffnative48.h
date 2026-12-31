@@ -1,18 +1,16 @@
-// diffnative48.h - 100%-Exact Zero-Retile Native-d8 Volta sm_70 m8n8k4 D=48 Gated Attention.
-//
-// Formal spec: af3/src/bean/diffnative48.bean
-//
-// Default OFF (LF_DIFF_NATIVE48=0 -> 0-byte diff). Pure exact FP16-input FP32-accumulated
-// FlashAttention-2 matching flashGridHalf<48> precision (zero sparsity, zero approximation,
-// zero extra VRAM, arbitrary N >= 1, arbitrary heads >= 1, zero cross-sample coupling).
-// Separate translation unit (diffnative48_tu.cu); zero getenv(), zero raw exit(), zero dynamic libcuda.
-//
-// Compile-time switch (pass via build.sh --define=LF_DIFF_NATIVE48=1):
-//   LF_DIFF_NATIVE48 : 1 enables Volta sm_70 Zero-Retile Native-d8 D=48 attention, 0 compiled out (default 0)
+// Volta sm_70 m8n8k4 D=48 gated attention (#1372, CuBeans2).
+// Full attention with half inputs and float sums. The accumulation order can change rounding.
+// See af3/src/bean/diffnative48.bean.
 #pragma once
 
+// 0 disables this kernel. 1 retains the original explicit opt-in.
+// 2 selects only the models and mode checked together in V100 round R6.
 #ifndef LF_DIFF_NATIVE48
+#if defined(LF_BUILD_SM70) && LF_BUILD_SM70
+#define LF_DIFF_NATIVE48 2
+#else
 #define LF_DIFF_NATIVE48 0
+#endif
 #endif
 
 #if LF_DIFF_NATIVE48

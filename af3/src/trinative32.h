@@ -1,10 +1,16 @@
 // Volta sm_70 m8n8k4 D=32 gated attention (#1408, CuBeans2).
-// Pass --define=LF_TRI_NATIVE32=1 to opt in. All keys participate.
+// All keys participate.
 // The half-precision fragments and changed accumulation order can affect rounding.
 #pragma once
 
+// 0 disables this kernel. 1 retains the original explicit opt-in.
+// 2 selects only the models and mode checked together in V100 round R6.
 #ifndef LF_TRI_NATIVE32
+#if defined(LF_BUILD_SM70) && LF_BUILD_SM70
+#define LF_TRI_NATIVE32 2
+#else
 #define LF_TRI_NATIVE32 0
+#endif
 #endif
 
 #if LF_TRI_NATIVE32

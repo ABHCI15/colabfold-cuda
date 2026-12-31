@@ -863,6 +863,9 @@ for port in "${ports[@]}"; do
       [ -z "$omit_sm100" ] || target_defs+=(-DLF_BUILD_NO_SM100=1)
       [ -z "$omit_sm89_120" ] || target_defs+=(-DLF_BUILD_NO_SM89_120=1)
       [ -z "$omit_sm90plus" ] || target_defs+=(-DLF_BUILD_NO_SM90PLUS=1)
+      case "$archflags ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-}" in
+        *sm_70*|*compute_70*) target_defs+=(-DLF_BUILD_SM70=1) ;;
+      esac
       ;;
   esac
   af2_only=""; af2_only_flag=()
