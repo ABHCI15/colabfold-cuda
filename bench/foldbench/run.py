@@ -65,6 +65,20 @@ def binary_version(path):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
+def failure_detail(log):
+    lines = log.strip().splitlines()
+    if not lines:
+        return ""
+    last = lines[-1]
+    # The exporter prints the cause before signalling the waiting reader. Even its
+    # failure marker can be lost when the temporary filesystem runs out of space.
+    if "export failed" in last or "was removed before it was read" in last:
+        for line in lines[:-1]:
+            if line.lstrip().startswith("Error: "):
+                return line.strip() + "  " + last
+    return last
+
+
 def has_output(out):
     return os.path.isfile(out) and os.path.getsize(out) > 0
 
@@ -238,9 +252,9 @@ def main(argv=None):
             f.write(" ".join(cmd) + "\n\n" + log)
         if code == 0 and not has_output(out):
             code = "empty"
-        last = log.strip().splitlines()[-1] if log.strip() else ""
+        detail = failure_detail(log) if code != 0 else ""
         print(f"[{n}/{len(targets)}] {pdb_id} ({tokens[pdb_id]} tokens): exit {code} in {secs:.0f} s"
-              + ("" if code == 0 else f"  {last[:200]}"), flush=True)
+              + (f"  {detail[:200]}" if detail else ""), flush=True)
         record(pdb_id, code, f"{secs:.1f}")
     done = sum(1 for t in targets if folded_ok(t))
     print(f"{done} of {len(targets)} targets folded")

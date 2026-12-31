@@ -25,6 +25,16 @@ class RunFiles(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
+    def test_export_failure_keeps_the_first_error(self):
+        cause = "Error: short write to /dev/shm/localfold-in-test/in/model.bin"
+        for final in ("af3: the input's export failed",
+                      "af3: the input model.bin was removed before it was read"):
+            log = f"start\n{cause}\nError: secondary\n{final}\n"
+            self.assertEqual(run.failure_detail(log), f"{cause}  {final}")
+            self.assertEqual(run.failure_detail(final), final)
+        self.assertEqual(run.failure_detail(f"{cause}\nother failure\n"), "other failure")
+        self.assertEqual(run.failure_detail("  \n"), "")
+
     def test_prepare_reads_only_the_named_target_directory(self):
         stub = self.root / "stub"
         test_prepare._write_af3_stub(stub)
