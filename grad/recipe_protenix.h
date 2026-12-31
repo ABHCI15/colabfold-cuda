@@ -74,24 +74,33 @@ struct ProtenixRecipe : Of3Recipe {
   int msaRows(const Example& e) const { return std::min(16384, e.P); }
   void msaStep(Example&, std::mt19937_64&) const {}
   std::vector<int> cycleRows(const Example& e, std::mt19937_64& gen, int S) const {
-    const int k = std::uniform_int_distribution<int>(std::min(1, e.P), e.P)(gen);
-    std::vector<int> p(e.P); for (int i = 0; i < e.P; ++i) p[i] = i;
+    if (e.P <= 0 || S <= 0) return {};
+    const int k = std::uniform_int_distribution<int>(1, e.P)(gen);
+    std::vector<int> p((size_t)e.P); for (int i = 0; i < e.P; ++i) p[(size_t)i] = i;
     std::shuffle(p.begin(), p.end(), gen);
-    p.resize(std::min(k, S)); return p;
+    p.resize((size_t)std::min(k, S)); return p;
   }
   // the templates (template_featurizer.py): the hits shuffled, the first four kept (the release-date filter is the
   // example builder's), template_dropout_rate 0 - so every chain min(4, l) of its l, in random order
   std::vector<int> templateDraw(int l, int, std::mt19937_64& gen) const {
-    std::vector<int> p(l); for (int i = 0; i < l; ++i) p[i] = i;
+    if (l <= 0) return {};
+    std::vector<int> p((size_t)l); for (int i = 0; i < l; ++i) p[(size_t)i] = i;
     std::shuffle(p.begin(), p.end(), gen); if (l > 4) p.resize(4); return p;
   }
   // the data (dataset.py, configs_data.py): no mixture across sets here (its training command names weightedPDB
   // alone); a chain or interface's weight divided by its copies in the assembly, and none involving an ion sampled
   double setWeight(const std::string&) const { return -1; }
-  double lineWeight(const Example& e) const { return e.ion ? 0 : e.weight / e.copies; }
+  double lineWeight(const Example& e) const {
+    if (e.ion) return 0;
+    if (!(e.copies > 0)) throw std::invalid_argument("ProtenixRecipe::lineWeight: copies must be positive");
+    return e.weight / e.copies;
+  }
   bool chainCrop(const Example&) const { return false; }
   std::vector<int> cropTokens(const Example& base, const of3::Layout& L, int budget, std::mt19937_64& gen, std::string& strategy) const {
     const int n = base.n;
+    if (n < 0 || L.atomized.size() < (size_t)n || L.start.size() < (size_t)n ||
+        L.lddtRep.size() < (size_t)n || base.asym.size() < (size_t)n || base.uid.size() < (size_t)n)
+      throw std::invalid_argument("ProtenixRecipe::cropTokens: invalid token count or short layout/example arrays");
     std::vector<int> centre((size_t)n);
     int* centrePtr = centre.data();
     const char* atomizedPtr = L.atomized.data();
@@ -156,13 +165,25 @@ struct ProtenixRecipe : Of3Recipe {
     }
     pxcrop::Draws D;
     D.choice = [&](const std::vector<double>& w) {
-      double s = 0; for (double v : w) s += v;
+      if (w.empty()) throw std::invalid_argument("ProtenixRecipe::cropTokens: empty choice weights");
+      double s = 0;
+      for (double v : w) {
+        if (!std::isfinite(v) || v < 0) throw std::invalid_argument("ProtenixRecipe::cropTokens: invalid choice weight");
+        s += v;
+      }
+      if (!(s > 0) || !std::isfinite(s)) throw std::invalid_argument("ProtenixRecipe::cropTokens: non-positive choice weight sum");
       double r = std::uniform_real_distribution<double>(0, s)(gen);
       for (size_t i = 0; i < w.size(); ++i) { if (r < w[i]) return (int)i; r -= w[i]; }
       return (int)w.size() - 1;
     };
-    D.randint = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi - 1)(gen); };
-    D.randperm = [&](int m) { std::vector<int> p(m); for (int i = 0; i < m; ++i) p[i] = i; std::shuffle(p.begin(), p.end(), gen); return p; };
+    D.randint = [&](int lo, int hi) {
+      if (lo >= hi) throw std::invalid_argument("ProtenixRecipe::cropTokens: empty randint range");
+      return std::uniform_int_distribution<int>(lo, hi - 1)(gen);
+    };
+    D.randperm = [&](int m) {
+      if (m <= 0) return std::vector<int>{};
+      std::vector<int> p((size_t)m); for (int i = 0; i < m; ++i) p[(size_t)i] = i; std::shuffle(p.begin(), p.end(), gen); return p;
+    };
     pxcrop::Crop C;
     try { C = pxcrop::crop(tok, budget, ref, D); }
     catch (const std::exception& x) { fprintf(stderr, "%s: %s: Protenix's crop: %s\n", prog, base.input.c_str(), x.what()); exit(1); }
