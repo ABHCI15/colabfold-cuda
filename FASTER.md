@@ -1701,6 +1701,15 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #1846 `LF_SPARSE_GRID80_LONG` 0, off | ANaka | `sm_80`, 4,097 to 8,192 tokens | Use 16-key blocks for four-head sparse attention with `--spatt --approx=2`. The short path still handles up to 4,096. |
 | #1875 `LF_GRID_LEAN_DIRECT4_SM89` 0, off | daylight-00 | Low-memory grid attention on one Ada card | Write four heads and the padding straight from the projection, saving the intermediate FP32 buffer and scatter. |
 | colabfold-cpp #676, on | Azuromalachite | Stereochemistry input | Check required CCD columns and reject self-bonds and duplicate bonds, including reversed duplicates. |
+| #1853 `LF_FLASH_D16_SP` 0, off | ANaka | 16-channel MSA and template attention | Try block-sparse attention on Ampere, Ada and SM120 with `--approx=2 --spatt`. Keep two-row groups aligned without raising the row budget. |
+| #1857, on | Azuromalachite | Split builds | The ownership checker now distinguishes exact part selections from other conditions, including alternate branches and the two-part notation. |
+| #1858, on | Azuromalachite | Boltz-2 training inputs | Check row and template counts before resizing and require a positive sample count for the diffusion loss. |
+| #1868 `LF_OFOLD_MOE80_FS_H16_ADD` 0, off | rdk | OFold | With `LF_OFOLD_MOE80_FS_H16` enabled, add the residual in the expert combine kernel for aligned 64-channel float outputs. |
+| #1869 `LF_OFOLD_OPM_BF16_OUT` 0, off | rdk | OFold | Try a BF16 intermediate for the MXFP8 outer product mean and its rearrangement. |
+| #1873 `LF_GRIDIN_WIDE_ADA_I8` 0, off | rdk | Wide grid input on Ada | Try an eight-warp, three-stage INT8 projection for widths 320, 384 and 448. Setting 2 also enables the full FP16 path at 256 and 512. |
+| #1878 `LF_GOUTGIN_COALBIAS_SM12` 0, off | rdk, AZML-NEON | Blackwell SM120 | Group adjacent bias stores in the non-transposed kernel. One warm RTX 5090 comparison at 1,000 tokens gave identical output bytes and saved 8.50 ms total on OpenBind-0 and 10.45 ms on RoseTTAFold3. |
+| #1879, on | kierandidi | OMM mesh | Wrap the first z index at either end of a tile, send tiles wider than the shared buffer to the fallback and handle negative indices across multiple box widths. |
+| #1898, on within `LF_BILINEAR_QK_D32_8` (off) | daylight-00, sacdallago | Hopper paired 8-bit attention | Place the row-sum constants between the fourth bias tile and the first key and value block. Check the layout at compile time. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
