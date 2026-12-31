@@ -5,6 +5,9 @@
 #ifndef LF_GOUT_GIN8H_SM12
 #define LF_GOUT_GIN8H_SM12 0
 #endif
+#ifndef LF_GOUT_GIN8H_SM121
+#define LF_GOUT_GIN8H_SM121 0
+#endif
 #ifndef LF_GOUT_GIN8H_SM12_MIN
 #define LF_GOUT_GIN8H_SM12_MIN 725
 #endif

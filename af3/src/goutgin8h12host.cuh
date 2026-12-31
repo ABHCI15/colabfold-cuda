@@ -80,8 +80,9 @@ inline bool canArm(int n, int C, int heads, int D, int stride, bool f8, bool pai
     return false;
   if (C != 128 || heads != 4 || D != 32 || (stride & 7) != 0) return false;
   const int cc = ccOf();
-  if (cc != 120 || gemm16Sms() < LF_GOUT_GIN8H_SM12_SMS ||
-      n < LF_GOUT_GIN8H_SM12_MIN || n < 240 || ((unsigned)n + 3u) / 4u > 65535u)
+  const bool cardOk = (cc == 120 && gemm16Sms() >= LF_GOUT_GIN8H_SM12_SMS && n >= LF_GOUT_GIN8H_SM12_MIN) ||
+                      (LF_GOUT_GIN8H_SM121 && cc == 121);
+  if (!cardOk || n < 240 || ((unsigned)n + 3u) / 4u > 65535u)
     return false;
   if (!fitsSmem(SMEM)) return false;
   return readyDev();

@@ -79,8 +79,10 @@ inline bool canArm(int n, int C, int heads, int D, int stride, bool f8, bool pai
       !gridFused || rawBias || !go12On)
     return false;
   if (C != 128 || heads != 4 || D != 32 || (stride & 7) != 0) return false;
-  if (ccOf() != 120 || gemm16Sms() < LF_TOUT_GIN8H_SM12_SMS || gemm16Sms() < 150 ||
-      n < LF_TOUT_GIN8H_SM12_MIN || n < 240 || n > 2048)
+  const int cc = ccOf();
+  const bool cardOk = (cc == 120 && gemm16Sms() >= LF_TOUT_GIN8H_SM12_SMS && gemm16Sms() >= 150 && n >= LF_TOUT_GIN8H_SM12_MIN) ||
+                      (LF_TOUT_GIN8H_SM121 && cc == 121);
+  if (!cardOk || n < 240 || n > 2048)
     return false;
   if (!fitsSmem(SMEM) || !fitsSmem(go12::gridOutGSmem())) return false;
   return readyDev();

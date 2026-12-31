@@ -6,6 +6,9 @@
 #ifndef LF_TOUT_GIN8H_SM12
 #define LF_TOUT_GIN8H_SM12 0
 #endif
+#ifndef LF_TOUT_GIN8H_SM121
+#define LF_TOUT_GIN8H_SM121 0
+#endif
 #ifndef LF_TOUT_GIN8H_SM12_MIN
 #define LF_TOUT_GIN8H_SM12_MIN 384
 #endif
