@@ -70,6 +70,14 @@
 #elif LF_OFOLD_PWA_LN_BIAS_TC == 1 && !LF_OFOLD_PAIRFUSE80_V3
 #warning "LF_OFOLD_PWA_LN_BIAS_TC requires LF_OFOLD_PAIRFUSE80_V3=1"
 #endif
+#ifndef LF_OFOLD_TRIOUT_STREAM_CS
+#define LF_OFOLD_TRIOUT_STREAM_CS 0
+#endif
+#if LF_OFOLD_TRIOUT_STREAM_CS < 0 || LF_OFOLD_TRIOUT_STREAM_CS > 1
+#error "LF_OFOLD_TRIOUT_STREAM_CS must be 0 or 1"
+#elif LF_OFOLD_TRIOUT_STREAM_CS == 1 && !LF_OFOLD_PAIRFUSE80_V3
+#warning "LF_OFOLD_TRIOUT_STREAM_CS requires LF_OFOLD_PAIRFUSE80_V3=1"
+#endif
 // Wave-8 Move-37: RHad64 outlier rotation for Pairformer/Diffusion INT8 (0 off, 1 on) + independent V3 bridge unlock for N >= 128 (0 off, 1 all sm_80+, 2 Ampere only).
 #ifndef LF_OFOLD_RHAD64_I8
 #define LF_OFOLD_RHAD64_I8 0
@@ -2112,7 +2120,11 @@ triOutProjGateAddLn512K(const half* __restrict__ ah, const half* __restrict__ wO
             const uint4 oU = *reinterpret_cast<const uint4*>(&uStage.sOutH2[lr][swCol2]);
             uint4* __restrict__ zPtr = reinterpret_cast<uint4*>(z + gr * 512u) + colIdx8;
             const uint4 zU = *zPtr;
+#if LF_OFOLD_TRIOUT_STREAM_CS
+            const uint4 gU = __ldcs(reinterpret_cast<const uint4*>(g + gr * 512u) + colIdx8);
+#else
             const uint4 gU = reinterpret_cast<const uint4*>(g + gr * 512u)[colIdx8];
+#endif
             float zv[8], ov[8], gv[8];
             unpackBf16x8(zU, zv);
             unpackHalfx8(oU, ov);
@@ -2158,7 +2170,11 @@ triOutProjGateAddLn512K(const half* __restrict__ ah, const half* __restrict__ wO
     float sum = 0.f;
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
+#if LF_OFOLD_TRIOUT_STREAM_CS
+      unpackBf16x8(__ldcs(&zr[k * 32 + lane]), v + k * 8);
+#else
       unpackBf16x8(zr[k * 32 + lane], v + k * 8);
+#endif
       const float* vs = v + k * 8;
       sum += ((vs[0] + vs[1]) + (vs[2] + vs[3])) + ((vs[4] + vs[5]) + (vs[6] + vs[7]));
     }
