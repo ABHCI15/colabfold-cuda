@@ -120,7 +120,8 @@ inline bool hopperEligible(const HopperGate& g) noexcept {
   if (!g.common.maskAllOnes) return false;
   if (!g.hopperKernels || !g.seerCompiled || !g.fp8PhaseMatches || g.shortPair128 || !g.hasAsymId) return false;
   const int n = g.common.n;
-  if (n > g.maxN || ((n + 63) / 64) < 4) return false;
+  const size_t nTiles = ((size_t)n + 63u) / 64u;
+  if (n > g.maxN || nTiles < 4u) return false;
   if (g.fp8Asked) {
     return g.seer8Compiled && !g.pv8tRefused && g.pv8tWillConsume &&
            (n >= g.minN8 || g.short8Allowed);
@@ -151,20 +152,22 @@ inline bool ampereEligible(const AmpereGate& g) noexcept {
   if (!g.sparseGrid80Compiled || g.hopperKernels) return false;
   if (g.bk <= 0 || g.maxNkBlk <= 0) return false;
   const int n = g.common.n;
-  const int nkBlk = (n + g.bk - 1) / g.bk;
-  if (nkBlk <= 0 || nkBlk > g.maxNkBlk) return false;
+  const uint64_t nkBlk = ((uint64_t)n + (uint64_t)g.bk - 1u) / (uint64_t)g.bk;
+  if (nkBlk == 0u || nkBlk > (uint64_t)g.maxNkBlk) return false;
   const bool wideOk = g.wideOn && g.wideDeviceOk && !g.wideAdaptSkipConf &&
-                      g.wideKKeep > 0 && n >= g.wideMinN && n > g.wideKKeep + 64 &&
-                      (g.wideKKeep / g.bk) < nkBlk;
+                      g.wideKKeep > 0 && n >= g.wideMinN &&
+                      (int64_t)n > (int64_t)g.wideKKeep + 64 &&
+                      (uint64_t)(g.wideKKeep / g.bk) < nkBlk;
   const bool beanOk = g.beanOn && g.beanArchOk &&
-                      g.beanKKeep > 0 && n >= g.beanMinN && n > g.beanKKeep + 64 &&
-                      (g.beanKKeep / g.bk) < nkBlk;
+                      g.beanKKeep > 0 && n >= g.beanMinN &&
+                      (int64_t)n > (int64_t)g.beanKKeep + 64 &&
+                      (uint64_t)(g.beanKKeep / g.bk) < nkBlk;
   return wideOk || beanOk;
 }
 
 // Exact Seer16 mean-buffer layout matching flash90.cuh::prepareSeer16().
 inline constexpr size_t seer16Elems(int n) noexcept {
-  return (n > 0) ? (size_t)n * (size_t)((n + 63) / 64) * 128u : 0u;
+  return (n > 0) ? (size_t)n * (((size_t)n + 63u) / 64u) * 128u : 0u;
 }
 
 inline constexpr size_t seer16Bytes(int n, size_t selectorHeads, size_t maxTiles16, size_t spBuf64Bytes) noexcept {
