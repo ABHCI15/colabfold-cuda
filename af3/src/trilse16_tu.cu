@@ -197,10 +197,11 @@ __global__ void __launch_bounds__(256, 4) prepBiasLse16K(
   float rSum = vc;
 #pragma unroll
   for (int off = 8; off > 0; off >>= 1) rSum += __shfl_xor_sync(0xffffffffu, rSum, off);
+  const float cPair = vc + __shfl_xor_sync(0xffffffffu, vc, 16);
   __shared__ float sRowSum[16];
-  __shared__ float sColSum[16];
+  __shared__ float sColPart[8][16];
   if (kc == 0) sRowSum[qr] = rSum;
-  if (tid < 16) sColSum[tid] = 0.f;
+  if ((tid & 31) < 16) sColPart[tid >> 5][kc] = cPair;
 #endif
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
@@ -219,9 +220,6 @@ __global__ void __launch_bounds__(256, 4) prepBiasLse16K(
   __shared__ int sBad;
   if (tid == 0) sBad = 0;
   __syncthreads();
-#if LF_TRICENT16_CAP
-  if (fin) atomicAdd(&sColSum[kc], vc);
-#endif
   if ((tid & 31) == 0) {
     const int w = tid >> 5;
     sMax[w] = mx;
@@ -269,7 +267,12 @@ __global__ void __launch_bounds__(256, 4) prepBiasLse16K(
         const float invK = 1.f / (float)max(1, kCnt);
         const float invQ = 1.f / (float)max(1, qCnt);
         for (int i = 0; i < qCnt; ++i) qMaxB = fmaxf(qMaxB, sRowSum[i] * invK);
-        for (int i = 0; i < kCnt; ++i) kMaxB = fmaxf(kMaxB, sColSum[i] * invQ);
+        for (int i = 0; i < kCnt; ++i) {
+          float cs = 0.f;
+#pragma unroll
+          for (int w = 0; w < 8; ++w) cs += sColPart[w][i];
+          kMaxB = fmaxf(kMaxB, cs * invQ);
+        }
         outVal = wLse * lseVal + wLse2 * lse2Val + wMean * bMean + wStd * bStd + wQmax * qMaxB + wKmax * kMaxB;
       } else {
         outVal = -1e9f;
