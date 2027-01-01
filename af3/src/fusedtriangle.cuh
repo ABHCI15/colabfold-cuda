@@ -708,6 +708,8 @@ __global__ void __launch_bounds__(WARPS * 32) triOutK(const TP* __restrict__ pro
     float* __restrict__ pair, int n, int np, size_t cs, TriOutAux<TP, BIAS> __restrict__ aux)
 #if LF_OWN(3)
 {
+  // triOutLaunch returns after triOutPK whenever the persistent tile fits.
+  if constexpr (LF_ON_SM90A && WARPS <= 8 && sizeof(TP) <= 4) LF_TRAP
   const size_t pp = (size_t)np * np;
   constexpr int PV = 16 / sizeof(TP);                               // product elements in 16 bytes
   // SCL is the log2 of the divisor the product was scaled by before it was written here (0 where it was
@@ -1204,6 +1206,8 @@ void triOutLaunch(const TP* prod, const float* cnScale, const float* cnOffset, c
                   const half* t2, float* pair, int n, int np, size_t cs) {
   constexpr int C = 128, R = 16 * WARPS;
   size_t pp = (size_t)np * np;
+  // Keep the sm_90a guard in triOutK tied to the opt-in block limit if the tile changes.
+  static_assert(WARPS > 8 || sizeof(TP) > 4 || triOutPSmem<TP>(WARPS) <= 227 * 1024);
   if (fitsSmem(triOutPSmem<TP>(WARPS))) {
     size_t smem = triOutPSmem<TP>(WARPS);
     size_t tiles = (pp + R - 1) / R;
