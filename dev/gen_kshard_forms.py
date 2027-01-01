@@ -118,6 +118,7 @@ def main(argv=None):
     try:
         with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
             f.write(text)
+        os.chmod(tmp_path, 0o644)      # (mkstemp's file is its owner's alone)
         os.replace(tmp_path, path)
     except BaseException:
         try:
