@@ -971,6 +971,8 @@ for port in "${ports[@]}"; do
   # omit it so both ports share the same Hopper attention objects via share_pair.
   target_defs=()
   case "$port" in
+    bioemu2)
+      [ -z "$omit_h90_attn" ] || target_defs+=(-DLF_BUILD_NO_H90_ATTN=1) ;;
     af3|af2|ef2|rfd4p)
       [ -z "$omit_h90_attn" ] || target_defs+=(-DLF_BUILD_NO_H90_ATTN=1)
       [ -z "$omit_sm120" ] || target_defs+=(-DLF_BUILD_NO_SM120=1)
