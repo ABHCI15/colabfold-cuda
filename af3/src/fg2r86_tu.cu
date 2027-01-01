@@ -446,9 +446,9 @@ flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, i
       const int st = tile & 1;
       cpWait<0>();
       __syncthreads();
-      if (tile + 2 < tiles) issueFast(tile + 1);
-      else issueLast(tile + 1, st ^ 1);
-      if (warpLive) computeTile(st, tile == 0, false, tile * BK);
+      if (tile + 2 < tiles || (tiles * BK == n)) issueFast(st ^ 1);
+      else issueLast((tile + 1) * BK, st ^ 1);
+      if (warpLive) computeTile(st, tile == 0, false, 0);
     }
     {
       const int last = tiles - 1, st = last & 1;
