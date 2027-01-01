@@ -367,11 +367,17 @@ inline constexpr size_t bMaxBytes() {
 
 inline constexpr size_t spBufWords(int rows, int heads) {
   if (rows <= 0 || heads <= 0) return HEADER_U32;
-  return HEADER_U32 + (size_t)rows * (size_t)heads * (size_t)MAX_TILES * 2u;
+  constexpr size_t kWordsPerRowHead = (size_t)MAX_TILES * 2u;
+  constexpr size_t kMaxRowHeads =
+      (std::numeric_limits<size_t>::max() - HEADER_U32) / kWordsPerRowHead;
+  if ((size_t)rows > kMaxRowHeads / (size_t)heads) return 0u;
+  return HEADER_U32 + ((size_t)rows * (size_t)heads) * kWordsPerRowHead;
 }
 
 inline constexpr size_t spBufBytes(int rows, int heads) {
-  return spBufWords(rows, heads) * sizeof(uint32_t);
+  const size_t words = spBufWords(rows, heads);
+  if (words == 0u || words > std::numeric_limits<size_t>::max() / sizeof(uint32_t)) return 0u;
+  return words * sizeof(uint32_t);
 }
 
 inline constexpr size_t spBufFixedBytes() {
@@ -556,13 +562,17 @@ template <class ErrT, class BiasMaxFn, class SelectFn, class ConsumerFn, class C
 inline bool runStagedLaunch(size_t rows, int row0, ErrT okVal, const char* consumerStage,
                             BiasMaxFn&& biasMaxFn, SelectFn&& selectFn,
                             ConsumerFn&& consumerFn, CheckFn&& checkFn) {
+  constexpr size_t kIntMax = (size_t)std::numeric_limits<int>::max();
+  if (row0 < 0) return false;
+  if (rows > 0 && (rows - 1u) > kIntMax - (size_t)row0) return false;
   const ErrT bErr = biasMaxFn();
   if (bErr != okVal) {
     checkFn(bErr, "biasMaxTile64K");
     return false;
   }
-  for (size_t at = 0; at < rows; at += (size_t)MAX_SLICE_ROWS) {
+  for (size_t at = 0; at < rows; ) {
     const size_t r = std::min<size_t>((size_t)MAX_SLICE_ROWS, rows - at);
+    if (at > kIntMax - (size_t)row0) return false;
     const ErrT sErr = selectFn(at, r, row0 + (int)at);
     if (sErr != okVal) {
       checkFn(sErr, "spSelectMask64D16K");
@@ -573,6 +583,7 @@ inline bool runStagedLaunch(size_t rows, int row0, ErrT okVal, const char* consu
       checkFn(cErr, consumerStage);
       return false;
     }
+    at += r;
   }
   return true;
 }
