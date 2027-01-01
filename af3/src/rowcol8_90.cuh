@@ -1454,8 +1454,10 @@ __global__ void __launch_bounds__(512, 1) goutTrans3K8HalfW2(const __grid_consta
   const int narRem = p.tiles - narFull * L::NCWG * stride, narBase = narRem / stride, narExtra = narRem - narBase * stride;
   const int narLast = narBase + (first < narExtra ? 1 : 0);
   const int narT0 = narFull * L::NCWG * stride + first * narBase + min(first, narExtra);
-  const int nIter = nar ? narFull + (narLast > 0 ? 1 : 0)
-                        : (first < p.pairs ? (p.pairs - first + stride - 1) / stride : 0);
+  auto calcNIter = [&]() __attribute__((always_inline)) -> int {
+    return nar ? narFull + (narLast > 0 ? 1 : 0)
+               : (first < p.pairs ? (p.pairs - first + stride - 1) / stride : 0);
+  };
   auto iterLive = [&](int it) __attribute__((always_inline)) -> int {
     if (nar) return (it >= narFull) ? narLast : 3;
     const int rem = p.tiles - L::NCWG * (first + it * stride);
@@ -1519,7 +1521,8 @@ __global__ void __launch_bounds__(512, 1) goutTrans3K8HalfW2(const __grid_consta
 #pragma unroll
         for (int sl = 0; sl < 2; ++sl) tma3(dst + sl * 8192u, &p.mp, pFullFn(c), 64 * sl, p.nat ? b0 : p.a0 + ar, p.nat ? p.a0 + ar : b0);
       };
-      for (int it = 0; it < nIter; ++it) {
+      const int nIterP = calcNIter();
+      for (int it = 0; it < nIterP; ++it) {
         const int nl = iterLive(it);
         if (it >= 1) barWait(pEmptyFn(2), (uint32_t)((it - 1) & 1));
         loadP(it, 0, pBase);
@@ -1535,9 +1538,10 @@ __global__ void __launch_bounds__(512, 1) goutTrans3K8HalfW2(const __grid_consta
     } else if (warp == 1) {
       if (p.prePair) { RC8_PDL_WAIT(); RC8_PDL_TRIGGER(); }
     } else if (warp == 2 && lane == 0) {
+      const int nIterP = calcNIter();
       const uint32_t wr0 = su(smem + L::WR_O);
       int prevG0 = -1, prevG1 = -1; uint32_t prevPh0 = 0u, prevPh1 = 0u;
-      for (int it = 0; it < nIter; ++it) {
+      for (int it = 0; it < nIterP; ++it) {
         const int nPass = (iterLive(it) >= 3) ? 2 : 1;
         for (int g = 0; g < nPass; ++g) {
           for (int j = 0; j < NHW; ++j) {
@@ -1552,12 +1556,13 @@ __global__ void __launch_bounds__(512, 1) goutTrans3K8HalfW2(const __grid_consta
         }
       }
     } else if (warp == 3 && lane == 0) {
+      const int nIterP = calcNIter();
       const uint32_t dstW2 = su(smem + L::W2_O);
       barExpect(rdyW2Fn(), 32768);
       tma3(dstW2 + 16384u, &p.m2e, rdyW2Fn(), 0, 128);
       tma3(dstW2 + 32768u, &p.m2e, rdyW2Fn(), 0, 384);
       int prevG = -1; uint32_t prevPh = 0u;
-      for (int it = 0; it < nIter; ++it) {
+      for (int it = 0; it < nIterP; ++it) {
         const int nPass = (iterLive(it) >= 3) ? 2 : 1;
         for (int g = 0; g < nPass; ++g) {
           if (prevG >= 0) barWait(w2EmptyFn(prevG), prevPh);
@@ -1579,6 +1584,7 @@ __global__ void __launch_bounds__(512, 1) goutTrans3K8HalfW2(const __grid_consta
   barWait(wResFn(), 0);
   auto absH2g = [](uint32_t u) __attribute__((always_inline)) { return __habs2(*reinterpret_cast<const __half2*>(&u)); };
 
+  const int nIter = calcNIter();
   for (int it = 0; it < nIter; ++it) {
     bool valid; const int tIdx = tileAt(it, cw, valid);
     if (!valid) {
@@ -2903,8 +2909,10 @@ __global__ void __launch_bounds__(512, 1) goutTrans3TinE8KBoth(const __grid_cons
   const int narRem = p.tiles - narFull * L::NCWG * stride, narBase = narRem / stride, narExtra = narRem - narBase * stride;
   const int narLast = narBase + (first < narExtra ? 1 : 0);
   const int narT0 = narFull * L::NCWG * stride + first * narBase + min(first, narExtra);
-  const int nIter = nar ? narFull + (narLast > 0 ? 1 : 0)
-                        : (first < p.pairs ? (p.pairs - first + stride - 1) / stride : 0);
+  auto calcNIter = [&]() __attribute__((always_inline)) -> int {
+    return nar ? narFull + (narLast > 0 ? 1 : 0)
+               : (first < p.pairs ? (p.pairs - first + stride - 1) / stride : 0);
+  };
   auto tileAt = [&](int it, int c, bool& valid) __attribute__((always_inline)) {
     int t;
     if (nar && it >= narFull) { t = narT0 + c; valid = c < narLast; }
@@ -2941,8 +2949,9 @@ __global__ void __launch_bounds__(512, 1) goutTrans3TinE8KBoth(const __grid_cons
 
   if (wg == 0) {
     asm volatile("setmaxnreg.dec.sync.aligned.u32 24;\n" ::: "memory");
+    const int nIterP = calcNIter();
     if (warp == 0 && lane == 0) {
-      for (int it = 0; it < nIter; ++it) {
+      for (int it = 0; it < nIterP; ++it) {
         if (it >= 1) barWait(pEmpty, (it - 1) & 1);
         int nv = 0;
 #pragma unroll
@@ -2965,7 +2974,7 @@ __global__ void __launch_bounds__(512, 1) goutTrans3TinE8KBoth(const __grid_cons
     } else if (warp == 1) {
       if (p.prePair) { RC8_PDL_WAIT(); RC8_PDL_TRIGGER(); }
     } else if (warp == 2 && lane == 0) {
-      const uint32_t totalU = (uint32_t)nIter * TIN_STEP;
+      const uint32_t totalU = (uint32_t)nIterP * TIN_STEP;
       const uint32_t wr0 = su(smem + L::WR_O);
       for (uint32_t u = 0; u < totalU; ++u) {
         const int st = (int)(u % TIN_STEP);
@@ -2981,7 +2990,7 @@ __global__ void __launch_bounds__(512, 1) goutTrans3TinE8KBoth(const __grid_cons
         else if (st <= NHW) tma3(wr0 + 16384u, &p.m1p,   wFull + 1, 0, 256 * (st - 1) + 128);
         else                tma3(wr0 + 16384u, &p.mwtin, wFull + 1, 0, 256 * (st - 1 - NHW) + 128);
       }
-    } else if (warp == 3 && lane == 0 && nIter > 0) {
+    } else if (warp == 3 && lane == 0 && nIterP > 0) {
       barExpect(readyW2, 65536);
       const uint32_t dstW2 = su(smem + L::W2_O);
 #pragma unroll
@@ -3000,6 +3009,7 @@ __global__ void __launch_bounds__(512, 1) goutTrans3TinE8KBoth(const __grid_cons
   auto absH2g = [](uint32_t u) __attribute__((always_inline)) { return __habs2(*reinterpret_cast<const __half2*>(&u)); };
 
   uint32_t wStep = 0u;
+  const int nIter = calcNIter();
   for (int it = 0; it < nIter; ++it) {
     bool valid;
     const int tIdx = tileAt(it, cw, valid);
