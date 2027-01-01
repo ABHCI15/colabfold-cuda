@@ -53,7 +53,7 @@
 #error "LF_TRIOUT80_F16_EXT must be in 0..3"
 #endif
 #ifndef LF_TRIOUT80_F16_EXT_ENV
-#define LF_TRIOUT80_F16_EXT_ENV (LF_TRIOUT80_F16_EXT != 0)
+#define LF_TRIOUT80_F16_EXT_ENV 0
 #endif
 #if LF_TRIOUT80_F16_EXT_ENV != 0 && LF_TRIOUT80_F16_EXT_ENV != 1
 #error "LF_TRIOUT80_F16_EXT_ENV must be 0 or 1"
@@ -1332,7 +1332,7 @@ inline int runtimeExtMask() {
     const char* v = std::getenv("LF_TRIOUT80_F16_EXT");
     if (!v || !*v) return (int)LF_TRIOUT80_F16_EXT;
     const int parsed = std::atoi(v);
-    return (parsed >= 0 && parsed <= 3) ? (parsed & (int)LF_TRIOUT80_F16_EXT) : (int)LF_TRIOUT80_F16_EXT;
+    return (parsed >= 0 && parsed <= 3) ? (parsed & (int)LF_TRIOUT80_F16_EXT) : 0;
   }();
   return mask;
 #else

@@ -1988,15 +1988,24 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
                 WARPS == 4 && (NCO == 16 || NCO == 32) &&
                 std::is_same_v<TP, __nv_bfloat16> && std::is_same_v<T2, half>) {
     if (tc && !rm.T && !wtIn && !ob && Wout && (K == C || useLive)) {
+      bool allowF16 = true;
 #if (LF_TRI_LIVE_PROD_SM89 || LF_MX8TRI_LIVE_SM12) && LF_TRIOUT80_F16_EXT
-      if ((((LF_TRIOUT80_F16_EXT & 1) && LF_TRI_LIVE_PROD_SM89 && ccOf() == 89) ||
+      const bool needShortFill =
+          (((LF_TRIOUT80_F16_EXT & 1) && LF_TRI_LIVE_PROD_SM89 && ccOf() == 89) ||
            ((LF_TRIOUT80_F16_EXT & 2) && LF_MX8TRI_LIVE_SM12 && (ccOf() == 120 || ccOf() == 121))) &&
-          prodLim >= 0 && prodLim < K && triout80::eligibleF16Ext(ccOf(), C, K)) {
-        toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, prodLim, K);
-        zeroedShort = true;
+          prodLim >= 0 && prodLim < K;
+      if (needShortFill) {
+        if (triout80::eligibleF16Ext(ccOf(), C, K)) {
+          toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, prodLim, K);
+          zeroedShort = true;
+        } else {
+          // Keep the probe decision for this call: a retryable cold query inside
+          // runF16 must not launch the full-width kernel on unfilled short planes.
+          allowF16 = false;
+        }
       }
 #endif
-      if (triout80::runF16<C>(prod, sc, of, Wout, t2, pair, L, Lp, rm, K, prodLim)) return;
+      if (allowF16 && triout80::runF16<C>(prod, sc, of, Wout, t2, pair, L, Lp, rm, K, prodLim)) return;
     }
   }
 #endif
