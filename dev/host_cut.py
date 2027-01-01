@@ -16,11 +16,14 @@ from multiprocessing import Pool
 PORTS = ('af3', 'ef2', 'af2', 'bioemu2', 'rfd4p', 'plm', 'msap', 'mfold')
 SHORT = 40
 
-_DEFINE = re.compile(r'#[ \t]*define[ \t]+(\w+)(?:\([^)]*\))?[ \t]+((?:[^\n\\]|\\\n|\\.)*)')
+_DEFINE = re.compile(r'#[ \t]*define[ \t]+(\w+)(?:\([^)]*\))?[ \t]+((?:[^\n\\]|\\\r?\n|\\[^\n]?)*)')
 _WORD = re.compile(r'\w+')
-_COMMENTS = re.compile(r'//[^\n]*|/\*.*?\*/', re.S)
-_HEAD_COND = re.compile(r'^[ \t]*#[ \t]*(?:if|ifdef|ifndef|elif|else|endif)\b(?:[^\n\\]|\\\n|\\.)*$', re.M)
-_GHEAD_DIR = re.compile(r'^[ \t]*#(?:[^\n\\]|\\.)*$', re.M)
+_COMMENTS = re.compile(r'//(?:[^\n\\]|\\\r?\n|\\[^\n]?)*|/\*.*?\*/', re.S)
+_HEAD_COND = re.compile(r'^[ \t]*#[ \t]*(?:if|ifdef|ifndef|elif|else|endif)\b(?:[^\n\\]|\\\r?\n|\\[^\n]?)*$', re.M)
+_GHEAD_DIR = re.compile(r'^[ \t]*#(?:[^\n\\]|\\\r?\n|\\[^\n]?)*$', re.M)
+_DIR_SCAN_RE = re.compile(r'[/"\'#]')
+_COMMENT_LIT_RE = re.compile(r'[/"\']')
+_HEX_DIGITS = frozenset('0123456789abcdefABCDEF')
 _CLOSE_RE = {
     ('{', '}'): re.compile(r'[/"\'#(){}]'),
     ('(', ')'): re.compile(r'[/"\'#()]'),
@@ -82,13 +85,43 @@ def _is_raw_string_prefix(t, i):
     return False
 
 
+def _line_continued(t, nl):
+    """Whether the physical line ending at newline index `nl` ends with a backslash (LF or CRLF)."""
+    k = nl - 1
+    if k >= 0 and t[k] == '\r':
+        k -= 1
+    return k >= 0 and t[k] == '\\'
+
+
+def _is_digit_sep(t, i):
+    """Whether a single quote at `i` is a C++14 numeric digit separator rather than a char literal."""
+    if not (i and i + 2 < len(t) and t[i - 1] in _HEX_DIGITS and t[i + 1] in _HEX_DIGITS and t[i + 2] != "'"):
+        return False
+    k = i - 1
+    while k >= 0 and (t[k].isalnum() or t[k] in "_'"):
+        k -= 1
+    if k >= 0 and t[k] == '.':
+        k -= 1
+        while k >= 0 and (t[k].isalnum() or t[k] in "_'"):
+            k -= 1
+        start = k + 1
+        return t[start].isdigit() or (t[start] == '.' and start + 1 < len(t) and t[start + 1].isdigit())
+    return t[k + 1].isdigit()
+
+
 def skip(t, i):
     """The end of the comment, string, character or directive that starts at i, or 0."""
     c = t[i]
     if c == '/':
         if t.startswith('//', i):
-            j = t.find('\n', i)
-            return len(t) if j < 0 else j
+            j = i + 2
+            while True:
+                j = t.find('\n', j)
+                if j < 0:
+                    return len(t)
+                if not _line_continued(t, j):
+                    return j
+                j += 1
         if t.startswith('/*', i):
             j = t.find('*/', i + 2)
             return len(t) if j < 0 else j + 2
@@ -100,11 +133,14 @@ def skip(t, i):
             j = t.find(')' + tag + '"', m.end())
             return len(t) if j < 0 else j + len(tag) + 2
     if c == '"' or c == "'":
-        if c == "'" and i and i + 2 < len(t) and t[i - 1].isalnum() and t[i + 1].isalnum() and t[i + 2] != "'":
+        if c == "'" and _is_digit_sep(t, i):
             return i + 1                       # 1'000'000
         j = i + 1
         while j < len(t) and t[j] != c:
-            j += 2 if t[j] == '\\' else 1
+            if t[j] == '\\':
+                j += 3 if j + 2 < len(t) and t[j + 1] == '\r' and t[j + 2] == '\n' else 2
+            else:
+                j += 1
         return min(j + 1, len(t))
     if c == '#' and not t[t.rfind('\n', 0, i) + 1:i].strip():
         j = i
@@ -112,7 +148,7 @@ def skip(t, i):
             j = t.find('\n', j)
             if j < 0:
                 return len(t)
-            if t[j - 1] != '\\':
+            if not _line_continued(t, j):
                 return j
             j += 1
     return 0
@@ -188,41 +224,101 @@ def host_function(head, device):
             and not re.search(r'::\s*~?\w+\s*$', head[:p]))
 
 
+def _has_unclosed_block_comment(s):
+    """Whether a directive slice `s` opens a `/*` comment that stays open past its end."""
+    i, n = 0, len(s)
+    search = _COMMENT_LIT_RE.search
+    while i < n:
+        m = search(s, i)
+        if m is None:
+            return False
+        i = m.start()
+        if s.startswith('/*', i):
+            end = s.find('*/', i + 2)
+            if end < 0:
+                return True
+            i = end + 2
+            continue
+        j = skip(s, i)
+        i = j if j else i + 1
+    return False
+
+
+def _scan_directives(body, start=0):
+    """Scan real preprocessor directives in `body[start:]`, ignoring comments and literals."""
+    directives = []
+    i, n = start, len(body)
+    search = _DIR_SCAN_RE.search
+    while i < n:
+        m = search(body, i)
+        if m is None:
+            break
+        i = m.start()
+        j = skip(body, i)
+        if j:
+            if body[i] == '#':
+                dtext = body[i:j]
+                if _has_unclosed_block_comment(dtext[1:]):
+                    return None
+                km = re.match(r'#[ \t]*(\w+)', dtext)
+                directives.append((i, j, km[1] if km else ''))
+            i = j
+            continue
+        if body[i] == '#':
+            return None
+        i += 1
+    return directives
+
+
 def declaration(body):
     """What stands for a body: `;` on as many lines, with the macros it defines (code after it may read them)."""
-    # A header included inside a body may define a macro for later
-    # kernels. Leave the whole function alone instead of moving the include.
-    if re.search(r'^[ \t]*#[ \t]*include\b', body, re.M):
-        return None
-    # The directive copier below scans whole physical lines. A raw
-    # literal may hold e.g. a line starting with "#define". Keep the
+    # A raw literal may hold e.g. a line starting with "#define". Keep the
     # function intact rather than promote that text to a real macro.
     if 'R"' in body and re.search(r'^[ \t]*#', body, re.M) and re.search(r'(?<!\w)(?:u8|L|u|U)?R"', body):
         return None
     lines = body.split('\n')
-    two = re.match(r'\{[ \t]*(//[^\n]*)?\n([ \t]*#[ \t]*else[^\n]*\n)([^{}]*)\{([ \t]*(//[^\n]*)?\n[ \t]*#[ \t]*endif[^\n]*\n)', body)
+    two = re.match(r'\{[ \t]*(//[^\n]*)?\r?\n([ \t]*#[ \t]*else[^\n]*\n)([^{}]*)\{([ \t]*(//[^\n]*)?\r?\n[ \t]*#[ \t]*endif[^\n]*\n)', body)
     if two:                                    # one body under the two heads of an #if
-        if re.search(r'^[ \t]*#[ \t]*(?:define|undef)\b', body, re.M):
+        head_dirs = _scan_directives(two[3])
+        directives = _scan_directives(body, two.end())
+        if head_dirs is None or directives is None:
             return None
-        if sum(w.startswith('if') - (w == 'endif') for w in re.findall(r'^[ \t]*#[ \t]*(\w+)', body[two.end():], re.M)):
+        if any(kw in ('include', 'define', 'undef') for _, _, kw in head_dirs):
+            return None
+        depth = 0
+        for _, _, kw in directives:
+            if kw in ('include', 'define', 'undef'):
+                return None
+            depth += kw.startswith('if') - (kw == 'endif')
+            if depth < 0:
+                return None
+        if depth:
             return None
         r = ';\n' + two[2] + two[3] + ';' + two[4]
         return r + '\n' * (len(lines) - 1 - r.count('\n'))
+    directives = _scan_directives(body)
+    if directives is None:
+        return None
     depth, whole = 0, True
-    for m in re.finditer(r'^[ \t]*#[ \t]*(\w+)', body, re.M):
-        depth += m[1].startswith('if') - (m[1] == 'endif')
+    for _, _, kw in directives:
+        # A header included inside a body may define a macro for later
+        # kernels. Leave the whole function alone instead of moving the include.
+        if kw == 'include':
+            return None
+        depth += kw.startswith('if') - (kw == 'endif')
         if depth < 0:
             return None
-        whole = whole and m[1] not in ('define', 'undef')
+        whole = whole and kw not in ('define', 'undef')
     if depth:
         return None
     if whole:
         return ';' + '\n' * (len(lines) - 1)
-    kept, more = [';'], False
-    for l in lines[1:]:
-        directive = more or re.match(r'[ \t]*#(?![ \t]*include)', l) is not None
-        more = directive and l.endswith('\\')
-        kept.append(l if directive else '')
+    keep_lines = set()
+    for ds, de, _ in directives:
+        l0 = body.count('\n', 0, ds)
+        l1 = body.count('\n', 0, de)
+        keep_lines.update(range(l0, l1 + 1))
+    kept = [';'] + [l if idx in keep_lines else '' for idx, l in enumerate(lines[1:], 1)]
     return '\n'.join(kept)
 
 
