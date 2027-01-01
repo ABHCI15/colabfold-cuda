@@ -5739,6 +5739,8 @@ inline double distogramChange(Trunk& t, int pass) {
   CK(cudaMemcpyAsync(&sum, acc, sizeof(double), cudaMemcpyDeviceToHost, STREAM));
   CK(cudaMemcpyAsync(&badPairs, nonFinite, sizeof(unsigned long long), cudaMemcpyDeviceToHost, STREAM));
   CK(cudaStreamSynchronize(STREAM));
+  // A bad pair invalidates this comparison silently. Two later finite changes
+  // below tolerance can still stop recycling. Inspect badPairs when diagnosing this.
   if (badPairs != 0ull || !std::isfinite(sum) || sum < 0.0) return INFINITY;
   if (pass == 0) return -1.0;
   const double rms = std::sqrt(sum / (double)pairs);
