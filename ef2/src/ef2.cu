@@ -934,9 +934,10 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     if (!warm && !writeFailed && out != "/dev/null") {
       const std::vector<float> zero(A, 0.f);
       try {
+        const Ef2PdbTemplate pdbCache = !cifPath(native(out)) ? loadEf2PdbTemplate(o.dir + "/pdb.template") : Ef2PdbTemplate{};
         if (NSAMP > 1) for (int k = 0; k < NSAMP; ++k)
-          writeStructure(o.dir, native(sampleOut(k)), k ? moreCoords[k - 1] : coords, zero, outFt);
-        writeStructure(o.dir, native(out), coords, zero, outFt);
+          writeStructure(o.dir, native(sampleOut(k)), k ? moreCoords[k - 1] : coords, zero, outFt, &pdbCache);
+        writeStructure(o.dir, native(out), coords, zero, outFt, &pdbCache);
       } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); writeFailed = true; }
     }
   } else {
@@ -991,6 +992,11 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   std::vector<std::string> contactText;
   const bool detail = opts.confidenceMode != lf::ConfidenceMode::Summary;
   if (opts.confidenceMode == lf::ConfidenceMode::Full && !warm && !contacts.empty() && mg::RANK == 0) contactText = matrixText2(contacts.data(), T);
+  Ef2PdbTemplate pdbCache;
+  if (!warm && !external && mg::RANK == 0 && out != "/dev/null" && !cifPath(native(out))) {
+    std::string preloadErr;
+    tryLoadEf2PdbTemplate(o.dir + "/pdb.template", pdbCache, preloadErr);
+  }
   int best = 0;
   // (a sample's files are formatted and written on a thread while the next one is scored: 42 ms each at 1,000 tokens)
   std::shared_ptr<Confidence> bestConf; std::future<void> writing;
@@ -1018,7 +1024,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
         struct FailMode { bool prev; FailMode(bool v) : prev(lfdone::failThrows) { lfdone::failThrows = v; } ~FailMode() { lfdone::failThrows = prev; } } fm(failThrows);
         chainNames() = names;                  // (a thread's own)
         std::vector<float> bk(A); for (int a = 0; a < A; ++a) bk[a] = 100.f * held->plddtAtom[a];
-        writeStructure(o.dir, native(sampleOut(k)), k ? moreCoords[k - 1] : coords, bk, outFt);
+        writeStructure(o.dir, native(sampleOut(k)), k ? moreCoords[k - 1] : coords, bk, outFt, &pdbCache);
         writeConfidences(native(sampleOut(k)), T, *held, contactText, outFt, "", detail);
       });
     }
@@ -1064,7 +1070,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   say("\n");
   try {
     if (!warm && out != "/dev/null") {
-      writeStructure(o.dir, native(out), coords, bf, outFt);
+      writeStructure(o.dir, native(out), coords, bf, outFt, &pdbCache);
       writeConfidences(native(out), T, conf, contactText, outFt, NSAMP > 1 ? native(sampleOut(best)) : "", detail);
     }
   } catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
