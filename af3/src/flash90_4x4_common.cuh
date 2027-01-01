@@ -4,7 +4,7 @@
 #define LF_FL16_4X4_TH 7.f
 #endif
 #ifndef LF_FL16_4X4_UNIFIED
-#define LF_FL16_4X4_UNIFIED 0
+#define LF_FL16_4X4_UNIFIED 1
 #endif
 #include "vsmooth_wide.h"
 // Separate translation unit for Hopper 4-row x 4-query (4x4) PV_HACC triangle attention kernels.
