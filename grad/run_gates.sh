@@ -754,6 +754,7 @@ run grad/test-rfd4ae-f64
 # Both spellings: grad/test_of3_msa_step.cpp is a host test too and the *_test.cpp glob alone never saw it.
 HT=$(mktemp -d) || exit 1
 host_tests=()
+declare -A split_test=()
 seen_host=" "
 for f in grad/*_test.cpp grad/test_*.cpp; do
   [[ -f $f ]] || continue
@@ -770,11 +771,37 @@ for f in grad/*_test.cpp grad/test_*.cpp; do
   host_tests+=("$b")
   wait_for_build_slot
   ( g++ -std=c++17 -pthread "${host_flags[@]}" -I. -Igrad "$f" -o "$HT/$b" > "$HT/$b.log" 2>&1 && : > "$HT/$b.ok" ) &
+  # The ordinary host test includes the entire header. When the driver uses
+  # a host object, build the same check with just its declarations as well.
+  objects=()
+  case "$b" in
+    pxloss_host_tu_parity_test) add_grad_host PX_LOSS pxloss ;;
+    boltz2sym_host_tu_parity_test) add_grad_host B2_SYM boltz2sym ;;
+    boltz2contact_host_tu_parity_test) add_grad_host B2_CONTACT boltz2contact ;;
+  esac
+  if [[ ${objects[0]+x} ]]; then
+    split_test[$b]=1
+    wait_for_build_slot
+    ( g++ -std=c++17 -pthread "${host_flags[@]}" -I. -Igrad "$f" "${objects[@]}" -o "$HT/$b.split" \
+        > "$HT/$b.split.log" 2>&1 && : > "$HT/$b.split.ok" ) &
+  fi
 done
 wait
 # Report in source order and run each gate on its own, as before.
 for b in "${host_tests[@]}"; do
-  if [ -f "$HT/$b.ok" ]; then
+  if [[ ${split_test[$b]+x} && -f "$HT/$b.ok" ]]; then
+    run "$HT/$b" --dump-out "$HT/$b.words"
+    if [[ ! -f "$HT/$b.split.ok" ]]; then
+      cat "$HT/$b.split.log" >&2
+      echo "  (in $b.split)" >&2
+      fail=1
+    elif [[ ! -s "$HT/$b.words" ]]; then
+      echo "  (no reference words from $b)" >&2
+      fail=1
+    else
+      run "$HT/$b.split" --compare-out "$HT/$b.words"
+    fi
+  elif [ -f "$HT/$b.ok" ]; then
     run "$HT/$b"
   else
     cat "$HT/$b.log" >&2
