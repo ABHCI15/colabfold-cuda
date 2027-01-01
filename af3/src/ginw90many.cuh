@@ -1888,12 +1888,14 @@ void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStrea
           dispatchPackV(p, [&](auto tag) {
             constexpr bool VBIAS = decltype(tag)::value;
             if constexpr (ginmoments::at(CC)) {
+#if LF_GIN_MOMENTS_DEBUG
               if (p.statsIn && p.vcnt) {
                 static LF_TLS bool av = false;
                 lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, false, true, VBIAS, false, false, true>), av, (size_t)LW::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK,VERIFY,W40K>");
                 ginw90ManyK<CC, 3, true, true, false, true, VBIAS, false, false, true><<<grid, LW::NTH, LW::SMEM, stream>>>(p);
                 return;
               }
+#endif
               if (p.statsIn) {
                 static LF_TLS bool as = false;
                 lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, true, false, VBIAS, false, false, true>), as, (size_t)LW::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK,STATSIN,W40K>");
@@ -1915,12 +1917,14 @@ void launchE4_ManyTU(int C, unsigned grid, bool pack, const Params& p, cudaStrea
         // The moment reader, at the widths whose producer publishes them. The VERIFY arm takes
         // precedence and keeps STATSIN false, so its output is the stock output.
         if constexpr (ginmoments::at(CC)) {
+#if LF_GIN_MOMENTS_DEBUG
           if (p.statsIn && p.vcnt) {
             static LF_TLS bool av = false;
             lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, false, true, VBIAS>), av, (size_t)LP::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK,VERIFY>");
             ginw90ManyK<CC, 3, true, true, false, true, VBIAS><<<grid, LP::NTH, LP::SMEM, stream>>>(p);
             return;
           }
+#endif
           if (p.statsIn) {
             static LF_TLS bool as = false;
             lf_tu::setSmemOnce((ginw90ManyK<CC, 3, true, true, true, false, VBIAS>), as, (size_t)LP::SMEM, "ginw90::ginw90ManyK<C,3,1,PACK,STATSIN>");
