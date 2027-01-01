@@ -7192,11 +7192,12 @@ inline bool modelAllowed(const std::string& m) {
   if (m == "rosettafold3") return (on & 16) != 0;
   return (on & 32) != 0;
 }
-inline bool active(int modeReq) {
+inline bool active(int modeReq, bool lowDown = false) {
 #if defined(LF_FL90)
   if (fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD) return false;
 #endif
-  if (!MODEL_ON || ccOf() != 89 || !fp8Tensor() || proc().noFp8 || proc().f32 || DENOISER16 || SCRATCH_DIRECT) return false;
+  const bool precisionOK = !DENOISER16 || (LF_DIFF_LOW16_KEEP_DOWN_I8 && lowDown);
+  if (!MODEL_ON || ccOf() != 89 || !fp8Tensor() || proc().noFp8 || proc().f32 || !precisionOK || SCRATCH_DIRECT) return false;
   // Mode 1 requires --approx; mode 2 is an explicit compile-time A/B knob that runs without --approx.
   if (modeReq == 1 && !lfmath::allowApprox()) return false;
   if (modeReq < 1) return false;
@@ -7458,20 +7459,23 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   const diffi8::AdaShape i8Shape{tc.nblocks, perSuper, C, Wd, I, prows,
       SCRATCH_DIRECT && !noResidual && C == 768 && diffE8Lt()};
 #if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
-  const bool useRht64 = std::is_same_v<T, half> && !tok && !shardedQ && krows >= 2500 && (C & 127) == 0 && (Wd & 127) == 0 && (I & 127) == 0 &&
-                        diff_rht64::active(LF_DIFF_I8_RHT64);
+  const bool useRht64G = std::is_same_v<T, half> && !tok && !shardedQ && krows >= 2500 && (C & 127) == 0 && (Wd & 127) == 0 && (I & 127) == 0 &&
+                         diff_rht64::active(LF_DIFF_I8_RHT64, lowDown);
+  const bool useRht64 = useRht64G && !lowDown;
+  const bool useRht64Down = useRht64G && lowDown;
   // X feeds QKV (C) and output (Wd), T feeds up (C) and down (I). Only the shared slot needs all three widths.
   const int rhtTWidth = std::max(C, I);
   const int rhtXWidth = std::max(noResidual ? C : rhtTWidth, Wd);
   const auto rhtScales = [prows](int width) {
     return prows * (LF_DIFF_I8_RHT64_KFULL ? 1 : (width >> 7)) + 16;
   };
-  int8_t* rhtX8  = useRht64 ? scratch<int8_t>("dt.rht.x8", prows * rhtXWidth) : nullptr;
-  float*  rhtXSc = useRht64 ? scratch<float>("dt.rht.xsc", rhtScales(rhtXWidth)) : nullptr;
-  int8_t* rhtT8  = (useRht64 && noResidual) ? scratch<int8_t>("dt.rht.t8", prows * rhtTWidth) : rhtX8;
-  float*  rhtTSc = (useRht64 && noResidual) ? scratch<float>("dt.rht.tsc", rhtScales(rhtTWidth)) : rhtXSc;
-  const bool useDiffI8G = !useRht64 && std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active(&i8Shape, lowDown);
+  int8_t* rhtX8  = useRht64G ? scratch<int8_t>("dt.rht.x8", prows * rhtXWidth) : nullptr;
+  float*  rhtXSc = useRht64G ? scratch<float>("dt.rht.xsc", rhtScales(rhtXWidth)) : nullptr;
+  int8_t* rhtT8  = (useRht64G && noResidual) ? scratch<int8_t>("dt.rht.t8", prows * rhtTWidth) : rhtX8;
+  float*  rhtTSc = (useRht64G && noResidual) ? scratch<float>("dt.rht.tsc", rhtScales(rhtTWidth)) : rhtXSc;
+  const bool useDiffI8G = !useRht64G && std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active(&i8Shape, lowDown);
 #else
+  [[maybe_unused]] constexpr bool useRht64Down = false;
   const bool useDiffI8G = std::is_same_v<T, half> && !tok && !shardedQ && krows >= 64 && diffi8::active(&i8Shape, lowDown);
 #endif
   const bool useDiffI8 = useDiffI8G && !lowDown;
@@ -7529,7 +7533,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         const std::string Bb = Tn + ".superBlocks." + std::to_string(bb / perSuper) + ".blocks." + std::to_string(bb % perSuper);
         if (useDiff16Ga) {
           specs.push_back({ Wh(Bb + ".Transition2"), Wd, C, 0, C, gaBn, useDiff16GaW8, false, 0 });
-          if (bb + 1 < tc.nblocks)
+          if (bb + 1 < tc.nblocks && !useDiffI8G && !useRht64Down)
             specs.push_back({ Wh(Bb + ".ffwTransition2"), I, C, 0, C, gaBn, useDiff16GaW8, false, 0 });
         }
         if (useDiff16Qkv) {
@@ -7867,6 +7871,10 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (qkvHyb) { ADALN_DUAL8 = x8; ADALN_DUALSC = xSc; ADALN_DUAL_DONE = false; }
 #if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
         if constexpr (std::is_same_v<T, half>) {
+          if (useRht64Down && grows && krows >= 64) {
+            (void)diff_rht64::prepareW(Wh(B + ".ffwTransition2"), I, C, 0, 0);
+            (void)diff_rht64::ensureSmem(!capturingNow());
+          }
           if (useRht64 && !blk16 && !qkv8 && !nr8 && !qkvHyb && !qkvOnly && grows && krows >= 64 && !(ADALN_E8 > 0.f)) {
             bool upNrR = false; std::string w1NrR = upGatedTransition1(B, C, I, upNrR);
             const int nrSwMode = upNrR ? (LF_DIFF_I8_RHT64_KFULL ? 2 : 0) : 1;
@@ -9187,7 +9195,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         const bool on = fp8Denoiser();
         if (
 #if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
-            !useRht64 &&
+            !useRht64G &&
 #endif
             (on || diffE8Lt()) && !tok && I == 1536 && krows >= 64) {      // (the padded rows past krows: bytes nobody reads the products of)
           const bool zy8 = dgemm90::zy8Takes((int)grows, I, C, proj);
@@ -9245,7 +9253,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #endif
         if constexpr (std::is_same_v<T, half>) {
 #if LF_DIFF_I8_RHT64 && defined(LF_AF3_MAIN_TU)
-          if (!dDone && useRht64 && !blk16 &&
+          if (!dDone && !up8 && (useRht64Down || (useRht64 && !blk16)) &&
               diff_rht64::runLinear(at(gated, I), rhtT8, rhtTSc, false, Wh(B + ".ffwTransition2"), at(proj, C), krows, I, C, 1.f)) dDone = true;
 #endif
           if (!dDone && wDownI8) {
