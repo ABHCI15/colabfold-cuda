@@ -167,13 +167,33 @@ inline bool ampereEligible(const AmpereGate& g) noexcept {
 
 // Exact Seer16 mean-buffer layout matching flash90.cuh::prepareSeer16().
 inline constexpr size_t seer16Elems(int n) noexcept {
-  return (n > 0) ? (size_t)n * (((size_t)n + 63u) / 64u) * 128u : 0u;
+  if (n <= 0) return 0u;
+  constexpr size_t kMax = ~(size_t)0;
+  const size_t nu = (size_t)n;
+  if (nu > kMax - 63u) return 0u;
+  const size_t tiles = (nu + 63u) / 64u;
+  if (nu > kMax / tiles) return 0u;
+  const size_t nt = nu * tiles;
+  if (nt > kMax / 128u) return 0u;
+  return nt * 128u;
 }
 
 inline constexpr size_t seer16Bytes(int n, size_t selectorHeads, size_t maxTiles16, size_t spBuf64Bytes) noexcept {
+  if (n <= 0) return 0u;
+  constexpr size_t kMax = ~(size_t)0;
   const size_t elems = seer16Elems(n);
-  const size_t scores = selectorHeads * maxTiles16 * maxTiles16;
-  return 2u * elems * 2u + scores * sizeof(float) + spBuf64Bytes;
+  if (elems == 0u || elems > kMax / 4u) return 0u;
+  const size_t meanBytes = elems * 4u;
+  if (maxTiles16 != 0u && selectorHeads > kMax / maxTiles16) return 0u;
+  const size_t headTiles = selectorHeads * maxTiles16;
+  if (maxTiles16 != 0u && headTiles > kMax / maxTiles16) return 0u;
+  const size_t scores = headTiles * maxTiles16;
+  if (scores > kMax / sizeof(float)) return 0u;
+  const size_t scoreBytes = scores * sizeof(float);
+  if (scoreBytes > kMax - meanBytes) return 0u;
+  const size_t prefixBytes = meanBytes + scoreBytes;
+  if (spBuf64Bytes > kMax - prefixBytes) return 0u;
+  return prefixBytes + spBuf64Bytes;
 }
 
 // Pin every 64-token tile touched by a chain that lacks a whole unmixed 64-token tile
