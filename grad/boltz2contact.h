@@ -23,13 +23,14 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstdint>
-#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <random>
 #include <stdexcept>
 #include <vector>
+#if !(defined(LF_GRAD_B2_CONTACT_HOST) && LF_GRAD_B2_CONTACT_HOST && !defined(LF_GRAD_B2_CONTACT_HOST_IMPL))
+#include <cstdint>
+#include <cstdlib>
 #if (defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__) || defined(__AVX2__) || defined(__AVX512F__)) && !defined(__CUDACC__)
 #include <immintrin.h>
 #elif defined(__ARM_NEON) && defined(__aarch64__) && !defined(__CUDACC__)
@@ -37,6 +38,7 @@
 #endif
 #if defined(_MSC_VER) && !defined(__CUDACC__)
 #include <intrin.h>
+#endif
 #endif
 
 namespace b2contact {
@@ -47,35 +49,6 @@ enum { PROTEIN = 0, DNA = 1, RNA = 2, NONPOLYMER = 3 };   // const.chain_type_id
 // a token as the featuriser reads it: chain, residue index, molecule type, resolved (its centre atom present), and its
 // PRESENT atoms' coordinates in float32 (Boltz's atoms["coords"][is_present])
 struct Token { int asym, res, mol; bool resolved; std::vector<std::array<float, 3>> atoms; };
-
-// the trainer's layout (as boltz2crop.h's entry): [n] chain, residue index and molecule type, each token's centre slot
-// (-1 none) and its existing slots, the truth [n*dense*3] and its resolved mask by slot
-inline std::vector<Token> tokens(int n, int dense, const int* asym, const int* res, const int* mol, const std::vector<int>& center,
-                                 const std::vector<char>& exists, const std::vector<double>& xt, const std::vector<double>& gm) {
-  if (n < 0 || dense < 0) throw std::invalid_argument("b2contact::tokens: negative n or dense");
-  const size_t total = (size_t)n * (size_t)dense;
-  if (n > 0 && (!asym || !res || !mol)) throw std::invalid_argument("b2contact::tokens: null token metadata");
-  if (center.size() < (size_t)n || exists.size() < total || gm.size() < total || xt.size() < total * 3)
-    throw std::invalid_argument("b2contact::tokens: truncated input buffers");
-  std::vector<Token> T(n);
-  for (int t = 0; t < n; ++t) {
-    Token& k = T[t];
-    k.asym = asym[t]; k.res = res[t]; k.mol = mol[t];
-    if (center[t] >= (int)gm.size()) throw std::out_of_range("b2contact::tokens: center index out of range");
-    k.resolved = center[t] >= 0 && gm[center[t]] > 0;
-    const size_t base = (size_t)t * (size_t)dense;
-    int cnt = 0;
-    for (int s = 0; s < dense; ++s) cnt += (exists[base + (size_t)s] && gm[base + (size_t)s] > 0) ? 1 : 0;
-    if (cnt > 0) {
-      k.atoms.reserve((size_t)cnt);
-      for (int s = 0; s < dense; ++s) {
-        const size_t i = base + (size_t)s;
-        if (exists[i] && gm[i] > 0) k.atoms.push_back({(float)xt[i * 3], (float)xt[i * 3 + 1], (float)xt[i * 3 + 2]});
-      }
-    }
-  }
-  return T;
-}
 
 struct Options {
   double pocketProp = 0.15, contactProp = 0.15, cutoffMin = 4.0, cutoffMax = 20.0, geometricP = 0.3;
@@ -152,6 +125,51 @@ inline std::vector<std::array<float, 3>> chainAtoms(const std::vector<Token>& T,
   std::vector<std::array<float, 3>> x;
   for (const auto& t : T) if (t.asym == asym) x.insert(x.end(), t.atoms.begin(), t.atoms.end());
   return x;
+}
+
+// With a host object, only that translation unit sees the ISA-specific
+// implementation. Keep the header-only path for standalone callers.
+#if defined(LF_GRAD_B2_CONTACT_HOST) && LF_GRAD_B2_CONTACT_HOST && !defined(LF_GRAD_B2_CONTACT_HOST_IMPL)
+namespace detail {
+const char* simdTier() noexcept;
+}  // namespace detail
+std::vector<Token> tokens(int n, int dense, const int* asym, const int* res, const int* mol, const std::vector<int>& center,
+                          const std::vector<char>& exists, const std::vector<double>& xt, const std::vector<double>& gm);
+Conditioning sample(const std::vector<Token>& T, const Options& o, const Rng& r);
+#else
+#ifdef LF_GRAD_B2_CONTACT_HOST_IMPL
+#define B2CONTACT_API
+#else
+#define B2CONTACT_API inline
+#endif
+
+// the trainer's layout (as boltz2crop.h's entry): [n] chain, residue index and molecule type, each token's centre slot
+// (-1 none) and its existing slots, the truth [n*dense*3] and its resolved mask by slot
+B2CONTACT_API std::vector<Token> tokens(int n, int dense, const int* asym, const int* res, const int* mol, const std::vector<int>& center,
+                                        const std::vector<char>& exists, const std::vector<double>& xt, const std::vector<double>& gm) {
+  if (n < 0 || dense < 0) throw std::invalid_argument("b2contact::tokens: negative n or dense");
+  const size_t total = (size_t)n * (size_t)dense;
+  if (n > 0 && (!asym || !res || !mol)) throw std::invalid_argument("b2contact::tokens: null token metadata");
+  if (center.size() < (size_t)n || exists.size() < total || gm.size() < total || xt.size() < total * 3)
+    throw std::invalid_argument("b2contact::tokens: truncated input buffers");
+  std::vector<Token> T(n);
+  for (int t = 0; t < n; ++t) {
+    Token& k = T[t];
+    k.asym = asym[t]; k.res = res[t]; k.mol = mol[t];
+    if (center[t] >= (int)gm.size()) throw std::out_of_range("b2contact::tokens: center index out of range");
+    k.resolved = center[t] >= 0 && gm[center[t]] > 0;
+    const size_t base = (size_t)t * (size_t)dense;
+    int cnt = 0;
+    for (int s = 0; s < dense; ++s) cnt += (exists[base + (size_t)s] && gm[base + (size_t)s] > 0) ? 1 : 0;
+    if (cnt > 0) {
+      k.atoms.reserve((size_t)cnt);
+      for (int s = 0; s < dense; ++s) {
+        const size_t i = base + (size_t)s;
+        if (exists[i] && gm[i] > 0) k.atoms.push_back({(float)xt[i * 3], (float)xt[i * 3 + 1], (float)xt[i * 3 + 2]});
+      }
+    }
+  }
+  return T;
 }
 
 namespace detail {
@@ -367,6 +385,19 @@ static inline bool within32FiniteSoAAvx2(const float* __restrict__ pax, const fl
 #else
 #define B2C_X86_RUNTIME_SIMD 0
 #endif
+
+B2CONTACT_API const char* simdTier() noexcept {
+#if B2C_X86_RUNTIME_SIMD
+  const int lvl = b2cSimdLevel();
+  return lvl >= 2 ? "AVX-512F" : (lvl == 1 ? "AVX2" : "scalar");
+#elif defined(__AVX512F__) && !defined(__CUDACC__)
+  return "AVX-512F";
+#elif defined(__AVX2__) && !defined(__CUDACC__)
+  return "AVX2";
+#else
+  return "scalar";
+#endif
+}
 
 // SIMD + flat padded-SoA exact atom-pair check for float32 distance < cutoff (all atoms finite, non-empty).
 // padB is a multiple of 8 (padded with repeats of token B's last finite atom -> zero scalar tail, 0-ULP identical!).
@@ -1378,7 +1409,7 @@ struct SampleAccel {
 }  // namespace detail
 
 // The conditioning for one (cropped) example. Throws where Boltz raises.
-inline Conditioning sample(const std::vector<Token>& T, const Options& o, const Rng& r) {
+B2CONTACT_API Conditioning sample(const std::vector<Token>& T, const Options& o, const Rng& r) {
   if (!std::isfinite(o.pocketProp) || o.pocketProp < 0.0 || o.pocketProp > 1.0)
     throw std::invalid_argument("b2contact::sample: pocketProp must be in [0, 1]");
   if (!std::isfinite(o.contactProp) || o.contactProp < 0.0 || o.contactProp >= 1.0)
@@ -1857,5 +1888,8 @@ inline Conditioning sample(const std::vector<Token>& T, const Options& o, const 
   }
   return C;
 }
+
+#undef B2CONTACT_API
+#endif
 
 }  // namespace b2contact
