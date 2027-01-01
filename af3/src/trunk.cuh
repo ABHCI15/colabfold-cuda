@@ -6400,7 +6400,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     if (k == 0 && blocks_ >= 2 && (ccOf() == 120 || ccOf() == 121) && M.flag("trunk.dialect.parallelPairformer") &&
         t.C == 256 && PAIR16 && fp8Tensor() && !sharded(t) && !TIGHT_STACK && !shortPair(pairs, t.C) &&
         t.n >= FUSED_WIDE_MIN_TOKENS && fitsSmem(wideTriFitsSmem(t.C)) &&
-        fitsSmem(triangleOutSmem<256, 4, __nv_bfloat16, 16, __nv_bfloat16>())) {
+        fitsSmem(triangleOutSmem<256, 4, __nv_bfloat16, 16, __nv_bfloat16>()) && chaiPingSm12Ready()) {
       const int n = t.n;
       constexpr int C = 256;
       float* src = t.pair;

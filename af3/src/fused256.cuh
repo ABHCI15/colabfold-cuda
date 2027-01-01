@@ -2094,7 +2094,7 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
         const float* addSrc = nullptr;
 #if LF_CHAI_PING_SM12 && defined(LF_AF3_MAIN_TU)
         if constexpr (C == 256 && std::is_same_v<T2, half>) {
-          if (TRI_RESIDUAL_FROM_SM12 && (ccOf() == 120 || ccOf() == 121)) {
+          if (TRI_RESIDUAL_FROM_SM12 && (ccOf() == 120 || ccOf() == 121) && (ptx == 120 || ptx == 121)) {
             addSrc = TRI_RESIDUAL_FROM_SM12;
             TRI_RESIDUAL_FROM_SM12 = nullptr;
           }
@@ -2404,3 +2404,22 @@ inline bool gridInSets(const float* pair, const float* lnS, const float* lnO, co
 #undef GRID_IN_SETS
   return false;
 }
+
+#if LF_CHAI_PING_SM12 && LF_TRIOUT_VST12 && !LF_REG_STAGES && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !(LF_TRIOUT80_F16_EXT & 2)
+inline bool chaiPingSm12Ready() {
+  static LF_TLS int state = -1;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { state = -1; TRI_RESIDUAL_FROM_SM12 = nullptr; });
+    hooked = true;
+  }
+  if (state < 0) {
+    if (capturingNow()) return false;
+    constexpr auto kern = triangleOutK<256, 4, __nv_bfloat16, 32, __nv_bfloat16, false, P16, 2, half, true, false>;
+    cudaFuncAttributes a{};
+    if (cudaFuncGetAttributes(&a, kern) != cudaSuccess) { (void)cudaGetLastError(); state = 0; }
+    else state = (a.ptxVersion == 120 || a.ptxVersion == 121) ? 1 : 0;
+  }
+  return state == 1;
+}
+#endif
