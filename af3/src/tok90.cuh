@@ -33,7 +33,7 @@ template <class F> inline void tokTail(int last, F&& f) {
   else                 f(std::integral_constant<int, 64>{});
 #endif
 }
-// Bytes for a bias come with --approx alone, whose kernels then take short sums throughout or, after an overflow, none.
+// Byte bias with short sums requires the V512 softmax. run2x2 uses wide sums if it is unavailable.
 inline void tokBiasE8Exact(int n) {
   fprintf(stderr, "tok90: an 8-bit bias met short P V sums without the 8-bit softmax at n=%d\n", n); lfExit(1);
 }
@@ -9722,12 +9722,14 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
 #endif
   const bool approxOn = tokApproxOn();
   const int maxHaccN = (LF_TOK_LONG_HACC && approxOn) ? 4096 : 1400;
+  // A byte bias can survive a V512 opt-out (e.g. sequence RoPE). Use the wide-sum retry path there.
+  const bool shortBiasOk = !TOK90_BIAS_E8 || (approxOn && TOK90_V512);
 #if defined(LF_TOK90_TU)
-  const bool usePvHacc = tokPvHaccEnv && n <= maxHaccN && TOK90_ALLOW_HACC;
+  const bool usePvHacc = tokPvHaccEnv && n <= maxHaccN && shortBiasOk && TOK90_ALLOW_HACC;
 #elif defined(LF_EF2_BUILD)
   const bool usePvHacc = false;
 #else
-  const bool usePvHacc = tokPvHaccEnv && n <= maxHaccN && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
+  const bool usePvHacc = tokPvHaccEnv && n <= maxHaccN && shortBiasOk && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD;
 #endif
 #if defined(LF_TOK90_TU) && !defined(LF_TOK90_SPLIT_VT8) && !defined(LF_TOK90_SPLIT_E8)
   if (tokVt8Takes(QT, rows, heads, sms, usePvHacc && approxOn)) {
