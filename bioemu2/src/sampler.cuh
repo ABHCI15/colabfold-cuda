@@ -19,6 +19,7 @@
 // (and their companions) after the step. Neither is implemented here; a null hook is the plain sampler.
 #pragma once
 #include "../../af3/src/kshard.h"
+#include <cfenv>
 #include <random>
 #include "denoise_call.cuh"
 #include "../../af3/src/rigid_part.cuh"
@@ -753,45 +754,135 @@ inline std::vector<std::vector<std::vector<float>>> propagate(const Denoiser& d,
   return frames;
 }
 
-// the records of pdb.template (bioemu2-featurise) with these coordinates
-inline void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x) {
+struct PdbTemplateSlot {
+  size_t offset;
+  int64_t atom;
+};
+
+struct PdbTemplate {
+  std::string text;
+  std::vector<PdbTemplateSlot> slots;
+  bool loaded = false;
+};
+
+inline bool pdbIndexField(const std::string& field, double& v) {
+  char* end = nullptr;
+  v = std::strtod(field.c_str(), &end);
+  if (end == field.c_str()) return false;
+  while (*end && std::isspace((unsigned char)*end)) ++end;
+  return !*end && std::isfinite(v) && std::fabs(v) <= 1e9;
+}
+
+inline PdbTemplate loadPdbTemplate(const std::string& templatePath) {
   std::ifstream in(templatePath);
   if (!in) lfFailJob("no " + templatePath + " (cpp/featurise/bioemu2-featurise writes it)");
-  FILE* f = openOut(out, "w");
-  fprintf(f, "REMARK   1 BioEmu2 (bioemu2-preview): no confidence head - the B-factor column is zero, not a pLDDT\n");
+  PdbTemplate t;
+  t.text = "REMARK   1 BioEmu2 (bioemu2-preview): no confidence head - the B-factor column is zero, not a pLDDT\n";
   std::string line;
   while (std::getline(in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
-      char* endHi = nullptr; char* endLo = nullptr;
-      const std::string hiStr = line.substr(30, 8), loStr = line.substr(38, 8);
-      const double hi = std::strtod(hiStr.c_str(), &endHi);
-      const double lo = std::strtod(loStr.c_str(), &endLo);
-      const bool noHi = endHi == hiStr.c_str(), noLo = endLo == loStr.c_str();
-      while (endHi && *endHi && std::isspace((unsigned char)*endHi)) ++endHi;
-      while (endLo && *endLo && std::isspace((unsigned char)*endLo)) ++endLo;
-      if (noHi || noLo || (endHi && *endHi) || (endLo && *endLo) ||
-          !std::isfinite(hi) || !std::isfinite(lo) || std::fabs(hi) > 1e9 || std::fabs(lo) > 1e9) {
-        fclose(f);
-        if (out != "/dev/null") std::remove(out.c_str());
+      double hi = 0, lo = 0;
+      if (!pdbIndexField(line.substr(30, 8), hi) || !pdbIndexField(line.substr(38, 8), lo))
         lfFailJob("BioEmu2: pdb.template has non-finite or out-of-range atom index");
-      }
       const int64_t atom = (int64_t)llround(hi) * 1000LL + (int64_t)llround(lo);
-      if (atom < 0 || (uint64_t)atom >= x.size() / 3) {
-        fclose(f);
-        if (out != "/dev/null") std::remove(out.c_str());
-        lfFailJob("BioEmu2: pdb.template references atom " + std::to_string(atom) + " outside [0, " + std::to_string(x.size() / 3) + ")");
-      }
-      char coords[64];
-      snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f", x[(size_t)atom * 3], x[(size_t)atom * 3 + 1], x[(size_t)atom * 3 + 2]);
-      line = line.substr(0, 30) + coords + line.substr(54);
+      t.slots.push_back({t.text.size() + 30, atom});
     }
-    fprintf(f, "%s\n", line.c_str());
+    t.text.append(line);
+    t.text.push_back('\n');
   }
-  if (in.bad()) {
-    fclose(f);
-    if (out != "/dev/null") std::remove(out.c_str());
-    lfFailJob("BioEmu2: error reading " + templatePath);
+  if (in.bad()) lfFailJob("BioEmu2: error reading " + templatePath);
+  t.loaded = true;
+  return t;
+}
+
+// Fast printf-exact fixed-width formatter (%8.3f): falls back to snprintf near half-way ties,
+// for non-finite values, or when the formatted width exceeds `width`.
+inline bool formatFixed3InPlace(char* dst, double v) noexcept {
+  if (!std::isfinite(v)) return false;
+  const bool neg = std::signbit(v);
+  const double a = std::fabs(v);
+  if (a >= 9999.0) return false;
+  const double scaled = a * 1000.0;
+  const double fl = std::floor(scaled);
+  const double rem = scaled - fl;
+  if (std::fabs(rem - 0.5) <= 1e-5) return false;
+  int64_t val = (int64_t)fl + (rem >= 0.5 ? 1 : 0);
+  char tmp[16];
+  int n = 0;
+  for (int d = 0; d < 3; ++d) {
+    tmp[n++] = (char)('0' + (val % 10));
+    val /= 10;
   }
+  tmp[n++] = '.';
+  do {
+    tmp[n++] = (char)('0' + (val % 10));
+    val /= 10;
+  } while (val > 0);
+  if (neg) tmp[n++] = '-';
+  if (n > 8) return false;
+  const int pad = 8 - n;
+  for (int i = 0; i < pad; ++i) dst[i] = ' ';
+  for (int i = 0; i < n; ++i) dst[pad + i] = tmp[n - 1 - i];
+  return true;
+}
+
+// the records of pdb.template (bioemu2-featurise) with these coordinates
+inline void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x,
+                     const PdbTemplate* cached = nullptr) {
+  PdbTemplate owned;
+  const PdbTemplate& tpl = (cached && cached->loaded) ? *cached : (owned = loadPdbTemplate(templatePath));
+  const uint64_t nAtoms = x.size() / 3;
+  const bool useFast = (std::fegetround() == FE_TONEAREST);
+  std::string body = tpl.text;
+  char* base = body.data();
+  size_t wideAt = tpl.slots.size();
+  for (size_t i = 0; i < tpl.slots.size(); ++i) {
+    const auto& s = tpl.slots[i];
+    if (s.atom < 0 || (uint64_t)s.atom >= nAtoms)
+      lfFailJob("BioEmu2: pdb.template references atom " + std::to_string(s.atom) + " outside [0, " + std::to_string(nAtoms) + ")");
+    const size_t idx = (size_t)s.atom * 3;
+    const double x0 = x[idx], x1 = x[idx + 1], x2 = x[idx + 2];
+    char* p = base + s.offset;
+    if (!useFast || !formatFixed3InPlace(p, x0) || !formatFixed3InPlace(p + 8, x1) || !formatFixed3InPlace(p + 16, x2)) {
+      char coords[256];
+      const int n = snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f", x0, x1, x2);
+      if (n < 0 || (size_t)n >= sizeof coords) lfFailJob("BioEmu2: PDB coordinate formatting failed");
+      if (n == 24) {
+        std::memcpy(p, coords, 24);
+      } else {
+        wideAt = i;
+        break;
+      }
+    }
+  }
+  if (wideAt < tpl.slots.size()) {
+    std::string wide;
+    wide.reserve(body.size() + 256);
+    size_t pos = tpl.slots[wideAt].offset;
+    wide.append(body, 0, pos);
+    for (size_t i = wideAt; i < tpl.slots.size(); ++i) {
+      const auto& s = tpl.slots[i];
+      if (s.atom < 0 || (uint64_t)s.atom >= nAtoms)
+        lfFailJob("BioEmu2: pdb.template references atom " + std::to_string(s.atom) + " outside [0, " + std::to_string(nAtoms) + ")");
+      wide.append(tpl.text, pos, s.offset - pos);
+      const size_t idx = (size_t)s.atom * 3;
+      const double x0 = x[idx], x1 = x[idx + 1], x2 = x[idx + 2];
+      char fast[24];
+      if (useFast && formatFixed3InPlace(fast, x0) && formatFixed3InPlace(fast + 8, x1) && formatFixed3InPlace(fast + 16, x2)) {
+        wide.append(fast, 24);
+      } else {
+        char coords[256];
+        const int n = snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f", x0, x1, x2);
+        if (n < 0 || (size_t)n >= sizeof coords) lfFailJob("BioEmu2: PDB coordinate formatting failed");
+        wide.append(coords, (size_t)n);
+      }
+      pos = s.offset + 24;
+    }
+    wide.append(tpl.text, pos, tpl.text.size() - pos);
+    body = std::move(wide);
+  }
+  FILE* f = openOut(out, "w");
+  if (!body.empty()) fwrite(body.data(), 1, body.size(), f);
   closeOut(f, out);
 }
 
