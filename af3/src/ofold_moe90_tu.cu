@@ -8,7 +8,6 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 
 namespace ofo {
 namespace moe90 {
@@ -555,29 +554,23 @@ groupedDown90K(const half* __restrict__ Hb, const int* __restrict__ slotPos,
 
 namespace {
 
-bool parseEnvBool(const char* name, bool defVal) {
-  const char* v = std::getenv(name);
-  if (!v || !*v) return defVal;
-  return std::atoi(v) != 0;
-}
-
-struct RuntimeCfg {
-  bool masterOn = true;
-  bool upOn = true;
-  bool downOn = true;
-  bool traceOn = false;
-  RuntimeCfg() {
-    masterOn = parseEnvBool("OFOLD_MOE90", true);
-    upOn = masterOn && parseEnvBool("OFOLD_MOE90_UP", true);
-    downOn = masterOn && parseEnvBool("OFOLD_MOE90_DOWN", true);
-    traceOn = parseEnvBool("OFOLD_MOE90_TRACE", false);
-  }
-};
-
-inline const RuntimeCfg& cfg() {
-  static const RuntimeCfg c;
-  return c;
-}
+// With the master switch on, build the two halves independently for comparisons.
+#ifndef LF_OFOLD_MOE90_UP
+#define LF_OFOLD_MOE90_UP 1
+#endif
+#ifndef LF_OFOLD_MOE90_DOWN
+#define LF_OFOLD_MOE90_DOWN 1
+#endif
+#ifndef LF_OFOLD_MOE90_TRACE
+#define LF_OFOLD_MOE90_TRACE 0
+#endif
+#if (LF_OFOLD_MOE90_UP != 0 && LF_OFOLD_MOE90_UP != 1) || (LF_OFOLD_MOE90_DOWN != 0 && LF_OFOLD_MOE90_DOWN != 1) || \
+    (LF_OFOLD_MOE90_TRACE != 0 && LF_OFOLD_MOE90_TRACE != 1)
+#error "LF_OFOLD_MOE90_UP, LF_OFOLD_MOE90_DOWN and LF_OFOLD_MOE90_TRACE must be 0 or 1"
+#endif
+constexpr bool kUp = LF_OFOLD_MOE90_UP != 0;
+constexpr bool kDown = LF_OFOLD_MOE90_DOWN != 0;
+constexpr bool kTrace = LF_OFOLD_MOE90_TRACE != 0;
 
 struct TraceCounters {
   std::atomic<uint64_t> upRouted128{0};
@@ -589,7 +582,7 @@ struct TraceCounters {
   std::atomic<uint64_t> upFallback{0};
   std::atomic<uint64_t> downFallback{0};
   ~TraceCounters() {
-    if (!cfg().traceOn) return;
+    if (!kTrace) return;
     const uint64_t ur128 = upRouted128.load(std::memory_order_relaxed);
     const uint64_t ur64 = upRouted64.load(std::memory_order_relaxed);
     const uint64_t us128 = upShared128.load(std::memory_order_relaxed);
@@ -702,17 +695,15 @@ bool ready() {
       probeKernel90(groupedDown90K<64,  64,  3, true>,  Down64x64Layout::NTHR,   Down64x64Layout::TOTAL_B);
 
   state[dev].store(ok ? 1 : -1, std::memory_order_release);
-  if (ok && cfg().traceOn) (void)trace();
+  if (ok && kTrace) (void)trace();
   return ok;
 }
 
-bool upEnabled() { return cfg().upOn; }
-bool downEnabled() { return cfg().downOn; }
+bool upEnabled() { return kUp; }
+bool downEnabled() { return kDown; }
 
 bool active() {
-  const auto& c = cfg();
-  if (!c.masterOn || (!c.upOn && !c.downOn)) return false;
-  return ready();
+  return (kUp || kDown) && ready();
 }
 
 int chooseBM(size_t np, int C, int Hd) {
@@ -728,24 +719,24 @@ bool tryGroupedUp(int bm, bool shared,
                   const half* W1, const half* W2, long long wStride,
                   int N, int C, const int* tileExpert, const int* nTiles,
                   size_t sharedP, unsigned tiles, half* Hb, cudaStream_t stream) {
-  if (!cfg().upOn || !ready()) {
-    if (cfg().traceOn) trace().upFallback.fetch_add(1u, std::memory_order_relaxed);
+  if (!kUp || !ready()) {
+    if (kTrace) trace().upFallback.fetch_add(1u, std::memory_order_relaxed);
     return false;
   }
   if (!eligibleUpShape(bm, N, C, tiles)) {
-    if (cfg().traceOn) trace().upFallback.fetch_add(1u, std::memory_order_relaxed);
+    if (kTrace) trace().upFallback.fetch_add(1u, std::memory_order_relaxed);
     return false;
   }
   if (!A || !W1 || !W2 || !Hb || (!shared && (!slotPos || !tileExpert || !nTiles))) {
-    if (cfg().traceOn) trace().upFallback.fetch_add(1u, std::memory_order_relaxed);
+    if (kTrace) trace().upFallback.fetch_add(1u, std::memory_order_relaxed);
     return false;
   }
   if (!isAligned16Ptr(A) || !isAligned16Ptr(W1) || !isAligned16Ptr(W2) || !isAligned16Ptr(Hb)) {
-    if (cfg().traceOn) trace().upFallback.fetch_add(1u, std::memory_order_relaxed);
+    if (kTrace) trace().upFallback.fetch_add(1u, std::memory_order_relaxed);
     return false;
   }
   if (!shared && ((wStride & 7LL) != 0LL)) {
-    if (cfg().traceOn) trace().upFallback.fetch_add(1u, std::memory_order_relaxed);
+    if (kTrace) trace().upFallback.fetch_add(1u, std::memory_order_relaxed);
     return false;
   }
   if (tiles == 0u || (shared && sharedP == 0u)) return true;
@@ -755,11 +746,11 @@ bool tryGroupedUp(int bm, bool shared,
     if (shared) {
       groupedUp90K<128, 64, 3, true><<<dim3(nUp, tiles), Up128x64Layout::NTHR, Up128x64Layout::TOTAL_B, stream>>>(
           A, nullptr, W1, W2, 0, N, C, nullptr, nullptr, sharedP, Hb);
-      if (cfg().traceOn) trace().upShared128.fetch_add(1u, std::memory_order_relaxed);
+      if (kTrace) trace().upShared128.fetch_add(1u, std::memory_order_relaxed);
     } else {
       groupedUp90K<128, 64, 3, false><<<dim3(nUp, tiles), Up128x64Layout::NTHR, Up128x64Layout::TOTAL_B, stream>>>(
           A, slotPos, W1, W2, wStride, N, C, tileExpert, nTiles, 0, Hb);
-      if (cfg().traceOn) trace().upRouted128.fetch_add(1u, std::memory_order_relaxed);
+      if (kTrace) trace().upRouted128.fetch_add(1u, std::memory_order_relaxed);
     }
     return true;
   }
@@ -767,15 +758,15 @@ bool tryGroupedUp(int bm, bool shared,
     if (shared) {
       groupedUp90K<64, 64, 3, true><<<dim3(nUp, tiles), Up64x64Layout::NTHR, Up64x64Layout::TOTAL_B, stream>>>(
           A, nullptr, W1, W2, 0, N, C, nullptr, nullptr, sharedP, Hb);
-      if (cfg().traceOn) trace().upShared64.fetch_add(1u, std::memory_order_relaxed);
+      if (kTrace) trace().upShared64.fetch_add(1u, std::memory_order_relaxed);
     } else {
       groupedUp90K<64, 64, 3, false><<<dim3(nUp, tiles), Up64x64Layout::NTHR, Up64x64Layout::TOTAL_B, stream>>>(
           A, slotPos, W1, W2, wStride, N, C, tileExpert, nTiles, 0, Hb);
-      if (cfg().traceOn) trace().upRouted64.fetch_add(1u, std::memory_order_relaxed);
+      if (kTrace) trace().upRouted64.fetch_add(1u, std::memory_order_relaxed);
     }
     return true;
   }
-  if (cfg().traceOn) trace().upFallback.fetch_add(1u, std::memory_order_relaxed);
+  if (kTrace) trace().upFallback.fetch_add(1u, std::memory_order_relaxed);
   return false;
 }
 
@@ -784,20 +775,20 @@ bool tryGroupedDown(int bm, bool tileX,
                     const half* W3, long long wStride,
                     int N, int K, const int* tileExpert, const int* nTiles,
                     unsigned tiles, float* out, cudaStream_t stream) {
-  if (!cfg().downOn || !ready()) {
-    if (cfg().traceOn) trace().downFallback.fetch_add(1u, std::memory_order_relaxed);
+  if (!kDown || !ready()) {
+    if (kTrace) trace().downFallback.fetch_add(1u, std::memory_order_relaxed);
     return false;
   }
   if (!eligibleDownShape(bm, N, K, tiles)) {
-    if (cfg().traceOn) trace().downFallback.fetch_add(1u, std::memory_order_relaxed);
+    if (kTrace) trace().downFallback.fetch_add(1u, std::memory_order_relaxed);
     return false;
   }
   if (!Hb || !slotPos || !W3 || !tileExpert || !nTiles || !out) {
-    if (cfg().traceOn) trace().downFallback.fetch_add(1u, std::memory_order_relaxed);
+    if (kTrace) trace().downFallback.fetch_add(1u, std::memory_order_relaxed);
     return false;
   }
   if (!isAligned16Ptr(Hb) || !isAligned16Ptr(W3) || !isAligned16Ptr(out) || ((wStride & 7LL) != 0LL)) {
-    if (cfg().traceOn) trace().downFallback.fetch_add(1u, std::memory_order_relaxed);
+    if (kTrace) trace().downFallback.fetch_add(1u, std::memory_order_relaxed);
     return false;
   }
   if (tiles == 0u) return true;
@@ -811,7 +802,7 @@ bool tryGroupedDown(int bm, bool tileX,
       groupedDown90K<128, 128, 3, false><<<dim3(nDn, tiles), Down128x128Layout::NTHR, Down128x128Layout::TOTAL_B, stream>>>(
           Hb, slotPos, W3, wStride, N, K, tileExpert, nTiles, out);
     }
-    if (cfg().traceOn) trace().down128.fetch_add(1u, std::memory_order_relaxed);
+    if (kTrace) trace().down128.fetch_add(1u, std::memory_order_relaxed);
     return true;
   }
   if (bm == 64) {
@@ -820,18 +811,18 @@ bool tryGroupedDown(int bm, bool tileX,
       const unsigned nDn = static_cast<unsigned>(N / BN_DN_WIDE);
       groupedDown90K<64, 128, 3, true><<<dim3(tiles, nDn), Down64x128Layout::NTHR, Down64x128Layout::TOTAL_B, stream>>>(
           Hb, slotPos, W3, wStride, N, K, tileExpert, nTiles, out);
-      if (cfg().traceOn) trace().down64.fetch_add(1u, std::memory_order_relaxed);
+      if (kTrace) trace().down64.fetch_add(1u, std::memory_order_relaxed);
       return true;
     }
     if (bn == BN_DN_NARROW) {
       const unsigned nDn = static_cast<unsigned>(N / BN_DN_NARROW);
       groupedDown90K<64, 64, 3, true><<<dim3(tiles, nDn), Down64x64Layout::NTHR, Down64x64Layout::TOTAL_B, stream>>>(
           Hb, slotPos, W3, wStride, N, K, tileExpert, nTiles, out);
-      if (cfg().traceOn) trace().down64.fetch_add(1u, std::memory_order_relaxed);
+      if (kTrace) trace().down64.fetch_add(1u, std::memory_order_relaxed);
       return true;
     }
   }
-  if (cfg().traceOn) trace().downFallback.fetch_add(1u, std::memory_order_relaxed);
+  if (kTrace) trace().downFallback.fetch_add(1u, std::memory_order_relaxed);
   return false;
 }
 
