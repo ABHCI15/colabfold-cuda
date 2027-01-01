@@ -42,8 +42,8 @@
 #include "af2_pair_ada.h"  // (Ada sm_89: C=128 Pairformer FP8 engine, LF_AF2_PAIR_ADA)
 #include "af2_flash80.h"   // (Ampere sm_80: 3-CTA/SM XOR-swizzled D=32 BK=64 Flash Attention, LF_AF2_FLASH80 / LF_AF2_SM8X)
 #include "af2_msa_sm8x.h"  // (Ampere/Ada sm_80/sm_89: BF16 outLnColTK zero-cost transpose + opt-in FP8 MSA, LF_AF2_MSA_SM8X)
-#include "af2_attn89.h"
-#include "af2_msa8_12.h"    // (Ada sm_89 --approx opt-in: 724 TFLOP/s FP8 mma8h Attention Suite, LF_AF2_ATTN89=0 default)
+#include "af2_attn89.h"    // (Ada sm_89 --approx opt-in: 724 TFLOP/s FP8 mma8h Attention Suite, LF_AF2_ATTN89=0 default)
+#include "af2_msa8_12.h"   // (Blackwell sm_120/121 --fp8 --approx opt-in: 8-bit main MSA row and column attention, LF_AF2_MSA8_12_SM12=0 default)
 #if defined(LF_AF2_SP80) && LF_AF2_SP80
 #include "af2_sp80.h"      // (Ampere sm_80 --approx=2 --spatt: Block-Sparse Evoformer TriAttn + MSA RowAttn, LF_AF2_SP80=0)
 #endif
