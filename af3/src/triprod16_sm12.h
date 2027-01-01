@@ -15,8 +15,8 @@
 #include <cstdint>
 
 // Default OFF (LF_TRIPROD16_SM12=0) per CLAUDE.md until timed on a second >=150-SM Blackwell card.
-// Build with --define=LF_TRIPROD16_SM12=1 to opt in; when enabled, runtime LF_TRIPROD16_SM12=0/1
-// selects cuBLASLt vs triprod16_sm12 in the same binary (disable getenv with --define=LF_TRIPROD16_SM12_ENV=0).
+// Build with --define=LF_TRIPROD16_SM12=1 to opt in; add --define=LF_TRIPROD16_SM12_ENV=1 for
+// same-binary runtime LF_TRIPROD16_SM12=0/1 testing (LF_TRIPROD16_SM12_ENV defaults unconditionally to 0).
 #ifndef LF_TRIPROD16_SM12
 #define LF_TRIPROD16_SM12 0
 #endif
@@ -24,7 +24,7 @@
 #error "LF_TRIPROD16_SM12 must be 0 or 1"
 #endif
 #ifndef LF_TRIPROD16_SM12_ENV
-#define LF_TRIPROD16_SM12_ENV LF_TRIPROD16_SM12
+#define LF_TRIPROD16_SM12_ENV 0
 #endif
 #if LF_TRIPROD16_SM12_ENV != 0 && LF_TRIPROD16_SM12_ENV != 1
 #error "LF_TRIPROD16_SM12_ENV must be 0 or 1"
