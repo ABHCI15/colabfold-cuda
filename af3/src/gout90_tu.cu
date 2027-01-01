@@ -248,11 +248,12 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
     else { fprintf(stderr, "goutTrans90K: non-ReLU kind %d unavailable in LF_AF2_ONLY\n", kind); std::exit(1); }
   } else {
     switch (kind) {
-      // Non-ReLU biased launches always have gtOpt. Unpacked non-E8 with
-      // gtOpt (kind 5) is impossible too, since gtWpack = gtOpt && !e8.
+      // runGateTrans: on Hopper every gate or output bias goes through gridbias90 (LF_RF3_FUSE), so a transition other than
+      // ReLU always has gtOpt: no kind 0 or 6. Kind 5 would be gtOpt without gtWpack = gtOpt && !e8, kind 4 gtWpack without
+      // gtFold = GT_ALU && gtWpack: neither exists.
       case 0:
-        if constexpr (gridbias90::biased<PT>) {
-          fprintf(stderr, "goutTrans90K: biased E8 requires gtOpt\n"); std::exit(1);
+        if constexpr (gridbias90::biased<PT> || LF_RF3_FUSE) {
+          fprintf(stderr, "goutTrans90K: E8 requires gtOpt\n"); std::exit(1);
         } else {
           static LF_TLS bool a0 = false;
           go(goutHotK<FT90<false, PT, true, false, false, false>>(), a0);
@@ -261,10 +262,13 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
       case 1: if (w1h) go(goutHotK<FT90<false, PT, true, true, false, false, true>>(), a1h); else go(goutHotK<FT90<false, PT, true, true, false, false>>(), a1); break;
       case 2: go(goutHotK<FT90<true,  PT, false, false, false, false>>(), a2); break;
       case 3: go(goutHotK<FT90<false, PT, false, true,  true,  true >>(), a3); break;
-      case 4: go(goutHotK<FT90<false, PT, false, true,  true,  false>>(), a4); break;
+      case 4:
+        if constexpr (GT_ALU) { fprintf(stderr, "goutTrans90K: packed weights without the fold\n"); std::exit(1); }
+        else go(goutHotK<FT90<false, PT, false, true,  true,  false>>(), a4);
+        break;
       case 6:
-        if constexpr (gridbias90::biased<PT>) {
-          fprintf(stderr, "goutTrans90K: biased non-ReLU requires gtOpt\n"); std::exit(1);
+        if constexpr (gridbias90::biased<PT> || LF_RF3_FUSE) {
+          fprintf(stderr, "goutTrans90K: non-ReLU requires gtOpt\n"); std::exit(1);
         } else {
           static LF_TLS bool a6 = false;
           go(goutHotK<FT90<false, PT, false, false, false, false>>(), a6);
