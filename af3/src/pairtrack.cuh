@@ -2979,6 +2979,8 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     // ~100 KB an SM too, measured on Colab's RTX PRO 6000 (sm_120): the triangle's two kernels 742 -> 615 ms of a
     // 988-token fold, the trunk 3185 -> 3063 ms, and -1% of a 2,964-token pass. A T4 (64 KB) keeps the narrow ones; an
     // L4 (100 KB) takes the streaming ones, unmeasured
+    static_assert(!LF_ON_SM90A || (FUSED_WIDE_MIN_TOKENS <= 80 && MIN_BLOCKS > 50),
+                  "revisit the eight-warp triInK and triOutPK guards for unbiased C128");
     const bool wide128 = maxSharedPerSm() >= 96 * 1024 && bf16Tensor();
     bool narrowFused = C == 128 && !wide128 && triFusedFits<__nv_bfloat16>() && !biased;
     // (384 and 512 channels - OpenDDE, IntelliFold-2 - too: their unfused triangle was the LN, a [C, 4C] GEMM, the gate,

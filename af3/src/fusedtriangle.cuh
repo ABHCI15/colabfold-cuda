@@ -488,6 +488,9 @@ __global__ void __launch_bounds__(WARPS * 32) triInK(const float* __restrict__ p
 {
   // triF16Ab requires cc70 and TRI_F16_AB_T4 requires cc75. EF2 also calls triInK with half at C=256. Keep that width.
   if constexpr (LF_NEVER_PRE_AMPERE && !BIAS && C == 128 && std::is_same_v<TA, half>) LF_TRAP
+  // The unbiased C128 path on Hopper takes the wide triangle at n >= 80. Below, np <= 80 gives
+  // at most 50 tiles of 128 rows. warpsFor needs 54 to select eight warps. Four fit by triFusedFits.
+  if constexpr (LF_ON_SM90A && !BIAS && C == 128 && WARPS == 8 && std::is_same_v<TA, __nv_bfloat16>) LF_TRAP
   // rows are the PADDED pair space (np x np, np a multiple of 8, which is what the contraction's
   // GEMM wants); a padding row maps to no pair and writes zeros
   const size_t pp = (size_t)np * np;
@@ -808,6 +811,8 @@ __global__ void __launch_bounds__(WARPS * 32) triOutPK(const TP* __restrict__ pr
 {
   // triF16Ab requires cc70 and TRI_F16_AB_T4 requires cc75. The same half operands give triangleFused128 a half product.
   if constexpr (LF_NEVER_PRE_AMPERE && !BIAS && C == 128 && std::is_same_v<TP, half>) LF_TRAP
+  // Same limit as triInK: at most 50 tiles of 128 rows on the narrow path. AF2 sets BIAS.
+  if constexpr (LF_ON_SM90A && !BIAS && C == 128 && WARPS == 8 && std::is_same_v<TP, __nv_bfloat16>) LF_TRAP
   const size_t pp = (size_t)np * np;
   constexpr int PV = 16 / sizeof(TP);
   constexpr float divisor = (float)(1u << SCL);
