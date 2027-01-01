@@ -41,6 +41,13 @@ bool sameOptions(const DiffusionOptions& a, const DiffusionOptions& b) {
          a.multistepBelow == b.multistepBelow &&
          a.splitAt == b.splitAt &&
          a.splitAbove == b.splitAbove &&
+#if LF_ALGO_PHI_TAPER
+         a.msWeightMode == b.msWeightMode &&
+         a.phiP == b.phiP &&
+         a.termW0Sigma == b.termW0Sigma &&
+         a.gammaMinOverride == b.gammaMinOverride &&
+         a.gammaTaperHi == b.gammaTaperHi &&
+#endif
          a.stepScale == b.stepScale &&
          a.scheduleGiven == b.scheduleGiven &&
          a.given == b.given &&
@@ -54,7 +61,6 @@ DiffusionOptions makePopulated() {
   require(diffusionFlag("--update=multistep", o) == 1, "seed --update=multistep");
   require(diffusionFlag("--step-scale=1.75", o) == 1, "seed --step-scale=1.75");
   require(diffusionFlag("--schedule-split=5.0:10", o) == 1, "seed --schedule-split=5.0:10");
-  require(diffusionFlag("--schedule=karras", o) == 1, "restore geometric=false while keeping split");
   require(diffusionFlag("--motif=m.txt", o) == 1, "seed --motif");
   require(diffusionFlag("--motif-until=2.5", o) == 1, "seed --motif-until");
   require(diffusionFlag("--multistep-below=12.0", o) == 1, "seed --multistep-below");
@@ -131,10 +137,10 @@ void testScheduleSplitInvalid() {
       require(diffusionFlag(bad, o) == -1, "invalid --schedule-split must return -1 on fresh");
       require(sameOptions(o, before), "invalid --schedule-split must not mutate fresh DiffusionOptions");
     }
-    // Populated options with splitAt=5.0, splitAbove=10, geometric=false
+    // Populated options with splitAt=5.0, splitAbove=10, geometric=true
     {
       DiffusionOptions o = makePopulated();
-      require(o.splitAt == 5.0 && o.splitAbove == 10 && !o.geometric, "populated split state");
+      require(o.splitAt == 5.0 && o.splitAbove == 10 && o.geometric, "populated split state");
       const DiffusionOptions before = o;
       require(diffusionFlag(bad, o) == -1, "invalid --schedule-split must return -1 on populated");
       require(sameOptions(o, before), "invalid --schedule-split must preserve prior splitAt/splitAbove/geometric");
@@ -164,6 +170,99 @@ void testValidControls() {
   std::printf("PASS valid-controls\n");
 }
 
+void testOverrideEquivalence() {
+  M.values.clear();
+  // (1) Server --schedule-split --step-scale (+ multistep/phi_p15 when PHI_TAPER=1) + job --schedule=karras == fresh.
+  {
+    DiffusionOptions srv;
+    require(diffusionFlag("--schedule-split=1.045:121", srv) == 1, "c1 srv split");
+    require(diffusionFlag("--step-scale=1.5", srv) == 1, "c1 srv step-scale");
+#if LF_ALGO_PHI_TAPER
+    require(diffusionFlag("--update=multistep", srv) == 1, "c1 srv ms");
+    require(diffusionFlag("--ms-weight=phi_p15", srv) == 1, "c1 srv phi_p15");
+#endif
+    require(diffusionFlag("--schedule=karras", srv) == 1, "c1 job karras");
+
+    DiffusionOptions fresh;
+    require(diffusionFlag("--schedule=karras", fresh) == 1, "c1 fresh karras");
+    require(diffusionFlag("--step-scale=1.5", fresh) == 1, "c1 fresh step-scale");
+#if LF_ALGO_PHI_TAPER
+    require(diffusionFlag("--update=multistep", fresh) == 1, "c1 fresh ms");
+    require(diffusionFlag("--ms-weight=phi_p15", fresh) == 1, "c1 fresh phi_p15");
+#endif
+    require(srv.splitAt == 0.0 && srv.splitAbove == 0 && !srv.geometric && srv.scheduleGiven, "c1 karras clears split");
+    require(sameOptions(srv, fresh), "c1 srv split + job karras matches fresh");
+    require(validateDiffusionOptions(srv, 200), "c1 validates");
+  }
+  // (2) Server --schedule-split --step-scale + job --schedule=geometric == fresh --schedule=geometric --step-scale.
+  {
+    DiffusionOptions srv;
+    require(diffusionFlag("--schedule-split=1.045:121", srv) == 1, "c2 srv split");
+    require(diffusionFlag("--step-scale=1.5", srv) == 1, "c2 srv step-scale");
+    require(diffusionFlag("--schedule=geometric", srv) == 1, "c2 job geometric");
+
+    DiffusionOptions fresh;
+    require(diffusionFlag("--schedule=geometric", fresh) == 1, "c2 fresh geometric");
+    require(diffusionFlag("--step-scale=1.5", fresh) == 1, "c2 fresh step-scale");
+
+    require(srv.splitAt == 0.0 && srv.splitAbove == 0 && srv.geometric && srv.scheduleGiven, "c2 geometric clears split");
+    require(sameOptions(srv, fresh), "c2 srv split + job geometric matches fresh");
+    require(validateDiffusionOptions(srv, 200), "c2 validates");
+  }
+  // Karras state itself stays untouched on bogus --schedule=.
+  {
+    DiffusionOptions k;
+    require(diffusionFlag("--schedule=karras", k) == 1, "seed karras");
+    const DiffusionOptions kb = k;
+    require(diffusionFlag("--schedule=bogus", k) == -1 && sameOptions(k, kb), "bogus schedule preserves karras");
+  }
+#if LF_ALGO_PHI_TAPER
+  // (3) Server ms+phi_p15+term-w0+churn+split + job --update=euler|exponential == fresh without ms/phi/term-w0.
+  for (const char* upd : {"--update=euler", "--update=exponential"}) {
+    DiffusionOptions srv;
+    require(diffusionFlag("--update=multistep", srv) == 1, "c3 srv ms");
+    require(diffusionFlag("--ms-weight=phi_p15", srv) == 1, "c3 srv phi_p15");
+    require(diffusionFlag("--term-w0-sigma=0.08", srv) == 1, "c3 srv term-w0");
+    require(diffusionFlag("--gamma-min=0.5", srv) == 1, "c3 srv gamma-min");
+    require(diffusionFlag("--gamma-taper-hi=2.0", srv) == 1, "c3 srv gamma-taper-hi");
+    require(diffusionFlag("--schedule-split=1.045:121", srv) == 1, "c3 srv split");
+    require(diffusionFlag(upd, srv) == 1, "c3 job override update");
+
+    DiffusionOptions fresh;
+    require(diffusionFlag("--gamma-min=0.5", fresh) == 1, "c3 fresh gamma-min");
+    require(diffusionFlag("--gamma-taper-hi=2.0", fresh) == 1, "c3 fresh gamma-taper-hi");
+    require(diffusionFlag("--schedule-split=1.045:121", fresh) == 1, "c3 fresh split");
+    require(diffusionFlag(upd, fresh) == 1, "c3 fresh update");
+
+    require(srv.msWeightMode == 0 && srv.phiP == 1.0 && srv.termW0Sigma == 0.0, "c3 phi/term-w0 cleared");
+    require(srv.gammaMinOverride == 0.5 && srv.gammaTaperHi == 2.0 && srv.splitAt == 1.045 && srv.splitAbove == 121,
+            "c3 independent churn + split kept");
+    require(sameOptions(srv, fresh), "c3 srv ms+phi+split + job update matches fresh");
+    require(validateDiffusionOptions(srv, 200), "c3 validates");
+  }
+#endif
+  // (4) Fresh --schedule=geometric --schedule-split=1.045:121 (and fresh phi+term-w0+multistep) stay intact.
+  {
+    DiffusionOptions s;
+    require(diffusionFlag("--schedule=geometric", s) == 1, "c4 geom");
+    require(diffusionFlag("--schedule-split=1.045:121", s) == 1, "c4 split");
+    require(s.geometric && s.scheduleGiven && s.splitAt == 1.045 && s.splitAbove == 121, "c4 fresh geom+split kept");
+    require(validateDiffusionOptions(s, 200), "c4 geom+split validates");
+  }
+#if LF_ALGO_PHI_TAPER
+  {
+    DiffusionOptions combo;
+    require(diffusionFlag("--ms-weight=phi_p15", combo) == 1, "c4 combo phi");
+    require(diffusionFlag("--term-w0-sigma=0.08", combo) == 1, "c4 combo term-w0");
+    require(diffusionFlag("--update=multistep", combo) == 1, "c4 combo ms");
+    require(combo.multistep && combo.msWeightMode == 2 && combo.phiP == 1.5 && combo.termW0Sigma == 0.08,
+            "c4 fresh phi+term-w0+multistep preserved");
+    require(validateDiffusionOptions(combo, 200), "c4 fresh combo validates");
+  }
+#endif
+  std::printf("PASS override-equivalence\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -176,6 +275,7 @@ int main(int argc, char** argv) {
   run("step-scale-invalid", testStepScaleInvalid);
   run("schedule-split-invalid", testScheduleSplitInvalid);
   run("valid-controls", testValidControls);
+  run("override-equivalence", testOverrideEquivalence);
   std::printf("af3_sampler_options_atomic_test: ok\n");
   return 0;
 }
