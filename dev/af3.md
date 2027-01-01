@@ -3498,8 +3498,12 @@ groups in the same fold stay wide. A new job resets the flag. Jobs that cannot r
 128-wide pair, and
 no SM count -- and there it is worth considerably more than the single figure usually quoted.
 
-Stock `32f55d8e4` against the same commit with `LF_SEER_SM89=1`, OpenBind-0, `--fp8 --approx=2
---spatt`, mirrored ABBA, two reps a point, three FoldBench targets with real alignments:
+B66 `32f55d8e4` with Seer off against the same commit with `LF_SEER_SM89=1`, OpenBind-0, mirrored
+ABBA, two reps a point, three FoldBench targets with real alignments. The command as run was
+`--fast --approx=2 --spatt`: `--fast` is retired and was consumed and dropped with a notice, so the
+runs were effectively `--approx=2 --spatt`, and FP8 attention resolved on by default -- the build was
+not given `--f32`, so `fp8Attn()` held and the 128-wide branch of the gate was satisfied. `--fp8
+--approx=2 --spatt` reaches the same kernel and is the recipe to quote.
 
 | target | tokens | mean | stock trunk |
 |---|---:|---:|---:|
@@ -3529,6 +3533,9 @@ not nothing either, and a -13.9% saving at 1,838 tokens is a reason to measure a
 rather than to assume it. That wants a registered round with paired seeds across many targets, the
 shape R12 used, not more single folds.
 
-`LF_FLASH8_ADA_BFW_LT128`, often quoted alongside these two, cannot run here at all: its predicate is
-`sms >= 58 && sms < 128`, so a 4090 is outside it by one and the 142-SM parts by fourteen. Any
-combined figure that includes it belongs to 58..127 SM rather than to Ada.
+`LF_FLASH8_ADA_BFW_LT128` is often quoted alongside these two, and what drops out at 128 SMs is only
+its increment, not the path. `flash.cuh`'s `smsOk` is a disjunction whose first clause is
+`sms >= LF_FLASH8_ADA_BFW_SMS`, and that threshold defaults to 128, so a 128-SM 4090 and the 142-SM
+parts both satisfy it already; the switch adds `sms >= 58 && sms < 128` on top. So the path runs here
+by default and the switch contributes nothing, rather than the path being unavailable. A combined
+figure that credits the switch on a card of 128 SMs or more is crediting the default.
