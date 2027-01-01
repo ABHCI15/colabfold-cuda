@@ -7533,7 +7533,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         const std::string Bb = Tn + ".superBlocks." + std::to_string(bb / perSuper) + ".blocks." + std::to_string(bb % perSuper);
         if (useDiff16Ga) {
           specs.push_back({ Wh(Bb + ".Transition2"), Wd, C, 0, C, gaBn, useDiff16GaW8, false, 0 });
-          if (bb + 1 < tc.nblocks && !useDiffI8G && !useRht64Down)
+          if (bb + 1 < tc.nblocks && !useRht64Down)
             specs.push_back({ Wh(Bb + ".ffwTransition2"), I, C, 0, C, gaBn, useDiff16GaW8, false, 0 });
         }
         if (useDiff16Qkv) {
