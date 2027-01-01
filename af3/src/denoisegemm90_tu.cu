@@ -52,20 +52,16 @@ void tu_launchF16Ct(int NW, int BM, int ST, int CTA_SM, bool SCALE, int KFIX,
                     const half* x, const half* wKMajor, half* out, int M, int N, int K,
                     float alpha, bool hacc, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
+  // diffusion.cuh fixes qkvHand at 3 (no 4 x 152) and down152 at 8 (no 5- or 6-stage 1 x 152).
+  // ESMFold2 also uses the eight-stage 1 x 152. Keep the unsupported-shape stop below.
   if (NW == 3 && BM == 192 && ST == 4 && CTA_SM == 1 && !SCALE && KFIX == 0) {
     launchF16Ct<3, 192, 4, 1, false, 0>(x, wKMajor, out, M, N, K, alpha, hacc);
   } else if (NW == 4 && BM == 224 && ST == 3 && CTA_SM == 1 && !SCALE && KFIX == 768) {
     launchF16Ct<4, 224, 3, 1, false, 768>(x, wKMajor, out, M, N, K, alpha, hacc);
-  } else if (NW == 4 && BM == 152 && ST == 4 && CTA_SM == 1 && !SCALE && KFIX == 0) {
-    launchF16Ct<4, 152, 4, 1, false, 0>(x, wKMajor, out, M, N, K, alpha, hacc);
   } else if (NW == 1 && BM == 152 && ST == 8 && CTA_SM == 1 && !SCALE && KFIX == 1536) {
     launchF16Ct<1, 152, 8, 1, false, 1536>(x, wKMajor, out, M, N, K, alpha, hacc);
   } else if (NW == 1 && BM == 152 && ST == 8 && CTA_SM == 1 && !SCALE && KFIX == 0) {
     launchF16Ct<1, 152, 8, 1, false, 0>(x, wKMajor, out, M, N, K, alpha, hacc);
-  } else if (NW == 1 && BM == 152 && ST == 6 && CTA_SM == 1 && !SCALE && KFIX == 0) {
-    launchF16Ct<1, 152, 6, 1, false, 0>(x, wKMajor, out, M, N, K, alpha, hacc);
-  } else if (NW == 1 && BM == 152 && ST == 5 && CTA_SM == 1 && !SCALE && KFIX == 0) {
-    launchF16Ct<1, 152, 5, 1, false, 0>(x, wKMajor, out, M, N, K, alpha, hacc);
   } else if (NW == 2 && BM == 144 && ST == 6 && CTA_SM == 1 && !SCALE && KFIX == 1536) {
     launchF16Ct<2, 144, 6, 1, false, 1536>(x, wKMajor, out, M, N, K, alpha, hacc);
   } else if (NW == 2 && BM == 144 && ST == 6 && CTA_SM == 1 && !SCALE && KFIX == 0) {
