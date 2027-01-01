@@ -5048,6 +5048,9 @@ inline int gridBiasStride(int n) {
 #ifndef LF_GRID_REUSE_TG8_SM89
 #define LF_GRID_REUSE_TG8_SM89 0
 #endif
+#ifndef LF_GATHER128_PAGE_SM89
+#define LF_GATHER128_PAGE_SM89 0
+#endif
 #if LF_GRID_QG_PACK
 inline bool adaGridPackOn() { return ccOf() == 89 && fp8Attn(); }
 #endif
@@ -6413,6 +6416,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         fl90::GATE_OUT.wantGatherE8 = fl90::GATE_OUT.wantGatherE8 || o16b;
 #endif
 #endif
+        bool pagedRow = false;
         const bool q8 = GRID_Q8.done, lines = GRID_Q8.lines;
 #if LF_GRID_QG_PACK
         const bool qgPack = q8 && GRID_Q8.qgPack;
@@ -6463,7 +6467,37 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                                          fp8Attn() && gridFp8Approx(128, n) && (heads & 3) == 0 &&
                                          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && !fl90::PV8T_REFUSED && MASK_ALL_ONES && !FLASH_QHI && !FLASH_QLO, (int)r0);
 #endif
-          flash8Run(qkvgOut, kv8, vtDone ? vt8 : kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr, -1, vtDone, true, q8
+#if LF_GATHER128_PAGE_SM89 && LF_GRID_QG_PACK && !LF_VSMOOTH_SM89 && !LF_SEER_SM89 && defined(LF_AF3_MAIN_TU)
+          // Opt-in for 142-SM Ada, 128-channel pairs at 768 to 1,536 tokens: run the FP8 row attention and its output
+          // projection 72 grid rows at a time, each page into the start of gathered, instead of once over all rows:
+          // the projection reads a page right after it is written. The last page takes the remainder (72 to 143
+          // rows), so no page falls under a kernel's block-count floor and all pages take the kernel the whole
+          // range takes.
+          if (!tr && whole && PAIR16 && heads == 4 && qgPack && !lines && vtDone && vt8 && kv8 &&
+              n >= 768 && n <= 1536 && !g128I8 && MASK_ALL_ONES && !sparseAllowed() &&
+              !FLASH_QHI && !FLASH_QLO && !fl90::GATE_OUT.in && into(pair) == pair &&
+#if LF_GATE_OUT_SM12
+              !go12::GATE_OUT12.in &&
+#endif
+              ccOf() == 89 && gemm16Sms() == 142) {
+            const size_t nk = ((size_t)n + 63) / 64 * 64;
+            for (size_t start = 0; start < rows;) {
+              const size_t count = rows - start < 144 ? rows - start : 72;
+              const size_t first = start * n;
+              flash8Run(qkvgOut + first * (3 * Wd / 2), kv8 + first * Wd, vt8 + start * nk * Wd,
+                        bias, stride, gathered, n, heads, count, scale, nullptr, -1, true, true, true, true
+#if LF_VSMOOTH_SM100
+                        , nullptr
+#endif
+                        , approxGrid);
+              gridOut128(gathered, pre + ".outputProjection", into(pair), n, first, count * n, false, outBias);
+              start += count;
+            }
+            pagedRow = true;
+          } else
+#endif
+          {
+            flash8Run(qkvgOut, kv8, vtDone ? vt8 : kv8 + prs * Wd, bias, stride, gathered, n, heads, rows, scale, nullptr, -1, vtDone, true, q8
 #if LF_GRID_QG_PACK
               , qgPack
 #endif
@@ -6479,6 +6513,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                  (rows % bwAlign == 0 || r0 + rows == (size_t)ghi)) ? (int)r0 : -1
 #endif
               );
+          }
 #if LF_SEER_SM89 && defined(LF_AF3_MAIN_TU)
           seer_sm89::clearFused();
 #endif
@@ -6590,7 +6625,7 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 #endif
           }
         }
-        bool outFused80 = false;
+        bool outFused80 = pagedRow;
 #if LF_GOUT_TRANS8H_SM12 && defined(LF_AF3_MAIN_TU)
         if (!fl90::GATE_OUT.in && into(pair) == pair && tr && C == 128 && Wd == 128 && !g128I8 &&
             gout_trans8h_ada::FUSE.want && gout_trans8h_ada::FUSE.sm12
