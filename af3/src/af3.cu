@@ -769,6 +769,10 @@ static int foldMain(int argc, char** argv) {
     fl90::PV_HACC_USED = false;
     fl90::PV_HACC_HOLD = false;
     fl90::SPARSE_PASS = false;
+#if LF_F8L128_SEER
+    f8l128_seer::SPARSE_PASS = false;
+    f8l128_seer::CHAIN_FLOOR_MASK = 0ull;
+#endif
 #if LF_FL_SP_CONF != 0
     static LF_TLS bool spConfHooked = false;
     if (!spConfHooked) {
@@ -2483,6 +2487,48 @@ static int foldMain(int argc, char** argv) {
       }
     } seerSm89Guard{seerSm89Buf, trunkGraph};
 #endif
+#if LF_F8L128_SEER
+    bool f8l128SeerJob = false;
+    f8l128_seer::SPARSE_PASS = false;
+    f8l128_seer::CHAIN_FLOOR_MASK = 0ull;
+    if (ccOf() == 120 && fast && approxAllowed(2) && sparseAllowed() && lfmath::allowApprox() &&
+        lastPass > 0 && t.n >= LF_F8L128_SEER_MIN_N && t.n <= LF_F8L128_SEER_MAX_N &&
+        !sharded(t) && recycleTolerance <= 0 && !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD &&
+        f8l128_seer::runtimeEnabled() &&
+        M.has("batch.asymId") && M.len("batch.asymId") == (size_t)t.n) {
+      const int kWantF8s = f8l128_seer::runtimeTopK();
+      const int sWantF8s = f8l128_seer::runtimeStride();
+      const int bWantF8s = f8l128_seer::runtimeBMode();
+      if (kWantF8s >= 2 && sWantF8s != 0 && bWantF8s >= 0) {
+        const int* asym = M.i("batch.asymId");
+        struct ChainTilesF8s { uint64_t mask = 0; bool full = false; };
+        std::map<int, ChainTilesF8s> chains;
+        for (int j0 = 0; j0 < t.n; j0 += 64) {
+          const int j1 = std::min(t.n, j0 + 64);
+          bool same = (j1 == j0 + 64);
+          for (int j = j0; j < j1; ++j) {
+            chains[asym[j]].mask |= 1ull << (j0 / 64);
+            if (asym[j] != asym[j0]) same = false;
+          }
+          if (same) chains[asym[j0]].full = true;
+        }
+        uint64_t floorF8s = 0ull;
+        for (const auto& c : chains) if (!c.second.full) floorF8s |= c.second.mask;
+        const int TF8s = (t.n + 63) / 64;
+        const uint64_t fullMF8s = (TF8s >= 64) ? ~0ull : ((1ull << TF8s) - 1ull);
+        if (((floorF8s & fullMF8s) != fullMF8s) && (kWantF8s < TF8s) && f8l128_seer::ready(STREAM)) {
+          f8l128_seer::CHAIN_FLOOR_MASK = floorF8s;
+          f8l128SeerJob = true;
+        }
+      }
+    }
+    struct F8l128SeerGuard {
+      ~F8l128SeerGuard() {
+        f8l128_seer::SPARSE_PASS = false;
+        f8l128_seer::CHAIN_FLOOR_MASK = 0ull;
+      }
+    } f8l128SeerGuard;
+#endif
 #if LF_SPARSE_GRID80_D64
     struct D64PassGuard {
       bool on;
@@ -2659,6 +2705,17 @@ static int foldMain(int argc, char** argv) {
         }
       }
 #endif
+#if LF_F8L128_SEER
+      {
+        const bool wantF8sSp = f8l128SeerJob && pass < lastPass;
+        if (pass == 0) {
+          f8l128_seer::SPARSE_PASS = wantF8sSp;
+        } else if (wantF8sSp != f8l128_seer::SPARSE_PASS) {
+          if (trunkGraph) { CK(cudaGraphExecDestroy(trunkGraph)); trunkGraph = nullptr; }
+          f8l128_seer::SPARSE_PASS = wantF8sSp;
+        }
+      }
+#endif
 #if LF_TRI_QUAD
       if (triquad::ST.foldOn) {
         // Keep lastPass 100% dense: split graph before lastPass.
@@ -2706,6 +2763,9 @@ static int foldMain(int argc, char** argv) {
 #endif
 #if LF_SEER_SM89
           (seerSm89Job && !trunkGraph && pass == lastPass) ||
+#endif
+#if LF_F8L128_SEER
+          (f8l128SeerJob && !trunkGraph && pass == lastPass) ||
 #endif
 #if LF_TRI_QUAD
           (triquad::ST.foldOn && !trunkGraph && (pass == lastPass || (pass == 1 && lastPass >= 2))) ||
@@ -2790,6 +2850,10 @@ static int foldMain(int argc, char** argv) {
       ++MEM_GEN;
       seerSm89Buf = nullptr;
     }
+#endif
+#if LF_F8L128_SEER
+    f8l128_seer::SPARSE_PASS = false;
+    f8l128_seer::CHAIN_FLOOR_MASK = 0ull;
 #endif
 #if LF_FL_SP_PASSES != 0 && LF_FL_SP_128TILE != 0
     if (sp128Job) { fl90::releaseSp128(); sp128Guard.active = false; }

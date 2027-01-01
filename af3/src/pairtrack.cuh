@@ -22,6 +22,7 @@
 #include "sp_conf.h"
 #endif
 #include "deadqk_host.cuh"
+#include "f8l128_seer.h"
 #if LF_MPFA12_SM12 && defined(LF_AF3_MAIN_TU)
 namespace mpfa12 {
 inline LF_TLS bool IN_CONF_HEAD = false;
@@ -8694,7 +8695,26 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
               fp8VtK<<<vpg, 256, (size_t)Wd * 65u, STREAM>>>(mol1F8.v8, mol1Vt8, n, mol1NK, Wd);
               CK(cudaGetLastError());
 #endif
-              if (!fg2rl2::launchBf16F8RR4(mol1F8.g16, mol1F8.q8, mol1F8.k8, mol1Vt8,
+              if (
+#if LF_F8L128_SEER
+                  !([&]() -> bool {
+                    if (!f8l128_seer::SPARSE_PASS || !sparseAllowed() || !approxAllowed(2) || !lfmath::allowApprox() ||
+                        !fl90::pairformerSparseEligible(pre.c_str()) || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD ||
+                        !f8l128_seer::runtimeEnabled() || !f8l128_seer::eligible(n, heads, rows, stride, mol1NK) ||
+                        r0 > (size_t)n || rows > (size_t)n - r0) return false;
+                    const int k = f8l128_seer::runtimeTopK();
+                    const int s = f8l128_seer::runtimeStride();
+                    const int bm = f8l128_seer::runtimeBMode();
+                    if (k < 2 || s == 0 || bm < 0) return false;
+                    const size_t wBytes = f8l128_seer::workspaceBytes(n, (int)rows, heads);
+                    uint8_t* w = scratch<uint8_t>("f8l128_seer.ws", wBytes, false);
+                    if (!w) return false;
+                    return f8l128_seer::launch(mol1F8.g16, mol1F8.q8, mol1F8.k8, mol1Vt8,
+                                               bias, stride, g16, n, mol1NK, heads, rows, sw8, ors8, ops8,
+                                               k, w, wBytes, ovf8, STREAM, s, bm, (int)r0, f8l128_seer::CHAIN_FLOOR_MASK);
+                  })() &&
+#endif
+                  !fg2rl2::launchBf16F8RR4(mol1F8.g16, mol1F8.q8, mol1F8.k8, mol1Vt8,
                                            bias, stride, g16, n, mol1NK, heads, rows, sw8, ors8, ops8, ovf8, STREAM)) {
                 CK(cudaGetLastError());
                 fprintf(stderr, "grid attention: f8l128 launch failed\n");
