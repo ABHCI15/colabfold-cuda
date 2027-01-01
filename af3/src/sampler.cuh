@@ -254,6 +254,12 @@ __global__ void eulerK(float* x, const float* noisy, const float* denoised, floa
 #ifndef LF_DIFF_LOW16_LOOP
 #define LF_DIFF_LOW16_LOOP 0
 #endif
+#ifndef LF_B2_REALIGN_GRAPH
+#define LF_B2_REALIGN_GRAPH 0
+#endif
+#if LF_B2_REALIGN_GRAPH != 0 && LF_B2_REALIGN_GRAPH != 1
+#error "LF_B2_REALIGN_GRAPH must be 0 or 1"
+#endif
 struct StepScalar { float injected; float coef; };
 // Fused Euler update + next-step centroid (identical summation order to centroidStepK: bit-exact, OPUS 3da1d31).
 // With WITH_COND, the last block increments dStepIdx and updates the CUDA conditional while handle.
@@ -1175,7 +1181,11 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
                         //  captured loop cannot do - as the motif path above cannot. boltz2 also sets `realign`)
                         !lf::force::guided() &&
 #endif
+#if LF_B2_REALIGN_GRAPH
+                        (!realign || atoms <= (size_t)INT_MAX) && !opt.multistep && steps >= 2;
+#else
                         !realign && !opt.multistep && steps >= 2;
+#endif
   // (a body of the loop takes `unroll` steps; the conditioning products are made a body's levels at a time - preGFill -
   // so the precompute, which onLevels can start, is told before it)
   static const int unrollAsked = 4;
@@ -1290,6 +1300,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     auto finishOnHost = [&](int first) {
       for (int step = first; step <= steps; ++step) {
         const float* d = denoiseAt(step);
+#if LF_B2_REALIGN_GRAPH
+        if (realign) rigidAlignPolarK<<<ns, 256, 0, STREAM>>>(dNoisy, d, dMask, (int)atoms);
+#endif
         eulerK<<<blocks(all3), 256, 0, STREAM>>>(dX, dNoisy, d, stepTab[step - 1].coef, all3);
       }
       return download(dX, all3);
@@ -1302,6 +1315,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     const float* d1 = denoiseFn(dNoisy, tHats[0], dLevels);
 #if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
     diffqk::prime = false;
+#endif
+#if LF_B2_REALIGN_GRAPH
+    if (realign) rigidAlignPolarK<<<ns, 256, 0, STREAM>>>(dNoisy, d1, dMask, (int)atoms);
 #endif
     if (!dfOpt->preWanted.empty() && dfOpt->calls >= 1) {
       std::vector<float> l; l.swap(dfOpt->preWanted); precomputeNow(*dfOpt, l);
@@ -1362,7 +1378,11 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
                             !M.has("oracle.stages.stages.decoder.update") &&
                             !M.has("oracle.stages.stages.encoder.tokenAct") &&
                             !M.has("oracle.stages.stages.transformer.out") &&
-                            (size_t)q2t.count == atoms;
+                            (size_t)q2t.count == atoms
+#if LF_B2_REALIGN_GRAPH
+                            && !realign
+#endif
+                            ;
       const float* predMask = fuseStep ? Fdev("batch.predDenseAtomMask") : nullptr;
       float* dnScaled = fuseStep ? scratch<float>("dn.scaled", (size_t)ns * atoms * 3) : nullptr;
       const unsigned ctasPerSample = std::max<unsigned>(1u, (unsigned)((atoms + 127) / 128));
@@ -1397,6 +1417,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       DN_SCALED_GIVEN = nullptr; DEC_RAW_UPD = false;
       const DecFuseLnInfo fuseLn = DEC_FUSE_LN;
       DEC_FUSE_LN = DecFuseLnInfo{};
+#if LF_B2_REALIGN_GRAPH
+      if (realign) rigidAlignPolarK<<<ns, 256, 0, STREAM>>>(dNoisy, dOut, dMask, (int)atoms);
+#endif
       if (fuseStep && fuseLn.fused) {
         if (bridgeOn) {
           pdlLaunch(eulerMaskLnStepK<true>, dim3(ctasPerSample, (unsigned)ns), dim3(256), 0,
@@ -1474,6 +1497,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           // Change precision outside capture. This step primes the low
           // weights and buffers and uses the original noise and rotation.
           const float* dLow = denoiseAt(loopAfter);
+#if LF_B2_REALIGN_GRAPH
+          if (realign) rigidAlignPolarK<<<ns, 256, 0, STREAM>>>(dNoisy, dLow, dMask, (int)atoms);
+#endif
           eulerCentroidStepK<false><<<ns, 1024, 0, STREAM>>>(
               dX, dNoisy, dLow, dMask, dC, nullptr, nullptr, nullptr, steps, atoms, stepTab[loopAfter - 1].coef,
               cudaGraphConditionalHandle{});
