@@ -11,6 +11,7 @@
 // reference's; the denoiser is held to the reference's own recorded inputs instead.
 #pragma once
 #include "../../af3/src/kshard.h"
+#include <cfenv>
 #include <climits>
 #include <atomic>
 #include <condition_variable>
@@ -828,17 +829,20 @@ inline void writePdb(const std::string& templatePath, const std::string& out, co
   Ef2PdbTemplate owned;
   const Ef2PdbTemplate& tpl = (cached && cached->loaded) ? *cached : (owned = loadEf2PdbTemplate(templatePath));
   const uint64_t nAtoms = x.size() / 3;
+  const bool useFast = (std::fegetround() == FE_TONEAREST);
   std::string body = tpl.text;
   char* base = body.data();
-  bool needWide = false;
-  for (const auto& s : tpl.slots) {
+  size_t wideAt = tpl.slots.size();
+  for (size_t i = 0; i < tpl.slots.size(); ++i) {
+    const auto& s = tpl.slots[i];
     if (s.atom < 0 || (uint64_t)s.atom >= nAtoms || (bfactor && (uint64_t)s.atom >= bfactor->size()))
       lfFailJob("pdb.template atom index " + std::to_string(s.atom) + " out of range (" + std::to_string(nAtoms) + ")");
     const size_t idx = (size_t)s.atom * 3;
     const double x0 = x[idx], x1 = x[idx + 1], x2 = x[idx + 2];
     const double bf = bfactor ? (double)(*bfactor)[(size_t)s.atom] : 0.0;
     char* p = base + s.offset;
-    if (formatEf2FixedInPlace(p,      x0, 8, 3, 1000.0, 9999.0) &&
+    if (useFast &&
+        formatEf2FixedInPlace(p,      x0, 8, 3, 1000.0, 9999.0) &&
         formatEf2FixedInPlace(p + 8,  x1, 8, 3, 1000.0, 9999.0) &&
         formatEf2FixedInPlace(p + 16, x2, 8, 3, 1000.0, 9999.0) &&
         formatEf2FixedInPlace(p + 30, bf, 6, 2,  100.0,  999.0)) {
@@ -850,28 +854,42 @@ inline void writePdb(const std::string& templatePath, const std::string& out, co
       if (n == 36) {
         std::memcpy(p, coords, 36);
       } else {
-        needWide = true;
+        wideAt = i;
         break;
       }
     }
   }
-  if (needWide) {
-    body.clear();
-    body.reserve(tpl.text.size() + 256);
-    size_t pos = 0;
-    for (const auto& s : tpl.slots) {
+  if (wideAt < tpl.slots.size()) {
+    std::string wide;
+    wide.reserve(body.size() + 256);
+    size_t pos = tpl.slots[wideAt].offset;
+    wide.append(body, 0, pos);
+    for (size_t i = wideAt; i < tpl.slots.size(); ++i) {
+      const auto& s = tpl.slots[i];
       if (s.atom < 0 || (uint64_t)s.atom >= nAtoms || (bfactor && (uint64_t)s.atom >= bfactor->size()))
         lfFailJob("pdb.template atom index " + std::to_string(s.atom) + " out of range (" + std::to_string(nAtoms) + ")");
-      body.append(tpl.text, pos, s.offset - pos);
+      wide.append(tpl.text, pos, s.offset - pos);
       const size_t idx = (size_t)s.atom * 3;
+      const double x0 = x[idx], x1 = x[idx + 1], x2 = x[idx + 2];
       const double bf = bfactor ? (double)(*bfactor)[(size_t)s.atom] : 0.0;
-      char coords[256];
-      const int n = snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f  1.00%6.2f", (double)x[idx], (double)x[idx + 1], (double)x[idx + 2], bf);
-      if (n < 0 || (size_t)n >= sizeof coords) lfFailJob("PDB coordinate formatting failed");
-      body.append(coords, (size_t)n);
+      char fast[36];
+      if (useFast &&
+          formatEf2FixedInPlace(fast,      x0, 8, 3, 1000.0, 9999.0) &&
+          formatEf2FixedInPlace(fast + 8,  x1, 8, 3, 1000.0, 9999.0) &&
+          formatEf2FixedInPlace(fast + 16, x2, 8, 3, 1000.0, 9999.0) &&
+          formatEf2FixedInPlace(fast + 30, bf, 6, 2,  100.0,  999.0)) {
+        std::memcpy(fast + 24, "  1.00", 6);
+        wide.append(fast, 36);
+      } else {
+        char coords[256];
+        const int n = snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f  1.00%6.2f", x0, x1, x2, bf);
+        if (n < 0 || (size_t)n >= sizeof coords) lfFailJob("PDB coordinate formatting failed");
+        wide.append(coords, (size_t)n);
+      }
       pos = s.offset + 36;
     }
-    body.append(tpl.text, pos, tpl.text.size() - pos);
+    wide.append(tpl.text, pos, tpl.text.size() - pos);
+    body = std::move(wide);
   }
   FILE* f = openOut(out, "w");
   if (!body.empty()) fwrite(body.data(), 1, body.size(), f);
