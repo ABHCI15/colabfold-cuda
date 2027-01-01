@@ -12,8 +12,12 @@
 // resolved, of (|x_i - x_j| - |x^_i - x^_j|)^2, weighted by the noise level's (t^2 + sd^2) / (t sd)^2; no bond, 0.
 // ProtenixLoss weighs it alpha_diffusion * alpha_bond (4 x 1 in its fine-tuning stages 1 and 2) and means the samples.
 #pragma once
-#include <algorithm>
 #include <array>
+#include <string>
+#include <vector>
+#include "of3loss.h"
+#if !(defined(LF_GRAD_PX_LOSS_HOST) && LF_GRAD_PX_LOSS_HOST && !defined(LF_GRAD_PX_LOSS_HOST_IMPL))
+#include <algorithm>
 #include <atomic>
 #include <climits>
 #include <cmath>
@@ -24,11 +28,9 @@
 #include <fstream>
 #include <limits>
 #include <stdexcept>
-#include <string>
 #include <thread>
 #include <type_traits>
 #include <utility>
-#include <vector>
 #include <cfenv>
 #ifdef __linux__
 #include <sched.h>
@@ -55,11 +57,44 @@
 #else
 #define PX_ZIV_EXP_OK 0
 #endif
-#include "of3loss.h"
+#endif
 
 namespace px {
 
 using Bonds = std::vector<std::array<int, 2>>;   // (atom slot, atom slot): token * dense + slot
+
+struct Value { double mean = 0, weighted = 0; };   // (the mean squared error, and it times the noise weight)
+
+struct Frames { std::vector<std::array<int, 3>> f; std::vector<char> has; std::vector<int> centre; };
+
+// With a host object, only that translation unit sees the ISA-specific
+// implementation. Keep the header-only path for standalone callers.
+#if defined(LF_GRAD_PX_LOSS_HOST) && LF_GRAD_PX_LOSS_HOST && !defined(LF_GRAD_PX_LOSS_HOST_IMPL)
+namespace detail {
+const char* simdTier() noexcept;
+}  // namespace detail
+template <class F, class I>
+Bonds resolve(const std::string& path, int n, int dense, const F* exists, const I* names, const I* asym, const I* ri,
+              Bonds* permutation = nullptr);
+extern template Bonds resolve<float, int>(const std::string&, int, int, const float*, const int*, const int*, const int*, Bonds*);
+extern template Bonds resolve<double, int>(const std::string&, int, int, const double*, const int*, const int*, const int*, Bonds*);
+Bonds subset(const Bonds& b, int n, int dense, const std::vector<int>& keep);
+Value loss(const Bonds& b, const std::vector<double>& x, const std::vector<double>& xt, const std::vector<double>& gm,
+           double t, double sd, double scale, std::vector<double>* dx);
+Frames frames(const of3::Layout& L, const int* names, const float* refPos, const float* refMask, const int* uid);
+template <class R>
+double paeLoss(const Frames& F, int n, const std::vector<double>& x, const std::vector<double>& xt,
+               const std::vector<double>& gm, const R* logits, int K, double scale, double* g);
+extern template double paeLoss<float>(const Frames&, int, const std::vector<double>&, const std::vector<double>&,
+                                      const std::vector<double>&, const float*, int, double, double*);
+extern template double paeLoss<double>(const Frames&, int, const std::vector<double>&, const std::vector<double>&,
+                                       const std::vector<double>&, const double*, int, double, double*);
+#else
+#ifdef LF_GRAD_PX_LOSS_HOST_IMPL
+#define PX_LOSS_API
+#else
+#define PX_LOSS_API inline
+#endif
 
 namespace detail {
 
@@ -262,6 +297,11 @@ static inline int hwSimdMode() noexcept {
 #else
   return 0;
 #endif
+}
+
+PX_LOSS_API const char* simdTier() noexcept {
+  const int mode = hwSimdMode();
+  return mode >= 2 ? "AVX-512F" : (mode == 1 ? "AVX2" : "scalar");
 }
 
 // 106-bit double-double tables for Ziv-certified 0-ULP SIMD exp(double).
@@ -799,8 +839,8 @@ static inline bool packQuerySpan4(const char* s, size_t n, uint32_t& out, int& l
 
 // names: the batch's refAtomNameChars (four chars a slot, 32 subtracted, 0 none); exists: predDenseAtomMask
 template <class F, class I>
-inline Bonds resolve(const std::string& path, int n, int dense, const F* exists, const I* names, const I* asym, const I* ri,
-                     Bonds* permutation = nullptr) {
+PX_LOSS_API Bonds resolve(const std::string& path, int n, int dense, const F* exists, const I* names, const I* asym, const I* ri,
+                          Bonds* permutation = nullptr) {
   if (n < 0 || dense < 0) {
     throw std::invalid_argument("px::resolve: requires n >= 0 and dense >= 0");
   }
@@ -931,7 +971,7 @@ inline Bonds resolve(const std::string& path, int n, int dense, const F* exists,
 }
 
 // a crop's: the bonds whose two tokens it keeps, at their new places
-inline Bonds subset(const Bonds& b, int n, int dense, const std::vector<int>& keep) {
+PX_LOSS_API Bonds subset(const Bonds& b, int n, int dense, const std::vector<int>& keep) {
   if (n < 0 || dense <= 0) {
     throw std::invalid_argument("px::subset: requires n >= 0 and dense > 0");
   }
@@ -966,11 +1006,9 @@ inline Bonds subset(const Bonds& b, int n, int dense, const std::vector<int>& ke
   return out;
 }
 
-struct Value { double mean = 0, weighted = 0; };   // (the mean squared error, and it times the noise weight)
-
 // x the prediction, xt the truth, gm the resolved mask, [atoms * 3] / [atoms]; dx += scale * d(weighted)/dx
-inline Value loss(const Bonds& b, const std::vector<double>& x, const std::vector<double>& xt, const std::vector<double>& gm,
-                  double t, double sd, double scale, std::vector<double>* dx) {
+PX_LOSS_API Value loss(const Bonds& b, const std::vector<double>& x, const std::vector<double>& xt, const std::vector<double>& gm,
+                       double t, double sd, double scale, std::vector<double>* dx) {
   Value v;
   if (!(t > 0.0 && std::isfinite(t) && sd > 0.0 && std::isfinite(sd) && std::isfinite(scale))) return v;
   const double wt = (t * t + sd * sd) / ((t * sd) * (t * sd));
@@ -1040,8 +1078,7 @@ inline Value loss(const Bonds& b, const std::vector<double>& x, const std::vecto
 // atomised token's per structure, and orders a nucleotide's C3', C1', C4'). A pair (frame i, token j) counts when the
 // truth's three frame atoms and j's centre atom (CA, C1', the atomised token's own) are resolved; its bin the number of
 // squared boundaries linspace(0, 32, 65)^2 the squared error exceeds, clamped to 1..64, less one
-struct Frames { std::vector<std::array<int, 3>> f; std::vector<char> has; std::vector<int> centre; };
-inline Frames frames(const of3::Layout& L, const int* names, const float* refPos, const float* refMask, const int* uid) {
+PX_LOSS_API Frames frames(const of3::Layout& L, const int* names, const float* refPos, const float* refMask, const int* uid) {
   const int n = L.n, D = L.dense;
   Frames F;
   F.f.assign((size_t)std::max(0, n), {-1, -1, -1});
@@ -1234,8 +1271,8 @@ inline Frames frames(const of3::Layout& L, const int* names, const float* refPos
 }
 
 // logits [n * n * K], i the frame token; g += scale * d(loss)/d(logits)
-template <class R> inline double paeLoss(const Frames& F, int n, const std::vector<double>& x, const std::vector<double>& xt,
-                                         const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
+template <class R> PX_LOSS_API double paeLoss(const Frames& F, int n, const std::vector<double>& x, const std::vector<double>& xt,
+                                              const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
   if (n <= 0 || K <= 0 || !logits) return 0.0;
   auto finiteXYZ = [](const std::vector<double>& xyz, size_t atom) {
     if (atom >= xyz.size() / 3) return false;
@@ -1381,5 +1418,8 @@ template <class R> inline double paeLoss(const Frames& F, int n, const std::vect
   for (size_t uv = 0; uv < pairs; ++uv) sum += ceData[uv];
   return sum / den;
 }
+
+#undef PX_LOSS_API
+#endif
 
 }  // namespace px
