@@ -11,6 +11,7 @@
 #endif
 #else
 #ifndef LF_KSHARD
+#define LF_HOST_UNIT 4
 #define LF_KSHARD -1
 #define LF_DIFF_OWNER 0
 #define LF_ZERO_PART 6

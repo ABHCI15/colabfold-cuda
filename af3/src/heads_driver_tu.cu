@@ -1,6 +1,7 @@
 // Match the AF3 driver's includes, options and extern templates through
 // structural.cuh. The device pass stays empty, as in the other host drivers.
 #ifndef __CUDA_ARCH__
+#define LF_HOST_UNIT 3
 #define LF_AF3_HEADS_TU 1
 #define LF_AF3_HEADS_SPLIT 1
 #include "af3.cu"

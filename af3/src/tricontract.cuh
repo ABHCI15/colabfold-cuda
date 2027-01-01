@@ -133,7 +133,9 @@ inline int tri16Ld(int n, int np) {
 #ifndef LF_B200_BF16_1209
 #define LF_B200_BF16_1209 1
 #endif
-inline int bf16TileBig(bool nt, int m, int batch = 0) {
+LF_ONCE_H int bf16TileBig(bool nt, int m, int batch = 0)
+#if LF_BODY_H
+{
   // B200 (sm_100, C<=128) cuBLASLt 12.9.x (verified at cublasLtGetVersion() == 120901, CUDA 12.9.86)
   // zero-workspace splitk=1 overrides (5-round bidirectional median-of-5, >=3.0% faster than default).
   if (LF_B200_BF16_1209 && ccOf() == 100 && batch > 0 && batch <= 128 && m >= 208 && m <= 1408 && m % 16 == 0) {
@@ -196,6 +198,9 @@ inline int bf16TileBig(bool nt, int m, int batch = 0) {
   if (LF_TC_BIG89_TILES && ccOf() == 89 && gemm16Sms() >= 100 && m >= 696 && m < 1408) return m % 16 ? 20 : 18;
   return 0;
 }
+#else
+;
+#endif
 // Small Ada (sm_89, <=72 SMs, e.g. RTX 4070 Ti SUPER 66 SMs / RTX 4070 Ti 60 SMs): cuBLASLt's default batched pick falls to 64x64 (tile 15)
 // for square bf16 triangle contractions from np>=696, losing 1.15-2.55x across C=128/256 and both out_TN/inc_NT.
 // By default m=1408 keeps the baseline oneChannelFrom() selection.
@@ -330,10 +335,12 @@ inline LF_TLS bool TRI_F16_AB_MODEL = false;
 inline bool triF16Ab() { return LF_TRI_F16_AB && TRI_F16_AB_MODEL && ccOf() == 70; }
 // `abd`/`cd` are the operands' and the product's element types.  Both default to bf16, so every existing
 // caller is unchanged; they travel together because cuBLAS offers no f16-operand/bf16-product pair.
-inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn, int k, float alpha,
+LF_ONCE_H void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn, int k, float alpha,
                       const void* A, int lda, long long sA, const void* B, int ldb, long long sB,
                       void* Cm, int ldc, long long sC, int batch,
-                      cudaDataType abd = CUDA_R_16BF, cudaDataType cd = CUDA_R_16BF) {
+                      cudaDataType abd = CUDA_R_16BF, cudaDataType cd = CUDA_R_16BF)
+#if LF_BODY_H
+{
   const float zero = 0.f;
   const Bf16Sm89Pick s89 = bf16TileSm89Small(ta, tb, m, nn, k, batch);
   const Bf16Sm89Pick m89 = s89.tile ? s89 : bf16TileSm89Mid(ta, tb, m, nn, k, batch, abd, cd);
@@ -440,6 +447,15 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
   CB(cublasGemmStridedBatchedEx(H, ta, tb, m, nn, k, &alpha, A, abd, lda, sA, B, abd, ldb, sB, &zero,
     Cm, cd, ldc, sC, batch, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 }
+#else
+;
+#endif
+#ifndef LF_TRI_SXM_TILES
+#define LF_TRI_SXM_TILES 1
+#endif
+#ifndef LF_TRI_LD_TILES
+#define LF_TRI_LD_TILES 1
+#endif
 // The contraction in the OUTGOING layout for either direction (the incoming one's operands written transposed, RectMap's
 // T): p[c][i][j] = sum_k a[c][i][k] b[c][j][k], the contracted index contiguous in both - the only layout an FP8 GEMM
 // takes. fp8: a and b e4m3 (unscaled: the operands sit well inside its range - folds within 0.03 A of bf16's, emulated),
@@ -453,7 +469,9 @@ inline void bf16Gemms(cublasOperation_t ta, cublasOperation_t tb, int m, int nn,
 //   H100, B200: no one tile, so the square planes whose first offer is 1% or more slower (the mean 7-10%, 816 on an H100 70%). The winner
 //   hardly depends on the channels (320, 384 and 448 timed on the H100 too), so the idle planes of liveunits.cuh change nothing.
 // Timed with cuBLASLt 12.8's 16 offers; a release that offers other tiles falls back to its own first.
-inline int lt8Tile(int m, int n, int k, int lda, bool e8, int batch = 0) {
+LF_ONCE_H int lt8Tile(int m, int n, int k, int lda, bool e8, int batch = 0)
+#if LF_BODY_H
+{
   const int cc = ccOf();
   // ...but the denoiser's shapes (768 or 1,536 in, tokens x samples columns), on a small sm_120 card (an RTX PRO 4000, 70 SMs, the only
   // count timed): tile 18, 128 x 64, the same bytes. 768 -> 768 from 1,025 to 1,440 rows 17 to 24% less, 1,536 -> 768 1 to 7% from 704 and
@@ -478,12 +496,6 @@ inline int lt8Tile(int m, int n, int k, int lda, bool e8, int batch = 0) {
   }
   if (cc != 90 && cc != 100) return 20;
   if (m != n || n != k) return 0;
-#ifndef LF_TRI_SXM_TILES
-#define LF_TRI_SXM_TILES 1
-#endif
-#ifndef LF_TRI_LD_TILES
-#define LF_TRI_LD_TILES 1
-#endif
   static const int sms = [] { int dev = 0, n = 114; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
   const bool sxm = LF_TRI_SXM_TILES && cc == 90 && sms >= 128;
   if (cc == 90 && m == 1200 && lda == 1280 && (e8 || sxm)) return 201;
@@ -598,6 +610,9 @@ inline int lt8Tile(int m, int n, int k, int lda, bool e8, int batch = 0) {
   }
   return cc == 90 ? (e8 ? find(H8) : find(H16)) : (e8 ? find(B8) : find(B16));
 }
+#else
+;
+#endif
 // On 132-SM Hopper with cuBLASLt 13.3.0, keep the 800 x 800 product and widen its row stride to 832.
 // OpenBind-0 at 769..800 tokens rounds to this shape. Leave other library versions on their existing plans.
 inline bool tri8Wide800(int m, int batch) {
@@ -614,9 +629,11 @@ constexpr size_t FP8LT_WS = 1 << 20;
 constexpr size_t TRI_FP8_WS_LIMIT = 32u << 20;
 static_assert(FP8LT_WS <= TRI_FP8_WS_LIMIT);
 inline void fp8LtHold() { (void)scratch<unsigned char>("tri.fp8ws", FP8LT_WS); }
-inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, long long sA, const void* B, int ldb,
+LF_ONCE_H void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, long long sA, const void* B, int ldb,
                       long long sB, void* Cm, int ldc, long long sC, int batch, cudaDataType ct = CUDA_R_16BF, float beta = 0.f,
-                      bool fastAccum = true, float* amaxD = nullptr, const float* dScalePtr = nullptr) {
+                      bool fastAccum = true, float* amaxD = nullptr, const float* dScalePtr = nullptr)
+#if LF_BODY_H
+{
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc, ld; cublasLtMatmulAlgo_t algo; size_t ws; };
   static LF_TLS cublasLtHandle_t lt = nullptr;
   static LF_TLS float* dScale1 = nullptr;
@@ -709,6 +726,9 @@ inline void fp8GemmTN(int m, int n, int k, float alpha, const void* A, int lda, 
   const void* cPtr = (beta == 0.f) ? nullptr : Cm;
   CB(cublasLtMatmul(lt, pl.op, &alpha, A, pl.la, B, pl.lb, &beta, cPtr, pl.lc, Cm, pl.ld, &pl.algo, ws, pl.ws, STREAM));
 }
+#else
+;
+#endif
 // Off-grid 16-bit BF16 triangle contraction cuBLASLt tile selection on Hopper (WARP #717 / #717c / #927; review CODEX):
 // for off-grid widths in [592, 1408) (leaving benchmark grid widths untouched), avoids slow coop (custom & 4) and
 // 64-strip tiles (ltStripTile) on mapped cuBLASLt versions (12.8.4 / 13.1.1), and prefers tile 201 (176x128_64x5)
@@ -757,8 +777,10 @@ inline bool ltOffGridTile201(size_t ltVer, cublasLtHandle_t lt, cublasLtMatmulDe
   }
   return false;
 }
-inline bool ltFirstPlain(size_t ltVer, cublasLtHandle_t lt, cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t la, cublasLtMatrixLayout_t lb,
-                         cublasLtMatrixLayout_t lc, cublasLtMatrixLayout_t ld, int nReq, int m, cublasLtMatmulAlgo_t* algo) {
+LF_ONCE_H bool ltFirstPlain(size_t ltVer, cublasLtHandle_t lt, cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t la, cublasLtMatrixLayout_t lb,
+                         cublasLtMatrixLayout_t lc, cublasLtMatrixLayout_t ld, int nReq, int m, cublasLtMatmulAlgo_t* algo)
+#if LF_BODY_H
+{
   if (ltBenchWidth(m) || m < 592 || nReq < 2 || nReq > 16 || !ltOffGridVer(ltVer)) return false;
   cublasLtMatmulPreference_t pref; CB(cublasLtMatmulPreferenceCreate(&pref));
   size_t ws = 0;
@@ -795,10 +817,15 @@ inline bool ltFirstPlain(size_t ltVer, cublasLtHandle_t lt, cublasLtMatmulDesc_t
   if (readAll && leadCoop && firstStrip > 0) { *algo = res[firstStrip].algo; return true; }
   return false;
 }
+#else
+;
+#endif
 // H100 PCIe (CUDA 12.8) C=128 BF16 cuBLASLt tile table for square triangle contractions where Lt beats cublasGemmStridedBatchedEx
 // (keeps StridedEx for C>=256 wide models and np=1408 where StridedEx wins on real activations). Deterministic zero-workspace splitk=1 plans.
-inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
-                           const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p) {
+LF_ONCE_H bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
+                           const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p)
+#if LF_BODY_H
+{
   static const bool on = true && hopperKernels();
   static const int sms = [] { int dev = 0, n = 114; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev)); return n; }();
   const bool sxm = LF_TRI_SXM_TILES && sms >= 128;
@@ -872,6 +899,9 @@ inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int
   CB(cublasLtMatmul(lt, pl.op, &alpha, b, pl.l, a, pl.l, &zero, p, pl.l, p, pl.l, &pl.algo, nullptr, 0, STREAM));
   return true;
 }
+#else
+;
+#endif
 // A small sm_120 card (an RTX PRO 4000, 70 SMs, the only count timed), a plane under 496 (from there the planes are rounded to 32-byte
 // rows, LF_TRI_ROW32, and cuBLASLt's product is level or 6-10% ahead): the e4m3 contraction on f8k::triProd8K - the same bytes. 128
 // channels, between the kernels before and after it as the program runs them, every plane from 160 to 480 in 16s against cuBLASLt's
@@ -880,7 +910,9 @@ inline bool bf16ContractLt(int np, int ldA, size_t csA, int ldC, size_t csC, int
 #ifndef LF_TRI8_PROD12_HI_SM12
 #define LF_TRI8_PROD12_HI_SM12 1         // 1: enable triProd8K on high-SM sm_120 (sms >= 170) while working set C*np*np*4 <= L2
 #endif
-inline bool triProd8Takes(int np, int ldA, size_t csA, int ldC, size_t csC, int C, const void* a, const void* b, const void* p) {
+LF_ONCE_H bool triProd8Takes(int np, int ldA, size_t csA, int ldC, size_t csC, int C, const void* a, const void* b, const void* p)
+#if LF_BODY_H
+{
   const int cc = ccOf(), sms = gemm16Sms();
   const bool sm120Lo = (cc == 120 || cc == 121) && sms < 150 && np < 496 && np != 384;
   bool sm120Hi = false;
@@ -905,6 +937,9 @@ inline bool triProd8Takes(int np, int ldA, size_t csA, int ldC, size_t csC, int 
   return !(np & 15) && !(ldA & 15) && !(ldC & 15) && !(csA & 15) && !(csC & 7) &&
          ldA >= np && ldC >= np && !(((uintptr_t)a | (uintptr_t)b | (uintptr_t)p) & 15) && fitsSmem(f8a::triProd8Smem());
 }
+#else
+;
+#endif
 #endif
 inline void triContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b, __nv_bfloat16* p, bool fp8, int L = 0, int prodLim = -1) {
 #if LF_MX8TRI_LIVE_SM12 || LF_TRI_LIVE_PROD_SM89
@@ -968,10 +1003,12 @@ inline void triContractTN8(int np, int ld, size_t cs, int C, float alpha, const 
 inline void triContractTN8(int np, size_t cs, int C, float alpha, const void* a, const void* b, uint8_t* p) {
   triContractTN8(np, np, cs, C, alpha, a, b, p);
 }
-inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha, const void* a,
+LF_ONCE_H void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha, const void* a,
                             const void* b, void* p, bool planAll = false,
                             cudaDataType abd = CUDA_R_16BF, cudaDataType cd = CUDA_R_16BF,
-                            int planBatch = 0) {
+                            int planBatch = 0)
+#if LF_BODY_H
+{
   // The approximate dispatchers below are bf16-typed; off the bf16 arm they are skipped rather than
   // re-instantiated, and their own cc gates would exclude pre-Ampere anyway.
   const bool bf16ab = (abd == CUDA_R_16BF);
@@ -1278,5 +1315,8 @@ inline void triContractBf16(bool outgoing, int np, size_t cs, int C, float alpha
   if (outgoing) bf16Gemms(CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, alpha, b, np, cs, a, np, cs, p, np, cs, C, abd, cd);
   else bf16Gemms(CUBLAS_OP_N, CUBLAS_OP_T, np, np, np, alpha, a, np, cs, b, np, cs, p, np, cs, C, abd, cd);
 }
+#else
+;
+#endif
 
 

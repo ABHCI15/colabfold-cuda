@@ -199,7 +199,9 @@ inline std::vector<Segment>& segments() { static LF_TLS std::vector<Segment> v; 
 inline std::vector<Shared>& sharedPool() { static LF_TLS std::vector<Shared> p; return p; }
 // every segment holding nothing named given back - its kept buffers dropped from the pool, every rank's imports of its
 // peers' closed, then (after a barrier, so no peer still maps it) its own freed (collective)
-inline void freeIdle() {
+LF_ONCE_H void freeIdle()
+#if LF_BODY_H
+{
   auto& sg = segments(); auto& pl = sharedPool();
   for (size_t i = 0; i < pl.size();) { if (!sg[pl[i].seg].live) pl.erase(pl.begin() + i); else ++i; }
   for (auto& g : sg)
@@ -208,6 +210,9 @@ inline void freeIdle() {
   if (WORLD > 1) barrier();
   for (auto& g : sg) if (!g.dead && !g.live) { CK(cudaFree(g.local)); g.dead = true; }
 }
+#else
+;
+#endif
 // (--mem: the shared segments this rank holds - named, kept in the pool, freed)
 inline void segmentReport(const char* at) {
   if (!proc().mem || RANK != 0) return;
@@ -304,7 +309,9 @@ __global__ void peerCountK(PeerProbe p)
 ;
 #endif
 // (a stream of its own: STREAM may be capturing a graph)
-inline void probeSegment(const Segment& g, int segment) {
+LF_ONCE_H void probeSegment(const Segment& g, int segment)
+#if LF_BODY_H
+{
   constexpr size_t PAGE = 4096;
   if (WORLD == 1 || g.size < PAGE) return;
   const size_t all = g.size / PAGE;
@@ -332,8 +339,13 @@ inline void probeSegment(const Segment& g, int segment) {
     lfExit(1);
   }
 }
+#else
+;
+#endif
 // a new segment of `bytes` on every rank, each peer's opened (collective)
-inline int openSegment(size_t bytes, const std::string& name) {
+LF_ONCE_H int openSegment(size_t bytes, const std::string& name)
+#if LF_BODY_H
+{
   Segment g; g.size = bytes;
   // (devMalloc: where it is refused, the scratch pool's idle pages given back first - the sampler's, held by the pool
   // past its releaseScratch, refused a 12,103-token rank its 4.7 GB contacts slab with 4.1 GB said free)
@@ -369,10 +381,15 @@ inline int openSegment(size_t bytes, const std::string& name) {
   segments().push_back(g);
   return (int)segments().size() - 1;
 }
+#else
+;
+#endif
 // A buffer every rank holds `bytes` of, named so each rank finds its peers' copies: local is this rank's, peer[r]
 // rank r's (peer[RANK] == local). Collective: every rank asks for the same name, in the same order, at the same size -
 // so every rank's pool, segments and choices below are alike.
-inline Shared& shared(const std::string& name, size_t bytes) {
+LF_ONCE_H Shared& shared(const std::string& name, size_t bytes)
+#if LF_BODY_H
+{
   auto& m = sharedBuffers();
   auto it = m.find(name);
   if (it != m.end()) {
@@ -422,6 +439,9 @@ inline Shared& shared(const std::string& name, size_t bytes) {
   ++sg[s.seg].live;
   return m.emplace(name, s).first->second;
 }
+#else
+;
+#endif
 
 // Shared buffers whose names start with one of `prefixes` given back (collective while the ranks run; after the others
 // have left - rank 0 alone, WORLD 1 - it meets no one). KEEP: kept in the pool for the next shared() of about their size,
@@ -430,7 +450,9 @@ inline Shared& shared(const std::string& name, size_t bytes) {
 // - its own freed), the pool's buffers in those with it. FINAL: the ranks part at once - none closes a peer's segment
 // (the others exit; the driver frees theirs), rank 0 frees its own. The name is not asked for again.
 enum ReleaseMode { KEEP, FREE, FINAL };
-inline void release(const std::vector<std::string>& prefixes, ReleaseMode mode = KEEP) {
+LF_ONCE_H void release(const std::vector<std::string>& prefixes, ReleaseMode mode = KEEP)
+#if LF_BODY_H
+{
   auto& m = sharedBuffers();
   auto& pl = sharedPool();
   auto& sg = segments();
@@ -452,6 +474,9 @@ inline void release(const std::vector<std::string>& prefixes, ReleaseMode mode =
   }
   freeIdle();
 }
+#else
+;
+#endif
 // The fences, on the DEVICE: each rank's stream writes its arrival (a generation) into every rank's flags and waits
 // until every rank's has arrived in its own - so what each rank's stream did before its fence is done and visible to
 // the others when any of them moves past it. A host fence (the stream drained, then a host barrier) leaves every GPU
@@ -483,7 +508,9 @@ __global__ void arriveAndWaitK(DevFlags f)
 #else
 ;
 #endif
-inline DevFlags devFlags() {
+LF_ONCE_H DevFlags devFlags()
+#if LF_BODY_H
+{
   static LF_TLS DevFlags f{};
   static LF_TLS bool made = false;
   if (!made) {
@@ -502,6 +529,9 @@ inline DevFlags devFlags() {
   }
   return f;
 }
+#else
+;
+#endif
 inline void fence() {
   if (WORLD == 1) return;
   arriveAndWaitK<<<1, 32, 0, STREAM>>>(devFlags());

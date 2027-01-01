@@ -1662,7 +1662,9 @@ __global__ void transW2e4K(const half* __restrict__ w, uint8_t* __restrict__ out
 ;
 #endif
 struct TransW { half *w1 = nullptr, *w2 = nullptr; uint8_t *w1e = nullptr, *w2e = nullptr; float s1 = 1.f, s2 = 1.f; };
-inline TransW& getTransW(const std::string& Tn, int TI, bool need8) {
+LF_ONCE_H TransW& getTransW(const std::string& Tn, int TI, bool need8)
+#if LF_BODY_H
+{
   static std::map<std::string, TransW> cache;
   static const bool hook = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
   (void)hook;
@@ -1687,6 +1689,9 @@ inline TransW& getTransW(const std::string& Tn, int TI, bool need8) {
   }
   return w;
 }
+#else
+;
+#endif
 #ifndef LF_EF2_FULL_KEEP16
 #define LF_EF2_FULL_KEEP16 1
 #endif
@@ -1859,7 +1864,9 @@ inline void triOut(const __nv_bfloat16* prod, const half* t2, float* pair, int L
   if (PAIR16) launch(triOut90K<true>); else launch(triOut90K<false>);
 }
 struct TriOutW { half* wp = nullptr; uint8_t* w8 = nullptr; float sg = 1.f, sp = 1.f; };
-inline TriOutW& getTriOutW(const std::string& Tn, bool need8) {
+LF_ONCE_H TriOutW& getTriOutW(const std::string& Tn, bool need8)
+#if LF_BODY_H
+{
   static std::map<std::string, TriOutW> cache;
   static const bool hook = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
   (void)hook;
@@ -1879,6 +1886,9 @@ inline TriOutW& getTriOutW(const std::string& Tn, bool need8) {
   }
   return w;
 }
+#else
+;
+#endif
 // ---------------------------------------------------------------- host: the gated output kernel (a bf16 pair; the input kernel then wrote no t2)
 inline int outputMode(int L) {
   if (!fp8TriHopper()) return 0;
@@ -1889,7 +1899,9 @@ inline int outputMode(int L) {
 #endif
   return 1;
 }
-inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& Tn, float* dst = nullptr, float* output = nullptr, float cnScale = 16.f, float* amax = nullptr, int live = 0) {
+LF_ONCE_H void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, const std::string& Tn, float* dst = nullptr, float* output = nullptr, float cnScale = 16.f, float* amax = nullptr, int live = 0)
+#if LF_BODY_H
+{
   // (live: the product planes written; TMA fills the rest with zeros, the values a memset gave them)
   const uint64_t planesX = (live > 0 && live < CZ) ? (uint64_t)live : (uint64_t)CZ;
   if (dst == pair) dst = nullptr;
@@ -2016,6 +2028,9 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
   if (!attr) { smemAttrNamed(triOutG90K<0>, (size_t)G_SMEM, "tri90::triOutG90K"); attr = true; }
   triOutG90K<0><<<grid, NTHR, G_SMEM, STREAM>>>(p);
 }
+#else
+;
+#endif
 
 // ---- Fused parallel dual triangle output (Chai-1: dst = src + triOut(out) + triOut(in) in one pass over src/dst,
 // eliminating 1x src read + 1x dst read + 1x dst write = 420 MB/block, 100% bit-exact in both 8-bit and 16-bit!
@@ -2304,8 +2319,10 @@ __global__ void __launch_bounds__(NTHR, 1) triOutDual90K(const __grid_constant__
 ;
 #endif
 
-inline void triOutDual(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, float* pair, float* output,
-                       int L, int Lp, const std::string& Tn1, const std::string& Tn2) {
+LF_ONCE_H void triOutDual(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, float* pair, float* output,
+                       int L, int Lp, const std::string& Tn1, const std::string& Tn2)
+#if LF_BODY_H
+{
   const int e8 = outputMode(L);
   const TriOutW& tw1 = getTriOutW(Tn1, e8 != 0);
   const TriOutW& tw2 = getTriOutW(Tn2, e8 != 0);
@@ -2354,6 +2371,9 @@ inline void triOutDual(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, f
   else if (e8 == 2) run(triOutDual90K<2, 3>, DualLay<2, 3>::SMEM);
   else              run(triOutDual90K<0, 2>, DualLay<0, 2>::SMEM);
 }
+#else
+;
+#endif
 
 // ---- 3-in-1 fused parallel dual triangle output + 512-wide e4m3 pair transition (Chai-1 8-bit):
 // Computes dst = src + triOut(out) + triOut(in) + trans512(src) in ONE pass over src/dst, eliminating
@@ -2770,8 +2790,10 @@ __global__ void __launch_bounds__(NTHR, 1) triOutDualTrans90K(const __grid_const
 ;
 #endif
 
-inline bool triOutDualTrans(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, float* pair, float* output,
-                            int L, int Lp, const std::string& Tn1, const std::string& Tn2, const std::string& TrN) {
+LF_ONCE_H bool triOutDualTrans(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, float* pair, float* output,
+                            int L, int Lp, const std::string& Tn1, const std::string& Tn2, const std::string& TrN)
+#if LF_BODY_H
+{
   if (!(PAIR16 && fp8TriHopper() && outputMode(L) == 1 && smCount() >= 114)) return false;
   constexpr int TIK = 512;
   const TriOutW& tw1 = getTriOutW(Tn1, true);
@@ -2818,6 +2840,9 @@ inline bool triOutDualTrans(const __nv_bfloat16* prod1, const __nv_bfloat16* pro
   triOutDualTrans90K<<<(unsigned)std::min(p.num_tiles, smCount()), NTHR, DT_SMEM, STREAM>>>(p);
   return true;
 }
+#else
+;
+#endif
 
 #if LF_TRI90
 template <int OFFA, int OFFB, int SD = 1>
@@ -3326,8 +3351,10 @@ __global__ void __launch_bounds__(NTHR, 1) triOutDualTrans90F16K(const __grid_co
 #ifndef LF_TRIOUT_DUAL_TRANS16
 #define LF_TRIOUT_DUAL_TRANS16 1
 #endif
-inline bool triOutDualTrans16(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, float* pair, float* output,
-                              int L, int Lp, const std::string& Tn1, const std::string& Tn2, const std::string& TrN) {
+LF_ONCE_H bool triOutDualTrans16(const __nv_bfloat16* prod1, const __nv_bfloat16* prod2, float* pair, float* output,
+                              int L, int Lp, const std::string& Tn1, const std::string& Tn2, const std::string& TrN)
+#if LF_BODY_H
+{
   if (!(LF_TRIOUT_DUAL_TRANS16 && PAIR16 && hopperKernels() && use(L) && smCount() >= 114)) return false;
   constexpr int TIK = 512;
   const TriOutW& tw1 = getTriOutW(Tn1, false);
@@ -3380,6 +3407,9 @@ inline bool triOutDualTrans16(const __nv_bfloat16* prod1, const __nv_bfloat16* p
   }
   return true;
 }
+#else
+;
+#endif
 #else
 inline bool triOutDualTrans16(const __nv_bfloat16*, const __nv_bfloat16*, float*, float*,
                               int, int, const std::string&, const std::string&, const std::string&) { return false; }

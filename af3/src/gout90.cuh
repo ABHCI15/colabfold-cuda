@@ -884,8 +884,10 @@ __global__ void foldZeroSumRowsK(const half* __restrict__ src, int ldN, int n0,
 #else
 ;
 #endif
-inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, const float* g, const float* b,
-                                   float kShift = 0.f, float vShift = 0.f, bool deferVBias = false, const float** vCorrOut = nullptr, bool deferKBias = false) {
+LF_ONCE_H const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, const float* g, const float* b,
+                                   float kShift = 0.f, float vShift = 0.f, bool deferVBias = false, const float** vCorrOut = nullptr, bool deferKBias = false)
+#if LF_BODY_H
+{
   struct Key {
     const half* w; int ldN, n0, N; const float *g, *b; int ksKey, vsKey, drop; bool deferV, deferK;
     bool operator<(const Key& o) const { return std::tie(w, ldN, n0, N, g, b, ksKey, vsKey, drop, deferV, deferK) < std::tie(o.w, o.ldN, o.n0, o.N, o.g, o.b, o.ksKey, o.vsKey, o.drop, o.deferV, o.deferK); }
@@ -934,6 +936,9 @@ inline const half* foldZeroSumRows(const half* src, int ldN, int n0, int N, cons
   made[key] = Entry{ d, vc };
   return d;
 }
+#else
+;
+#endif
 // Prepack F16 SwiGLU W1 [128][1024] + W2 [512][128] into one contiguous half[24][128][64] in ring order
 __global__ void packF16RingK(const half* __restrict__ w1, const half* __restrict__ w2, half* __restrict__ dst, int dropBits = 0)
 #if LF_OWN(0)
@@ -1022,7 +1027,9 @@ __global__ void absMaxBitsK(const half* w, size_t n, int* out)
 #else
 ;
 #endif
-inline std::pair<const uint8_t*, float> packGoE8(const half* wKm) {
+LF_ONCE_H std::pair<const uint8_t*, float> packGoE8(const half* wKm)
+#if LF_BODY_H
+{
   static LF_TLS std::unordered_map<const half*, std::pair<uint8_t*, float>> cache;
   static LF_TLS int* dMx = nullptr;
   static LF_TLS bool hooked = false;
@@ -1051,6 +1058,9 @@ inline std::pair<const uint8_t*, float> packGoE8(const half* wKm) {
   cache[wKm] = { dst, sc };
   return { dst, sc };
 }
+#else
+;
+#endif
 __global__ void packQkvE8PrK(const half* __restrict__ src, int ldN, int n0,
                              const float* __restrict__ g, const float* __restrict__ b,
                              uint8_t* __restrict__ dstW, float* __restrict__ dstInvSc, float* __restrict__ dstBi,
@@ -1093,7 +1103,9 @@ __global__ void packQkvE8PrK(const half* __restrict__ src, int ldN, int n0,
 ;
 #endif
 struct QkvE8PrPack { const uint8_t* w; const float* invSc; const float* bi; const float* vCorr = nullptr; };
-inline QkvE8PrPack packQkvE8Pr(const half* src, int ldN, int n0, int N, const float* g, const float* b, float kShift = 0.f, float vShift = 0.f, bool deferVBias = false, bool deferKBias = false) {
+LF_ONCE_H QkvE8PrPack packQkvE8Pr(const half* src, int ldN, int n0, int N, const float* g, const float* b, float kShift = 0.f, float vShift = 0.f, bool deferVBias = false, bool deferKBias = false)
+#if LF_BODY_H
+{
   struct Key {
     const half* w; int ldN, n0, N; const float *g, *b; int ksKey, vsKey; bool deferV, deferK;
     bool operator<(const Key& o) const { return std::tie(w, ldN, n0, N, g, b, ksKey, vsKey, deferV, deferK) < std::tie(o.w, o.ldN, o.n0, o.N, o.g, o.b, o.ksKey, o.vsKey, o.deferV, o.deferK); }
@@ -1140,6 +1152,9 @@ inline QkvE8PrPack packQkvE8Pr(const half* src, int ldN, int n0, int N, const fl
   cache[key] = res;
   return res;
 }
+#else
+;
+#endif
 inline float pairKShift() {
   static const float ks = 4.f;
   return (lfmath::allowApprox() && !fl90::PV_HACC_HOLD && !fl90::PV_HACC_OFF) ? ks : 0.f;
@@ -7143,7 +7158,9 @@ inline bool gtTinEdgeOn(int n) {
   if constexpr (LF_GT3_TIN8_EDGE_MODE == 2) return rem > 0 && rem <= 48 && n >= 64;
   return (n >= 577 && rem > 16 && rem <= 32) || (n >= LF_GT3_TIN8_MIN && rem > 0 && rem <= 16);
 }
-inline bool canFuseTin8(int n) {
+LF_ONCE_H bool canFuseTin8(int n)
+#if LF_BODY_H
+{
   const bool e8On = fp8Phase90();
   const FuseTrans& ft = FUSE_TRANS;
   if (!e8On || !lfmath::allowApprox() || !haccAllowed() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || !gt3Ab()) return false;
@@ -7166,8 +7183,13 @@ inline bool canFuseTin8(int n) {
   if (fWaves * 100 > tWaves * 110) return false;
   return gt3Use(n * tilesRow, sms);
 }
+#else
+;
 #endif
-inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
+#endif
+LF_ONCE_H bool runGateTrans(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr)
+#if LF_BODY_H
+{
   static const bool enabled = true;
   static const bool edgeEnabled = true;
   if (!enabled) return false;
@@ -7939,6 +7961,9 @@ inline bool runGateTrans(const half* gathered, const half* Wout, const float* ob
   FUSE_TRANS.doneRows += rows;
   return true;
 }
+#else
+;
+#endif
 #endif
 
 #if !defined(LF_GOUT90_TU)
@@ -8073,7 +8098,9 @@ inline bool canConsumeGatherE8(int n, bool tr, bool hasOb, bool hasQb) {
   }
 }
 
-inline bool run(bool pair16, const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
+LF_ONCE_H bool run(bool pair16, const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr)
+#if LF_BODY_H
+{
   static const bool hopper = hopperKernels();
   if (!hopper || !pair16 || n < 64 || q0 % n || rows % n || rows < (size_t)h90Min() * h90Min()) {
     if (fl90::GATE_OUT.gatherE8) { fprintf(stderr, "gout90::run: unconsumed gatherE8 (early return)\n"); lfExit(1); }
@@ -8111,5 +8138,8 @@ inline bool run(bool pair16, const half* gathered, const half* Wout, const float
 #endif
   return true;
 }
+#else
+;
+#endif
 #endif
 }  // namespace gout90

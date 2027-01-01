@@ -171,9 +171,11 @@ struct SlidingReader {
 // Check every record boundary in either format before trusting a published cache.
 // When outRecs != nullptr, retains parsed header metadata from the same validating walk
 // (committed only after every shard in `done` passes validation).
-inline std::vector<std::string> weightCacheShards(const std::string& dir,
+LF_ONCE_O std::vector<std::string> weightCacheShards(const std::string& dir,
                                                   std::vector<WeightCacheRecord>* outRecs = nullptr,
-                                                  int fileOffset = 0) {
+                                                  int fileOffset = 0)
+#if LF_BODY_O
+{
   std::vector<std::string> files;
   std::vector<WeightCacheRecord> localRecs;
   std::ifstream done(dir + "/done");
@@ -250,8 +252,13 @@ inline std::vector<std::string> weightCacheShards(const std::string& dir,
   }
   return files;
 }
+#else
+;
+#endif
 
-inline std::string weightCacheTemporary(const std::string& dir) {
+LF_ONCE_O std::string weightCacheTemporary(const std::string& dir)
+#if LF_BODY_O
+{
   // (called with the cache's lock held, so nothing else is writing beside it: a damaged published cache and any
   // <dir>.part.* left by a process that died mid-write are deleted, not kept - each can be several GB)
   auto removeTree = [](const std::string& path) {
@@ -277,8 +284,13 @@ inline std::string weightCacheTemporary(const std::string& dir) {
   chmod(tmp.c_str(), 0755);       // (mkdtemp makes it 0700: the published cache is shared, like the weights it holds)
   return tmp;
 }
+#else
+;
+#endif
 
-inline void weightCacheComplete(const std::string& tmp, const std::vector<std::string>& names) {
+LF_ONCE_O void weightCacheComplete(const std::string& tmp, const std::vector<std::string>& names)
+#if LF_BODY_O
+{
   std::ofstream done(tmp + "/done"), sizes(tmp + "/sizes");
   for (auto& name : names) {
     struct stat st;
@@ -291,10 +303,15 @@ inline void weightCacheComplete(const std::string& tmp, const std::vector<std::s
     fprintf(stderr, "incomplete weight cache %s\n", tmp.c_str()); LF_WEIGHTCACHE_EXIT(1);
   }
 }
+#else
+;
+#endif
 
-inline std::vector<std::string> blobShards(const std::string& blob,
+LF_ONCE_O std::vector<std::string> blobShards(const std::string& blob,
                                            std::vector<WeightCacheRecord>* outRecs = nullptr,
-                                           int fileOffset = 0) {
+                                           int fileOffset = 0)
+#if LF_BODY_O
+{
   std::string dir = blob + ".raw";
   auto listed = [&]() { return weightCacheShards(dir, outRecs, fileOffset); };
   if (auto have = listed(); !have.empty()) return have;
@@ -367,14 +384,19 @@ inline std::vector<std::string> blobShards(const std::string& blob,
   if (rename(tmp.c_str(), dir.c_str())) { fprintf(stderr, "cannot write %s\n", dir.c_str()); LF_WEIGHTCACHE_EXIT(1); }
   return listed();
 }
+#else
+;
+#endif
 
 // A blob's companion `<model>.lm.npz` (af3-any-model's ESMFold2: its language-model shim, published beside the blob):
 // numpy's zip of .npy arrays, stored uncompressed. Written ONCE as blob records - scope `lm`, the array's name - into
 // `<npz>.raw/000`, so the blob's own reader takes them as one more shard. Only what numpy writes for these: stored
 // members (method 0), little-endian float32, C order; anything else is refused by name.
-inline std::vector<std::string> npzShards(const std::string& npz,
+LF_ONCE_O std::vector<std::string> npzShards(const std::string& npz,
                                           std::vector<WeightCacheRecord>* outRecs = nullptr,
-                                          int fileOffset = 0) {
+                                          int fileOffset = 0)
+#if LF_BODY_O
+{
   std::string dir = npz + ".raw", shard = dir + "/000";
   if (auto have = weightCacheShards(dir, outRecs, fileOffset); !have.empty()) return have;
   WeightCacheLock cacheLock(dir + ".lock");
@@ -498,6 +520,9 @@ inline std::vector<std::string> npzShards(const std::string& npz,
   }
   return {shard};
 }
+#else
+;
+#endif
 
 // a blob directory's companion *.lm.npz ("" for none)
 inline std::string findNpz(const std::string& dir) {
@@ -543,8 +568,10 @@ inline std::string findBlob(const std::string& dir) {
 
 // Build BRec entries from in-memory metadata collected during weightCacheShards()'s single validating walk.
 // Preserves exact insertion order (blob shards then optional NPZ shards; last same-name record wins).
-inline std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecordsFromCache(
-    const std::vector<std::string>& shards, const std::vector<WeightCacheRecord>& rawRecs, bool forWalk) {
+LF_ONCE_O std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecordsFromCache(
+    const std::vector<std::string>& shards, const std::vector<WeightCacheRecord>& rawRecs, bool forWalk)
+#if LF_BODY_O
+{
   // rawRecs owns every shape for the duration of this walk, including overwritten names.
   struct Rec { const WeightCacheRecord* raw; size_t elements; };
   std::map<std::string, Rec> recs;
@@ -603,3 +630,6 @@ inline std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecor
   }
   return out;
 }
+#else
+;
+#endif

@@ -3376,14 +3376,19 @@ inline bool flash2RWideKeysFor(int n) {
 // will flash2R1Strided take this device's unmasked 32-wide attention (so a caller may pass no bias at all)
 inline bool flash2R1Takes() { return fitsSmem(fa2Stage<32, 2, 48, 2, 2>()); }
 template <bool NB = false>
-bool flash2R1Strided(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale,
+LF_ONCE_H bool flash2R1Strided(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale,
                      const float* qBias, size_t rowStride = 0, size_t posStride = 0, size_t outRowStride = 0,
-                     size_t outPosStride = 0) {
+                     size_t outPosStride = 0)
+#if LF_BODY_H
+{
   constexpr int BK = NB ? 48 : 32;
   if (!fitsSmem(fa2Stage<32, 2, BK, 2, 2>())) return false;
   flashGrid2RRun<32, 2, BK, 2, 2, NB, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias, rowStride, posStride, outRowStride, outPosStride);
   return true;
 }
+#else
+;
+#endif
 template <int D, int WARPS, bool MASKED, int BK = FA_BK, bool REG = false,
           int MINB = (D == 48 && WARPS == 4 && BK == 48 && !REG) ? 4 : 1> void setFlashSmem() {
   static LF_TLS bool done = false;
@@ -4703,7 +4708,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8hSm12K(const half* _
 #else
 ;
 #endif
-inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
+LF_ONCE_H bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
                                 half* out, int n, int NK, int heads, size_t rows, float scale, const float* qBias,
                                 int spec, bool tc, bool q8 = false
 #if LF_GRID_QG_PACK
@@ -4888,7 +4893,7 @@ inline bool flash8L2Sm12Try(const half* qkvg, const uint8_t* K8, const uint8_t* 
   return true;
 }
 #endif
-inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, const half* bias, int stride, half* out, int n,
+LF_ONCE_H void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, const half* bias, int stride, half* out, int n,
                       int heads, size_t rows, float scale, const float* qBias, int spec = -1, bool vtDone = false,
                       bool tc = true, bool q8 = false
 #if LF_GRID_QG_PACK
@@ -4904,7 +4909,9 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
 #if LF_FL8_SP_SEER_SM12 || LF_FL8_SP_SEER_SM100
                       , int spRowBase = -1
 #endif
-                      ) {
+                      )
+#if LF_BODY_H
+{
   // vtDone: V8 is flash8's transposed V already (gridInK's vt8), and fp8VtK is skipped; tc false: flash8 (mma.sync) where
   // tcgen05 would run (a B200), which --bench-grid and test_flash_tc5 compare it against
   if (n < 64) tc = false;       // (flashTc faults on a B200 with fewer keys than its one 64-key tile)
@@ -5127,6 +5134,9 @@ inline void flash8Run(const half* qkvg, const uint8_t* K8, const uint8_t* V8, co
   if ((LF_FLASH8_2X2 & 1 && ccOf() == 89 && (sms > 70 || n >= 1024)) || (LF_FLASH8_2X2 & 2 && (ccOf() == 120 || ccOf() == 121))) go(std::integral_constant<int, 2>{});
   else go(std::integral_constant<int, 4>{});
 }
+#else
+;
+#endif
 #if LF_GRID_LINES
 inline constexpr int F8_LINES_SMEM = 2 * (2 * 4096 + 96 * 72 * 2);      // (flash8Tail96's; the 64-query form's is a KB less)
 // can flash8LinesRun take a projection's output in that order (asked by gp12::run before it writes one)
@@ -5385,7 +5395,7 @@ inline void flashTcDispatch(const half* qkvg, const uint8_t* K8, const uint8_t* 
 }
 #endif
 #if LF_FLASH8H_SM12 && LF_FP8_ATTN
-inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
+LF_ONCE_H bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride,
                                 half* out, int n, int NK, int heads, size_t rows, float scale, const float* qBias,
                                 int spec, bool tc, bool q8
 #if LF_GRID_QG_PACK
@@ -5397,7 +5407,9 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
 #if LF_FL8_SP_SEER_SM12 != 0
                                 , int spRowBase
 #endif
-                                ) {
+                                )
+#if LF_BODY_H
+{
   if (!tc || spec >= 0 || !lfmath::allowApprox() || fl90::PV_HACC_OFF || fl90::PV_HACC_HOLD || !fp8Attn() ||
       (!(LF_HACC_SM89 && ccOf() == 89) && ccOf() != 120 && ccOf() != 121) || rows == 0 || n <= 0 || (stride % 8) != 0 || !bias ||
       (((uintptr_t)bias | (uintptr_t)qkvg | (uintptr_t)out | (uintptr_t)K8 | (uintptr_t)Vt8) & 15))
@@ -5662,6 +5674,9 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
       );
   return true;
 }
+#else
+;
+#endif
 #endif
 #include "tok90.cuh"
 #include "diffattn80.cuh"
@@ -5860,8 +5875,10 @@ inline bool flashGrid2RSm86Try(const half* qkvg, const half* bias, int stride, O
 #endif
 template <int D, int WARPS, int BK = FA_BK, bool REG = false,
           int MINB = (D == 48 && WARPS == 4 && BK == 48 && !REG) ? 4 : 1>
-void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
-                      int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias) {
+LF_ONCE_H void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
+                      int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias)
+#if LF_BODY_H
+{
   if (const size_t per = 65535 / heads; rows > per) {     // (grid.y stops at 65,535, as in flashGrid2RRun)
 #if LF_ROWCOL8
     if (fl90::E8_BUF_ONLY) { fprintf(stderr, "flashGrid: e8BufOnly reached row-sliced fallback (n=%d, rows=%zu)\n", n, rows); lfExit(1); }
@@ -5948,6 +5965,9 @@ void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const floa
   flashGridHalf<D, WARPS, false, BK, REG, MINB><<<grid, 32 * WARPS, bytes, STREAM>>>(
     qkvg, bias, stride, mask, out, n, heads, r0, tr, scale, qBias, 0, 0, 0, 0, FLASH_QLO, FLASH_QHI, FLASH_BIAS_ROWS);
 }
+#else
+;
+#endif
 // sm_120/sm_121 (GeForce Blackwell, 100 KB SMEM, 2x FP16-accum TC): lower flashGrid2R<48,4,48> crossover
 // from 1280 to 640 for multi-sample diffusion (rows > 1), avoiding the +821 ms L=1000->1200 flashGridHalf cliff.
 // Default-precision kernel already used for n >= 1280; --define=LF_TOK2R_SM12=0 restores baseline.

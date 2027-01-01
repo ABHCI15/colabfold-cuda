@@ -2,6 +2,7 @@
 // wide-pair (C in {256, 320, 384, 448, 512}) tcgen05 triangle kernels (triOutWide + triInWide).
 // Included only when LF_TC5_WIDE && defined(LF_AF3_MAIN_TU). Zero -lcuda; all TMA maps pre-encoded before launch.
 #pragma once
+#include "host_once.h"
 #include "tc5wide.h"
 #include <algorithm>
 #include <array>
@@ -32,7 +33,9 @@ inline bool tryMap3L2(CUtensorMap& m, CUtensorMapDataType t, const void* p,
 
 // Lossless K-major weight transpose cache (zero mantissa truncation in all 4 modes; capture-safe via relaxed
 // dedicated non-blocking side stream and freed on FORGET_HOOKS, matching tc5f16host.cuh's kMajorExact lifecycle).
-inline const half* kMajorExact(const half* w, int K, int N) {
+LF_ONCE_H const half* kMajorExact(const half* w, int K, int N)
+#if LF_BODY_H
+{
   static LF_TLS std::map<std::tuple<const half*, int, int>, half*> made;
   static LF_TLS std::vector<half*> slabs;
   static LF_TLS size_t slabUsed = 0, slabSize = 0;
@@ -72,6 +75,9 @@ inline const half* kMajorExact(const half* w, int K, int N) {
   made[key] = d;
   return d;
 }
+#else
+;
+#endif
 
 // Wide exact-FP16 triangleOut on B200 tcgen05 (C in {256, 320, 384, 448, 512}, full K=C and LIVE K<C).
 template <int C>

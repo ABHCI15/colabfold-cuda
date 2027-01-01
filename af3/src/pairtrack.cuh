@@ -119,7 +119,9 @@ layerNormK(const TI* in, TO* out, size_t rows, int C, const float* __restrict__ 
 ;
 #endif
 template <class TI, class TO>
-inline void launchLayerNorm(const TI* in, TO* out, size_t rows, int C, const float* scale, const float* offset) {
+LF_ONCE_H void launchLayerNorm(const TI* in, TO* out, size_t rows, int C, const float* scale, const float* offset)
+#if LF_BODY_H
+{
   unsigned nb = (unsigned)((rows + 7) / 8);
   switch (C) {
     case 64: layerNormK<TI, TO, 64><<<nb, 256, 0, STREAM>>>(in, out, rows, 64, scale, offset); return;
@@ -133,6 +135,9 @@ inline void launchLayerNorm(const TI* in, TO* out, size_t rows, int C, const flo
     default: layerNormK<TI, TO, 0><<<nb, 256, 0, STREAM>>>(in, out, rows, C, scale, offset); return;
   }
 }
+#else
+;
+#endif
 template <class TI, class TO>
 void layerNorm(const TI* in, TO* out, size_t rows, int C, const std::string& w) {
   launchLayerNorm<TI, TO>(in, out, rows, C, W(w + "Scale"), W(w + "Offset"));
@@ -362,11 +367,16 @@ void swiglu(const T* wide, T* gated, size_t rows, int I, bool up = false) {
 }
 // a conditioned transition's first weight: transition1, or [transition1 | ffwAToB] where the
 // bundle carries boltz2's up-gate (one GEMM for both)
-inline std::string upGatedTransition1(const std::string& B, int C, int I, bool& up) {
+LF_ONCE_H std::string upGatedTransition1(const std::string& B, int C, int I, bool& up)
+#if LF_BODY_H
+{
   up = hasW(B + ".ffwAToB");
   if (!up) return B + ".ffwTransition1";
   return concatColumns(B + ".ffwTransition1|aToB~", C, {{B + ".ffwTransition1", 2 * I, false}, {B + ".ffwAToB", I, false}});
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- fused weights
 // The triangle's projection and gate as one (C, 4C) matrix: [projection (2C) | gate (2C)].
@@ -376,10 +386,15 @@ inline std::string projectionGate(const std::string& pre, int C, int H) {
 }
 // q, k, v and the gate as one (C, 4W) matrix. The grid attention stores q, k and the gate
 // (out, in) and v (in, out); `transposedQkg` says whether that holds.
-inline std::string qkvgWeight(const std::string& pre, int C, int Wd, bool transposedQkg) {
+LF_ONCE_H std::string qkvgWeight(const std::string& pre, int C, int Wd, bool transposedQkg)
+#if LF_BODY_H
+{
   return concatColumns(pre + ".qkvg~", C, {{pre + ".qProjection", Wd, transposedQkg}, {pre + ".kProjection", Wd, transposedQkg},
                                           {pre + ".vProjection", Wd, false}, {pre + ".gatingQuery", Wd, transposedQkg}});
 }
+#else
+;
+#endif
 
 // From how many tokens the 128-channel triangle's product is written in e4m3 from the second pass on (Hopper, --fp8 --approx). WARP: 384.
 #ifndef LF_PROD8_MIN
@@ -2330,7 +2345,9 @@ inline int triangleWideContractM(int n, int np8) {
   const int m0 = triangleContractM(n);
   return (m0 == 1200 || m0 >= np8) ? np8 : m0;
 }
-inline int trianglePlaneSize(int n, int C) {
+LF_ONCE_H int trianglePlaneSize(int n, int C)
+#if LF_BODY_H
+{
   const int m = trianglePlaneM(n);
   if (n >= 640 && triangle16Ld() && (m * 2) % 128) return (m + 63) / 64 * 64;
   const int g = triangle8LdGran();
@@ -2365,6 +2382,9 @@ inline int trianglePlaneSize(int n, int C) {
   if (LF_TRI_ROW32_ADA && ccOf() == 89 && fp8Tensor() && C <= 256 && m >= 880) return (m + 31) / 32 * 32;
   return m;
 }
+#else
+;
+#endif
 inline int trianglePlaneM(int n) {
   int np8 = (n + 15) / 16 * 16;
   {
@@ -2417,8 +2437,10 @@ inline LF_TLS OutIn16 OUTIN16;
 #else
 #define AF3_OUTIN16 0
 #endif
-inline void triangle256Bf16(float* pair, const float* mask, int n, int np, const std::string& pre,
-                            bool outgoing, float alpha, float* residual, float* output = nullptr) {
+LF_ONCE_H void triangle256Bf16(float* pair, const float* mask, int n, int np, const std::string& pre,
+                            bool outgoing, float alpha, float* residual, float* output = nullptr)
+#if LF_BODY_H
+{
   constexpr int C = tri90::CZ;
   np = tri16Ld(n, np);
   const size_t plane = (size_t)np * np;
@@ -2472,11 +2494,16 @@ inline void triangle256Bf16(float* pair, const float* mask, int n, int np, const
   }
   tri90::triOutGated(prod, pair, n, np, pre + ".", residual, output, 16.f, nullptr, K);   // (planes [K, C): zeros from the TMA bound)
 }
+#else
+;
+#endif
 
 // For the first update of a parallel block, read the residual from the input
 // but store the result in a different buffer. Later updates add in place there.
-inline void triangle256(float* pair, const float* mask, int n, int np8, const std::string& pre, bool outgoing,
-                        __nv_bfloat16* pb, float* residual, float* output = nullptr) {
+LF_ONCE_H void triangle256(float* pair, const float* mask, int n, int np8, const std::string& pre, bool outgoing,
+                        __nv_bfloat16* pb, float* residual, float* output = nullptr)
+#if LF_BODY_H
+{
   constexpr int C = tri90::CZ;
   static const bool ldAlign = true;
   const int ld8 = (ldAlign && np8 != n && tri90::smCount() == 114)
@@ -2493,12 +2520,17 @@ inline void triangle256(float* pair, const float* mask, int n, int np8, const st
   // (planes [K, C) were not contracted: the output kernel's TMA reads them as zeros past its plane bound, so they need no memset)
   tri90::triOutGated(pb, pair, n, np8, pre + ".", residual, output, 16.f, nullptr, K);
 }
+#else
+;
+#endif
 #include "chai_triout90_host.cuh"
 // Fused dual parallel triangles (Chai-1): compute both outgoing and incoming contractions off src,
 // then fuse both gated outputs (and optionally the 512-wide pair transition) into one pass over src -> dst.
-inline bool triangle256DualBf16(float* pair, const float* mask, int n, int np,
+LF_ONCE_H bool triangle256DualBf16(float* pair, const float* mask, int n, int np,
                                 const std::string& preOut, const std::string& preIn, float alpha, float* output,
-                                const std::string& preTrans = "") {
+                                const std::string& preTrans = "")
+#if LF_BODY_H
+{
   constexpr int C = tri90::CZ;
   np = tri16Ld(n, np);
   const size_t plane = (size_t)np * np;
@@ -2526,9 +2558,14 @@ inline bool triangle256DualBf16(float* pair, const float* mask, int n, int np,
   tri90::triOutDual(prod1, prod2, pair, output, n, np, preOut + ".", preIn + ".");
   return false;
 }
-inline bool triangle256Dual(float* pair, const float* mask, int n, int np8,
+#else
+;
+#endif
+LF_ONCE_H bool triangle256Dual(float* pair, const float* mask, int n, int np8,
                             const std::string& preOut, const std::string& preIn, float* output,
-                            const std::string& preTrans = "") {
+                            const std::string& preTrans = "")
+#if LF_BODY_H
+{
   constexpr int C = tri90::CZ;
   static const bool ldAlign = true;
   const int ld8 = (ldAlign && np8 != n && tri90::smCount() == 114)
@@ -2551,6 +2588,9 @@ inline bool triangle256Dual(float* pair, const float* mask, int n, int np8,
   tri90::triOutDual(pb1, pb2, pair, output, n, np8, preOut + ".", preIn + ".");
   return false;
 }
+#else
+;
+#endif
 // Called both before arming the Hopper fusion and by triangle itself. Both
 // directions use the same planes even when the input kernel runs separately.
 template <class T>
@@ -4668,9 +4708,14 @@ __global__ void biasFromRawRowsK(const float* raw, TB* bias, size_t r0, size_t c
 ;
 #endif
 // a (C, k) weight zero-padded to (C, kp) columns
-inline std::string paddedColumns(const std::string& w, int C, int k, int kp) {
+LF_ONCE_H std::string paddedColumns(const std::string& w, int C, int k, int kp)
+#if LF_BODY_H
+{
   return concatColumns(w + "~pad" + std::to_string(kp), C, {{w, k, false}, {"", kp - k, false}});
 }
+#else
+;
+#endif
 // pair[(r, j) or (j, r)] += out[r][j], eight channels a thread for bf16+f16 (else four)
 template <class PT = float, class TO = float>
 __global__ void __launch_bounds__(256, 6)
@@ -8869,8 +8914,10 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
 }
 
 // Run parallel gridRow + gridCol and fuse both output projections into ONE K=2*Wd GEMM into dst.
-inline bool gridAttentionJoined256(float* src, float* dst, const float* mask, int n, int C,
-                                   const std::string& preRow, const std::string& preCol, bool swapBias) {
+LF_ONCE_H bool gridAttentionJoined256(float* src, float* dst, const float* mask, int n, int C,
+                                   const std::string& preRow, const std::string& preCol, bool swapBias)
+#if LF_BODY_H
+{
   static const bool joinOn = true;
   if (!joinOn || !PAIR16 || !MASK_ALL_ONES || TIGHT_STACK || mg::splitting(src) || C != 256) return false;
   const int heads = (int)M.meta(preRow + ".heads"), D = (int)M.meta(preRow + ".dimension"), Wd = heads * D;
@@ -8962,6 +9009,9 @@ inline bool gridAttentionJoined256(float* src, float* dst, const float* mask, in
                   dst, CUDA_R_16BF, C, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
   return true;
 }
+#else
+;
+#endif
 
 // Whether a pairformer stack can hold its pair in bf16 (PAIR16): every update it would run has a bf16 form - the
 // 128-channel fused triangle (or, where that does not fit, the streaming one from FUSED_WIDE_MIN_TOKENS), the fused

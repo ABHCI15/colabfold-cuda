@@ -1103,7 +1103,9 @@ __global__ void probeK(int* o)
 #else
 ;
 #endif
-inline bool ready() {
+LF_ONCE_H bool ready()
+#if LF_BODY_H
+{
   static LF_TLS int on = -1;
   if (on < 0) {
     int dev = 0, major = 0, minor = 0;
@@ -1119,6 +1121,9 @@ inline bool ready() {
   }
   return on == 1;
 }
+#else
+;
+#endif
 inline CUtensorMap map3(CUtensorMapDataType t, const void* p, std::array<uint64_t, 3> dims, std::array<uint64_t, 2> strides,
                         std::array<uint32_t, 3> box, CUtensorMapSwizzle sw) {
   CUtensorMap m;
@@ -1141,7 +1146,7 @@ inline CUtensorMap map4(CUtensorMapDataType t, const void* p, std::array<uint64_
 constexpr int TC_GROUP = 8;     // the block order's row groups
 // the attention from qkvg's q and gate (f16, [row][pos][4W]), K8 (e4m3 [row][pos][W]) and Vt8 (fp8VtK's [row][W][NK])
 template <int R, bool ALLOW_SPARSE = (R == 3)>
-inline void flashTcRunR(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride, half* out, int n,
+LF_ONCE_H void flashTcRunR(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride, half* out, int n,
                         int heads, size_t rows, float scale, const float* qBias
 #if LF_VSMOOTH_SM100
                         , const float* vCorr = nullptr
@@ -1149,7 +1154,9 @@ inline void flashTcRunR(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
 #if LF_FL8_SP_SEER_SM100 != 0
                         , const uint32_t* spBuf = nullptr, int spRowBase = -1
 #endif
-                        ) {
+                        )
+#if LF_BODY_H
+{
   const int W = heads * 32, NK = (n + 63) / 64 * 64;
   if (stride % 8) { fprintf(stderr, "flashTcRun: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
   const CUtensorMap mb = map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, bias, { (uint64_t)n, (uint64_t)n, (uint64_t)heads },
@@ -1208,6 +1215,9 @@ inline void flashTcRunR(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
   if (lfmath::allowLegacyApprox()) launch(std::true_type{}, std::false_type{});
   else                             launch(std::false_type{}, std::false_type{});
 }
+#else
+;
+#endif
 // rowsPerBlock: 3 (measured faster than 2 at every length from 256 to 4,096 tokens, test_flash_tc5: 294 against 247
 // TFLOP/s at 1,024, 364 against 311 on a real 4,096-token call) or 2 (test_flash_tc5's arm)
 inline void flashTcRun(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, const half* bias, int stride, half* out, int n,
@@ -1235,8 +1245,10 @@ inline void flashTcRun(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8, 
   else { fprintf(stderr, "flashTcRun: %d rows a block (2 or 3)\n", rowsPerBlock); lfExit(1); }
 }
 // the diffusion's token attention (flashGridHalf's contract at D 48, no mask, no query range): rows the samples
-inline void flashTcHRun(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale,
-                        const float* qBias) {
+LF_ONCE_H void flashTcHRun(const half* qkvg, const half* bias, int stride, half* out, int n, int heads, size_t rows, float scale,
+                        const float* qBias)
+#if LF_BODY_H
+{
   const int W = heads * th::D, NK = (n + 63) / 64 * 64;
   if (stride % 8) { fprintf(stderr, "flashTcHRun: bias stride %d not a multiple of 8\n", stride); lfExit(1); }
   half* vt = scratch<half>("attn.vtH", rows * (size_t)W * NK);
@@ -1255,4 +1267,7 @@ inline void flashTcHRun(const half* qkvg, const half* bias, int stride, half* ou
   flashTcH<<<std::min<unsigned>(items, sms), 32 * th::WARPS, th::Lay::BYTES, STREAM>>>(mb, mk, mv, qkvg, out, n, heads, (int)rows, scale, qBias);
   CK(cudaGetLastError());
 }
+#else
+;
+#endif
 }  // namespace tc5a

@@ -1,4 +1,5 @@
 #pragma once
+#include "host_once.h"
 #include <cstring>
 #include <initializer_list>
 #include <map>
@@ -16,9 +17,11 @@ inline bool scratchNameMatches(const std::string& name, std::initializer_list<co
 
 // Either release path may free a slot by any of its aliases, unless a graph
 // captured that slot. Then the release must include every alias.
-inline std::set<std::string> scratchSlotsToRelease(std::initializer_list<const char*> names,
+LF_ONCE_O std::set<std::string> scratchSlotsToRelease(std::initializer_list<const char*> names,
                                                   const std::map<std::string, int>& aliases,
-                                                  const std::set<int>& captured) {
+                                                  const std::set<int>& captured)
+#if LF_BODY_O
+{
   std::set<std::string> slots, kept;
   for (const auto& [name, k] : aliases) {
     if (scratchNameMatches(name, names)) slots.insert("slot." + std::to_string(k));
@@ -27,3 +30,6 @@ inline std::set<std::string> scratchSlotsToRelease(std::initializer_list<const c
   for (const auto& k : kept) slots.erase(k);
   return slots;
 }
+#else
+;
+#endif

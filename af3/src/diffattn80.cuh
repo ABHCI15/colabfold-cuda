@@ -2502,8 +2502,10 @@ inline bool launchFull(const half* qkvg, const half* bias, int stride, half* out
 }
 
 template <int MT, bool KV2B1 = false>
-inline bool runFull(const half* qkvg, const half* bias, int stride, half* out, int n, int heads,
-                    int nq, size_t rows, float scale, const float* qBias) {
+LF_ONCE_H bool runFull(const half* qkvg, const half* bias, int stride, half* out, int n, int heads,
+                    int nq, size_t rows, float scale, const float* qBias)
+#if LF_BODY_H
+{
 #if LF_DIFF_TAIL80
   if constexpr (!KV2B1 || LF_DIFF_TAIL80_SM89) {
     if (ccOf() == 80 || (LF_DIFF_TAIL80_SM89 && ccOf() == 89)) {
@@ -2515,9 +2517,14 @@ inline bool runFull(const half* qkvg, const half* bias, int stride, half* out, i
 #endif
   return launchFull<MT, 48, KV2B1>(qkvg, bias, stride, out, n, heads, nq, rows, scale, qBias);
 }
+#else
+;
+#endif
 
-inline bool tryRun(const half* qkvg, const half* bias, int stride, half* out,
-                   int n, int heads, size_t rows, float scale, const float* qBias) {
+LF_ONCE_H bool tryRun(const half* qkvg, const half* bias, int stride, half* out,
+                   int n, int heads, size_t rows, float scale, const float* qBias)
+#if LF_BODY_H
+{
   const int cc = ccOf();
   const bool smOk = (cc >= 80 && cc < 89) || (cc == 89 && LF_DIFF_ATTN80_SM89 && n <= 640) ||
                     ((cc == 120 || cc == 121) && LF_DIFF_ATTN80_SM12 && n < 256);
@@ -2688,6 +2695,9 @@ inline bool tryRun(const half* qkvg, const half* bias, int stride, half* out,
   // 100 KB SMEM GPUs (sm_86, sm_89): KV[2]+B[1] BK=48 (30.0 KB, 2 BAR/tile) seats 3 CTAs/SM (12 warps/SM).
   return runFull<2, true>(qkvg, bias, stride, out, n, heads, nq128, rows, scale, qBias);
 }
+#else
+;
+#endif
 
 #if LF_CHAI_QKV_NOGATE_SM80
 template <int MT, int LAST, bool KV2B1>

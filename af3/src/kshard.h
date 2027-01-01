@@ -1,4 +1,5 @@
 #pragma once
+#include "host_once.h"
 // The heavy kernels of the five large drivers (AF3, AF2, ESMFold2, BioEmu-2, RFD4-Proteina) compile in several source
 // files at once (kshardN_tu.cu). Each file reads the same headers; a kernel's body stands in one of them and the others
 // only declare it. LF_KSHARD is 0 in the driver and N in kshardN_tu.cu. Where it is not defined (other programs, other

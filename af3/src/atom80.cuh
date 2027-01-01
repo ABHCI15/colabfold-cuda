@@ -1948,7 +1948,9 @@ inline bool useFfnLn(int C, int I, size_t A, size_t q1, bool up, bool hasTr2, bo
 #endif
 }
 
-inline const half* packQkvW(const half* wq, const half* wg, const half* wk, const half* wv, bool& fresh) {
+LF_ONCE_H const half* packQkvW(const half* wq, const half* wg, const half* wk, const half* wv, bool& fresh)
+#if LF_BODY_H
+{
   static LF_TLS std::map<std::tuple<const half*, const half*, const half*, const half*>, half*> cache;
   static LF_TLS bool hooked = false;
   if (!hooked) {
@@ -1977,6 +1979,9 @@ inline const half* packQkvW(const half* wq, const half* wg, const half* wk, cons
   }
   return cache[key] = pw;
 }
+#else
+;
+#endif
 
 template <bool PRE_NORMED, bool RAW, bool CHAINED>
 inline void launchQkvLn(float* act, const half* prevY, const float* prevGate,
@@ -2001,12 +2006,14 @@ inline void launchQkvLn(float* act, const half* prevY, const float* prevGate,
   }
 }
 
-inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const float* prevMask,
+LF_ONCE_H void runQkvLn(float* act, const half* prevY, const float* prevGate, const float* prevMask,
                      const float* qScale, const float* qShift, const float* kScale, const float* kShift,
                      const half* xqIn, const half* xkIn, half* qg, half* kv,
                      const half* wq, const half* wg, const half* wk, const half* wv,
                      int A, int q1, bool preNormed, bool raw,
-                     const half* prevAtt = nullptr, const float* prevAttGate = nullptr, bool chained = false) {
+                     const half* prevAtt = nullptr, const float* prevAttGate = nullptr, bool chained = false)
+#if LF_BODY_H
+{
 #if defined(LF_AF3_MAIN_TU) && (LF_TC5_ATOM & 1)
   if (ccOf() == 100) {  // admitted by useQkvLn
     tc5atom::QkvArgs p{act, prevY, prevAtt, prevGate, prevAttGate, prevMask, qScale, qShift, kScale, kShift,
@@ -2033,6 +2040,9 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
                                      qScale, qShift, kScale, kShift, xqIn, xkIn, wQkv, qg, kv, A, q1, fresh);
   }
 }
+#else
+;
+#endif
 
 // An sm_120 under 114 SMs takes the start and feed-forward super-kernels as well. --define=LF_ATOM80_S5_SM12=0: as before
 #ifndef LF_ATOM80_S5_SM12
@@ -2054,7 +2064,9 @@ inline bool smallSm120() { return LF_ATOM80_S5_SM12 && onThisCard() && sm12Ready
 inline bool bigSm120Fq(size_t q1) {
   return LF_ATOM80_S5_SM12 && onThisCard() && sm12Ready() && tri90::smCount() >= 114 && ((q1 + 15) / 16) * 2 >= (size_t)gemm16Sms() * 3;
 }
-inline bool useFq80(size_t q1) {
+LF_ONCE_H bool useFq80(size_t q1)
+#if LF_BODY_H
+{
 #if !LF_ATOM80 || !LF_ATOM80_S5
   (void)q1;
   return false;
@@ -2062,6 +2074,9 @@ inline bool useFq80(size_t q1) {
   return ((legacyAmpere() && (ccOf() != 89 || ((q1 + 15) / 16) >= (size_t)gemm16Sms())) || smallSm120() || bigSm120Fq(q1)) && q1 >= 16 && fitsSmem((size_t)ffnW10Smem<false>());
 #endif
 }
+#else
+;
+#endif
 
 inline LF_TLS bool BOLTZ_W10_MODEL_ON = false;  // set at model load in af3.cu (default: sm_80 boltz2 --fp8)
 
@@ -2137,7 +2152,9 @@ inline void launchFfnW10(const FqW10Args& p, bool fresh) {
   }
 }
 
-inline const half* packFfnW1Cached(const half* w1, int I, bool up, bool& fresh) {
+LF_ONCE_H const half* packFfnW1Cached(const half* w1, int I, bool up, bool& fresh)
+#if LF_BODY_H
+{
   static LF_TLS std::set<std::pair<const half*, bool>> seenW1;
   static LF_TLS bool hooked = false;
   if (!hooked) {
@@ -2150,6 +2167,9 @@ inline const half* packFfnW1Cached(const half* w1, int I, bool up, bool& fresh) 
   fresh = fresh || f;
   return w1t;
 }
+#else
+;
+#endif
 
 inline void runFfnQkv80(float* act, const half* y,
                         const float* gate, const float* scale, const float* shift,
@@ -2268,11 +2288,13 @@ inline void launchFfnLn(float* act, const half* y, const float* gate, const floa
   }
 }
 
-inline void runFfnLn(float* act, const half* y, const float* gate, const float* scale, const float* shift,
+LF_ONCE_H void runFfnLn(float* act, const half* y, const float* gate, const float* scale, const float* shift,
                      half* out, const half* wTr2, const half* w1, const half* w2,
                      const float* tg, const float* postMask,
                      int A, int q1, int I, bool up, bool noRes, bool raw,
-                     half* attOut = nullptr, bool roundOut = false, half* act16Out = nullptr) {
+                     half* attOut = nullptr, bool roundOut = false, half* act16Out = nullptr)
+#if LF_BODY_H
+{
 #if defined(LF_AF3_MAIN_TU) && (LF_TC5_ATOM & 2)
   if (ccOf() == 100) {  // admitted by useFfnLn
     tc5atom::FfnArgs p{act, y, gate, scale, shift, tg, postMask, out, attOut, act16Out,
@@ -2361,5 +2383,8 @@ inline void runFfnLn(float* act, const half* y, const float* gate, const float* 
     }
   }
 }
+#else
+;
+#endif
 
 }  // namespace atom80

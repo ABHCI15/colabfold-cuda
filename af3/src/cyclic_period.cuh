@@ -27,7 +27,9 @@ inline void freeTokenCyclicPeriod() {
   BOLTZ2_CYCLIC_ACTIVE = false;
 }
 
-inline const float* tokenCyclicPeriod() {
+LF_ONCE_H const float* tokenCyclicPeriod()
+#if LF_BODY_H
+{
   const bool boltz2 = M.flag("trunk.dialect.targetFeatAtomOnly");
   if (!boltz2 && !M.has("batch.features.cyclicPeriod")) return nullptr;    // (no cyclic chain: nothing changes)
   if (BOLTZ2_CYCLIC_READY) return BOLTZ2_CYCLIC_ACTIVE ? BOLTZ2_CYCLIC_DEV : nullptr;
@@ -64,3 +66,6 @@ inline const float* tokenCyclicPeriod() {
   BOLTZ2_CYCLIC_ACTIVE = true;
   return BOLTZ2_CYCLIC_DEV;
 }
+#else
+;
+#endif

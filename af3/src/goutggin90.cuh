@@ -2836,7 +2836,9 @@ LF_H90_LAUNCH(void tu_launchGoutGinBias(bool useEdge, bool k8, bool q8, bool ggS
 #endif
 
 #if !defined(LF_GOUT90_TU)
-inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
+LF_ONCE_H bool runGateGin(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr)
+#if LF_BODY_H
+{
   static const bool on = true;
   const fl90::GateOut& go = fl90::GATE_OUT;
   fl90::V8T_BUF = nullptr; fl90::V8T_PACK = false; fl90::KV16_BUF = nullptr; fl90::BIAS_T = false; fl90::V_SHIFT = 0.f; fl90::V_CORR = nullptr; fl90::Q_PACKED = false; fl90::Q_BYTES = false;
@@ -3396,4 +3398,7 @@ inline bool runGateGin(const half* gathered, const half* Wout, const float* ob, 
   FUSE_GIN.k8 = k8; FUSE_GIN.q8 = q8; FUSE_GIN.done = true;
   return true;
 }
+#else
+;
+#endif
 #endif

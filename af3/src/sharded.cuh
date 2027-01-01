@@ -87,7 +87,9 @@ __global__ void pushTransposeChunkK(PeerSlabs ps, const uint4* __restrict__ src,
 constexpr unsigned SIDE_PUSH_BLOCKS = 64;
 inline unsigned sideBlocks(size_t threads) { return std::min<unsigned>(SIDE_PUSH_BLOCKS, (unsigned)blocks(threads)); }
 // zT (this rank's rows of z^T: z's columns [lo, hi)) from every rank's slab of z
-inline void transpose(const mg::Shared& z, const mg::Shared& zT, int n, int C) {
+LF_ONCE_H void transpose(const mg::Shared& z, const mg::Shared& zT, int n, int C)
+#if LF_BODY_H
+{
   const size_t pb = (size_t)C * elem(); const int vecs = (int)(pb / 16);
   int lo, hi; rowsOf(n, mg::RANK, lo, hi); const int cols = storedRows(n, mg::RANK);
   // (pushed: this rank's rows of z into every rank's z^T, as pushTransposeK takes z^T home - a read of another GPU's
@@ -96,6 +98,9 @@ inline void transpose(const mg::Shared& z, const mg::Shared& zT, int n, int C) {
   if (cols) pushTransposeK<<<blocks((size_t)n * cols * vecs), 256, 0, STREAM>>>(peerSlabs(zT, n), (const uint4*)z.local, n, lo, cols, vecs);
   mg::fence();                                    // (every rank's columns here)
 }
+#else
+;
+#endif
 
 // The triangle's ring: a block of a against every rank's rows of b - this rank's own first, then each peer's staged
 // on a copy stream while the GEMM before it runs (two staging buffers where the room allows, else one, in series).
@@ -384,8 +389,10 @@ template <class TQ>
 // INCOMING (bf16 and fp8): the incoming form on z itself, p[c][i][j] = sum_k a[c][k][j] b[c][k][i] - the planes a
 // rank gathers are whole, so bf16 flips the GEMM's operands and fp8 transposes its local 1-byte planes in-place before
 // the TN contraction (no z^T: two of a block's four all-to-all transposes gone)
-inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, const std::string& pre, bool divideByLength,
-                       bool incoming = false) {
+LF_ONCE_H void triangleOn(const mg::Shared& z, const float* mask, int n, int C, const std::string& pre, bool divideByLength,
+                       bool incoming = false)
+#if LF_BODY_H
+{
   using B16 = __nv_bfloat16;
   constexpr bool F8 = sizeof(TQ) == 1;
   const int np = padded(n); const size_t cs = (size_t)np * np, plane = (size_t)np * np;
@@ -607,6 +614,9 @@ inline void triangleOn(const mg::Shared& z, const float* mask, int n, int C, con
   });
   releaseIfShort(n, C, { "trib." });
 }
+#else
+;
+#endif
 template <class T>
 inline void triangleSharded(const mg::Shared& z, const float* mask, int n, int C, const std::string& pre, bool divide,
                             bool incoming = false) {
@@ -621,9 +631,11 @@ inline void triangleSharded(const mg::Shared& z, const float* mask, int n, int C
 // `transitionPre` (pointwise, so on z^T as well as z), is pushed back into `from`'s rows on a side stream while the next
 // chunk attends. (Where the input pass does not fit whole: the same pushes, unoverlapped, so every rank meets the same
 // fences.)
-inline void rowAttention(const mg::Shared& z, const float* mask, int n, int C, int heads, int D, const std::string& pre,
+LF_ONCE_H void rowAttention(const mg::Shared& z, const float* mask, int n, int C, int heads, int D, const std::string& pre,
                          bool swap, const mg::Shared* from = nullptr, const std::string& transitionPre = "",
-                         int transitionFactor = 0) {
+                         int transitionFactor = 0)
+#if LF_BODY_H
+{
   const int Wd = heads * D;
   if (!(C == 128 && Wd == 128 && heads <= 16 && D == 32) || hasW(pre + ".gatingQueryBias") || hasW(pre + ".outputProjectionBias")) {
     fprintf(stderr, "sharded pair: the grid attention's fused 128-channel form only (%s)\n", pre.c_str()); lfExit(1);
@@ -742,6 +754,9 @@ inline void rowAttention(const mg::Shared& z, const float* mask, int n, int C, i
   }
   releaseIfShort(n, C, { "grid.qkvg", "grid.gathered", "grid.kv8", "attn.vt8" });
 }
+#else
+;
+#endif
 
 
 // COLUMN attention on a card short of room, with no z^T share: the bias straight off this rank's rows of z (a pair's
@@ -749,8 +764,10 @@ inline void rowAttention(const mg::Shared& z, const float* mask, int n, int C, i
 // z^T a chunk of every rank's columns at a time into a ring of two chunk-sized slots, each chunk attended, through the
 // pair transition and pushed home before the next - a quarter of a share held where z^T was a whole one (9 GB a rank at
 // 11,856 tokens on 4)
-inline void columnAttentionRing(const mg::Shared& z, const float* mask, int n, int C, int heads, int D, const std::string& pre,
-                                bool swap, const std::string& transitionPre, int transitionFactor) {
+LF_ONCE_H void columnAttentionRing(const mg::Shared& z, const float* mask, int n, int C, int heads, int D, const std::string& pre,
+                                bool swap, const std::string& transitionPre, int transitionFactor)
+#if LF_BODY_H
+{
   const int Wd = heads * D;
   int lo, hi; rowsOf(n, mg::RANK, lo, hi);
   const int rowsHere = storedRows(n, mg::RANK);
@@ -849,6 +866,9 @@ inline void columnAttentionRing(const mg::Shared& z, const float* mask, int n, i
   mg::fence();                                    // (every rank's columns home)
   releaseIfShort(n, C, { "grid.qkvg", "grid.gathered", "grid.kv8", "attn.vt8" });
 }
+#else
+;
+#endif
 
 
 // ---- the generic forms (any width, an f32 or bf16 pair: the template stack's 64 channels, rf3's biased attention,

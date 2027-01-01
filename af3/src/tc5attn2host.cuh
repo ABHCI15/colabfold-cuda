@@ -1,6 +1,7 @@
 // tc5attn2host.cuh - Host dispatchers for B200 (sm_100a, tcgen05) Wave-2 attention kernels (LF_TC5_ATTN2).
 // Included only when LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU).
 #pragma once
+#include "host_once.h"
 #include "tc5attn2.h"
 #include <array>
 #include <climits>
@@ -107,8 +108,10 @@ inline bool flashTc64DirectRun(const half* qkvg, const half* bias, int stride, O
 }
 
 // D=48 diffusion token attention (exact FP16, R=1, 2 CTAs/SM, MN-major V 3xSW32, 0 vtHK, n >= 320)
-inline bool flashTcH48Run(const half* qkvg, const half* bias, int stride, half* out,
-                          int n, int heads, size_t rows, float scale, const float* qBias) {
+LF_ONCE_H bool flashTcH48Run(const half* qkvg, const half* bias, int stride, half* out,
+                          int n, int heads, size_t rows, float scale, const float* qBias)
+#if LF_BODY_H
+{
   if (!ensureReady() || n < 320 || rows == 0 || rows > (size_t)INT_MAX || heads < 1 || heads > 32) return false;
   if ((stride & 7) != 0) return false;
   if ((((uintptr_t)qkvg | (uintptr_t)bias | (uintptr_t)out) & 15) != 0) return false;
@@ -124,6 +127,9 @@ inline bool flashTcH48Run(const half* qkvg, const half* bias, int stride, half* 
   launchD48F16(mb, mkv, qkvg, out, n, heads, (int)rows, scale, qBias, devSms(), STREAM);
   return true;
 }
+#else
+;
+#endif
 
 // D=16 template/MSA attention (exact FP16, R=3, SB=1, TS=6, MN-major V SW32, n >= 256, rows >= 32)
 template <class OT>

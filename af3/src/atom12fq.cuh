@@ -995,7 +995,7 @@ inline void launchFfnQkvW8(const FfnQkvW8Args& p, bool fresh) {
   }
 }
 
-inline void runFfnQkv12(float* act, const half* y,
+LF_ONCE_H void runFfnQkv12(float* act, const half* y,
                         const float* gate, const float* scale, const float* shift,
                         const half* wTr2, const half* w1, const half* w2,
                         const float* tg, const float* postMask,
@@ -1003,7 +1003,9 @@ inline void runFfnQkv12(float* act, const half* y,
                         const float* nextKScale, const float* nextKShift,
                         const half* nWq, const half* nWg, const half* nWk, const half* nWv,
                         half* qg, half* kv, int A, int q1, int I,
-                        bool up, bool noRes, bool raw, bool nextChained) {
+                        bool up, bool noRes, bool raw, bool nextChained)
+#if LF_BODY_H
+{
   static LF_TLS std::set<const half*> seenW1;
   static LF_TLS bool hooked = false;
   if (!hooked) {
@@ -1029,6 +1031,9 @@ inline void runFfnQkv12(float* act, const half* y,
     launchFfnQkvW8<false, true, false, false, false>(p, fresh);
   }
 }
+#else
+;
+#endif
 
 }  // namespace atom12fq
 #endif  // LF_ATOM12_FQ

@@ -741,7 +741,7 @@ inline bool useQkvLn(int C, int Wd, size_t A) {
   return on && C == 128 && Wd == 128 && A >= 64;
 }
 
-inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const float* prevMask,
+LF_ONCE_H void runQkvLn(float* act, const half* prevY, const float* prevGate, const float* prevMask,
                      const float* qScale, const float* qShift, const float* kScale, const float* kShift,
                      const half* xqIn, const half* xkIn, half* qg, half* kv,
                      const half* wq, const half* wg, const half* wk, const half* wv,
@@ -750,7 +750,9 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
                      const half* qScale16 = nullptr, const __nv_bfloat16* qShift16 = nullptr,
                      const half* kScale16 = nullptr, const __nv_bfloat16* kShift16 = nullptr,
                      const __nv_bfloat16* actBf16 = nullptr, bool cond16 = false, bool actIn16 = false,
-                     bool useE8 = false, atomatt90::ByteOut out8 = {}, bool retry = false) {
+                     bool useE8 = false, atomatt90::ByteOut out8 = {}, bool retry = false)
+#if LF_BODY_H
+{
 #if defined(LF_AF3_MAIN_TU)
   static const bool e8Qkv = true;
   if (useE8 && !retry && e8Qkv && !prevY && !prevAtt && A >= 80) {
@@ -871,6 +873,9 @@ inline void runQkvLn(float* act, const half* prevY, const float* prevGate, const
   else           atomQkv90LnK<false><<<(unsigned)((A + 63) / 64), 512, Q4LN_SMEM, STREAM>>>(p);
 #endif
 }
+#else
+;
+#endif
 
 inline bool useLn(int C, int H, size_t A) {
   static const bool on = hopperKernels();
@@ -895,7 +900,7 @@ __global__ void packAtomFfnWUp3K(const half* __restrict__ w, half* __restrict__ 
 ;
 #endif
 
-inline void runLn(float* act, const half* y, const float* gate, const float* scale, const float* shift, half* out,
+LF_ONCE_H void runLn(float* act, const half* y, const float* gate, const float* scale, const float* shift, half* out,
                   const half* wtr2, const half* wup, const half* wdn,
                   const float* tg, const float* postMask,
                   int A, int q1, int H, float eps, bool up = false,
@@ -903,7 +908,9 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
                   const half* gate16 = nullptr, const half* scale16 = nullptr, const __nv_bfloat16* shift16 = nullptr,
                   const half* tg16 = nullptr, __nv_bfloat16* actBf16 = nullptr,
                   bool cond16 = false, bool actIn16 = false, bool actOut16 = false,
-                  bool useE8 = false) {
+                  bool useE8 = false)
+#if LF_BODY_H
+{
 #if defined(LF_AF3_MAIN_TU)
   static const bool e8Ffn = true;
   if (useE8 && e8Ffn && !up && !noResidual && !out && !attOut && A >= 80 &&
@@ -1097,6 +1104,9 @@ inline void runLn(float* act, const half* y, const float* gate, const float* sca
   }
 #endif
 }
+#else
+;
+#endif
 #endif
 
 }  // namespace affn90

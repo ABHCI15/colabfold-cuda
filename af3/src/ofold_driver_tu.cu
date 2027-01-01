@@ -3,6 +3,9 @@
 #ifndef LF_OFOLD_SHARD
 #define LF_OFOLD_SHARD 0
 #endif
+#if LF_OFOLD_SHARD == 0
+#define LF_HOST_UNIT 2
+#endif
 #define LF_AF3_MAIN_TU 1
 #define LF_FLASH90_LINKED 1
 #define LF_COMMON_KERNEL_DECLS 1

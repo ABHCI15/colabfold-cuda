@@ -1,6 +1,7 @@
 // tc5f16host.cuh - Host dispatchers and exact-FP16 K-major weight cache for B200 (sm_100a) --no-fp8* tcgen05 kernels.
 // Included only when LF_TC5_FP16 && defined(LF_AF3_MAIN_TU).
 #pragma once
+#include "host_once.h"
 #include "tc5f16.h"
 #include <algorithm>
 #include <climits>
@@ -19,7 +20,9 @@ inline int devSms() {
 
 // Lossless K-major weight transpose cache (zero mantissa truncation under both --no-fp8 and --no-fp8 --approx;
 // capture-safe via relaxed side stream and freed on FORGET_HOOKS, matching pair_tc5.cuh's kMajor lifecycle).
-inline const half* kMajorExact(const half* w, int K, int N) {
+LF_ONCE_H const half* kMajorExact(const half* w, int K, int N)
+#if LF_BODY_H
+{
   static LF_TLS std::map<std::tuple<const half*, int, int>, half*> made;
   static LF_TLS std::vector<half*> slabs;
   static LF_TLS size_t slabUsed = 0, slabSize = 0;
@@ -59,6 +62,9 @@ inline const half* kMajorExact(const half* w, int K, int N) {
   made[key] = d;
   return d;
 }
+#else
+;
+#endif
 
 // D=32 unmasked FP16 grid attention on B200 tcgen05 (n >= 512 where flashTc16 cleanly beats flashGrid2R).
 inline bool flashTc16Run(const half* qkvg, const half* bias, int stride, half* out, int n,

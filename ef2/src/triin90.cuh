@@ -1307,7 +1307,9 @@ inline int narrowBf16(int n, int np, int sms = 114, int rows = 0) {
 // transpose: the pair read with its token axes swapped (the planes then hold a[k][i] at [i][k]: the incoming direction contracts in the
 // outgoing one's form, cuBLAS's faster of the two - esm's trimul_native does the same); square grid only, and no t2 (it would be transposed)
 // f8: the planes e4m3 (`ab` bytes; a bf16 pair and no t2), and a transposed read then on the square grid whatever n is
-inline half* getTriInW16(const std::string& Tn) {
+LF_ONCE_H half* getTriInW16(const std::string& Tn)
+#if LF_BODY_H
+{
   static LF_TLS std::map<std::string, half*> packed;
   static LF_TLS const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
@@ -1319,6 +1321,9 @@ inline half* getTriInW16(const std::string& Tn) {
   }
   return wp;
 }
+#else
+;
+#endif
 inline std::pair<uint8_t*, float>& getTriInW8(const std::string& Tn) {
   static LF_TLS std::map<std::string, std::pair<uint8_t*, float>> packed8;
   static LF_TLS const bool hook8 = (FORGET_HOOKS.push_back([] { packed8.clear(); }), true);
@@ -1346,7 +1351,9 @@ inline void zeroPlaneOnce(void* ab, int n, int np, int ld = 0) {
   if (zeroedPlanes().insert(std::make_tuple((const void*)ab, n, np, pld)).second)
     CK(cudaMemsetAsync(ab, 0, (size_t)2 * CZ * (size_t)np * (size_t)pld, STREAM));
 }
-inline void triIn(const float* pair, const float* mask, const std::string& Tn, void* ab, half* t2, int n, int np, bool transpose = false, bool f8 = false, int ld = 0, float lnScale = 16.f, int rows = 0, int live = 0) {
+LF_ONCE_H void triIn(const float* pair, const float* mask, const std::string& Tn, void* ab, half* t2, int n, int np, bool transpose = false, bool f8 = false, int ld = 0, float lnScale = 16.f, int rows = 0, int live = 0)
+#if LF_BODY_H
+{
   if (transpose && (t2 || (!f8 && grid(n, np).nc == 64))) { fprintf(stderr, "triin90: a transposed read takes the square grid and no t2\n"); lfExit(1); }
   if (f8 && (t2 || !PAIR16)) { fprintf(stderr, "triin90: e4m3 planes take a bf16 pair and no t2\n"); lfExit(1); }
   half* wp = getTriInW16(Tn);
@@ -1522,5 +1529,8 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
   }
 #undef T90_LAUNCH
 }
+#else
+;
+#endif
 #endif
 }  // namespace tri90

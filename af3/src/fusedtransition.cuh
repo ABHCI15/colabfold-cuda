@@ -44,7 +44,9 @@ __device__ __forceinline__ int w2Sw(int k, int c) {
 // Made once a weight and kept (128-256 KB each): tiled per call it was two launches a transition, 1.2 ms
 // of a 68-token AF3 fold's 117. Forgotten with the derived weights (FORGET_HOOKS), which rebuild W1 itself.
 template <bool RELU>
-inline const half* transitionW1Tiles(const half* W1, int C, int I, int NC) {
+LF_ONCE_H const half* transitionW1Tiles(const half* W1, int C, int I, int NC)
+#if LF_BODY_H
+{
   static LF_TLS std::map<std::pair<const half*, int>, half*> tiles;
   static LF_TLS std::vector<half*> chunks; static LF_TLS size_t used = 0, have = 0;
   static LF_TLS bool hooked = false;
@@ -64,6 +66,9 @@ inline const half* transitionW1Tiles(const half* W1, int C, int I, int NC) {
   else { tileColumns(W1, C, 2 * I, 0, I, NC, out); tileColumns(W1, C, 2 * I, I, I, NC, out + (size_t)C * I); }
   return tiles[{W1, NC}] = out;
 }
+#else
+;
+#endif
 
 // Volta's own tensor core (fusedTransitionK8, sm_70) wants four contiguous k of B under one column - one 8-byte
 // read a B fragment - where these stage tiles are [k][n]. sm_80 managed it with ldmatrix.trans, sm_70 has no

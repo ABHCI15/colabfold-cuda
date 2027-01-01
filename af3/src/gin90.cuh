@@ -341,9 +341,11 @@ __global__ void __launch_bounds__(128 * RW, 1) gin90K(const __grid_constant__ Pa
 
 // where it runs: a compute capability 9.0 card in a build that holds the kernel, a bf16 pair, f16 k and v, enough rows to fill the
 // persistent blocks
-inline bool run(bool pair16, const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb, half* out,
+LF_ONCE_H bool run(bool pair16, const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb, half* out,
                 int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8,
-                uint8_t* vt8, size_t wlo, size_t whi) {
+                uint8_t* vt8, size_t wlo, size_t whi)
+#if LF_BODY_H
+{
   static const bool hopper = hopperKernels();
   // (the window from its first row: the stores' row coordinate is the row itself, clipped past the window by the map)
   if (!hopper || !pair16 || kv8 || vt8 || wlo != 0 || rows < (size_t)h90Min() * h90Min() || heads > 16 || (q0 + rows) >> 32) return false;
@@ -397,4 +399,7 @@ inline bool run(bool pair16, const float* pair, const float* lnScale, const floa
   trunkPdlLaunch<2>(gin90K<2, 4>, dim3((unsigned)std::min(p.tiles, sms)), dim3(L::NTHR), (size_t)L::SMEM, p);
   return true;
 }
+#else
+;
+#endif
 }  // namespace gin90

@@ -489,8 +489,10 @@ __global__ void __launch_bounds__(384, 1) contract4sTailK(const __grid_constant_
 #endif
 #endif
 
-inline bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
-                     const __nv_bfloat16* x, const __nv_bfloat16* y, __nv_bfloat16* p) {
+LF_ONCE_H bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
+                     const __nv_bfloat16* x, const __nv_bfloat16* y, __nv_bfloat16* p)
+#if LF_BODY_H
+{
   if (!applies(np, ldA, csA, ldC, csC, x, y, p)) return false;
   Params q;
   const std::array<uint64_t, 3> dims = { (uint64_t)np, (uint64_t)np, (uint64_t)C };
@@ -540,6 +542,9 @@ inline bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, fl
   }
   return true;
 }
+#else
+;
+#endif
 
 #undef CTR4S_DEVI
 }  // namespace ctr4s

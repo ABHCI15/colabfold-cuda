@@ -410,9 +410,11 @@ __global__ void __launch_bounds__(320, 1) gridInTc(const __grid_constant__ CUten
 // gridInRaw's contract for its common AF3 form - a bf16 pair, C 128, kv8 (no vt8), calls covering whole grid rows (q0,
 // rows and the window multiples of n): true where it ran; false - the caller runs gridInK. qb as gridInRaw takes it:
 // indexed by the projected column (its gate quarter's from 3C)
-inline bool gridInTcRun(bool pair16, const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb,
+LF_ONCE_H bool gridInTcRun(bool pair16, const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb,
                         half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride,
-                        bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi) {
+                        bool swap, uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi)
+#if LF_BODY_H
+{
   const size_t wHi = std::min(whi, rows);
   if (!ready() || !pair16 || !kv8 || vt8 || (bias && heads > 16) || q0 % n || rows % n || wlo % n || wHi % n || wHi <= wlo) return false;
   const half* WqT = kMajor(Wq, C, NQ);
@@ -437,6 +439,9 @@ inline bool gridInTcRun(bool pair16, const float* pair, const float* lnScale, co
   CK(cudaGetLastError());
   return true;
 }
+#else
+;
+#endif
 
 // ---- triInTc: the triangle multiplication's input kernel (triIn256K's FP8 form at C 128) on tcgen05: LN(pair) times the
 // projection [C, 2C] (column 2c a's channel c, 2c + 1 b's), the gate [C, 2C] and the gating linear [C, C]; a and b =
@@ -1132,7 +1137,9 @@ __global__ void __launch_bounds__(192, 1) gridOutTc(const __grid_constant__ CUte
 ;
 #endif
 // gridOutRaw's form at C 128 for a bf16 pair, calls covering whole grid rows: true where it ran
-inline bool gridOutTcRun(bool pair16, const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
+LF_ONCE_H bool gridOutTcRun(bool pair16, const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr)
+#if LF_BODY_H
+{
 #if defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && (LF_TC5_PAIR128_2CTA & 4)
   if (n <= 0) return false;
   {
@@ -1178,6 +1185,9 @@ inline bool gridOutTcRun(bool pair16, const half* gathered, const half* Wout, co
   CK(cudaGetLastError());
   return true;
 }
+#else
+;
+#endif
 
 // ---- triOutTc: the triangle multiplication's output side (triangleOutK's VEC form at C 128: a bf16 product, a bf16 pair)
 // on tcgen05: pair[i L + j] += (LN_centre(prod[:, q]) Wout (+ ob)) * sigmoid(t2[q]), q = i Lp + j the padded row, for
@@ -1355,8 +1365,10 @@ __global__ void __launch_bounds__(320, 1) triOutTc(const __grid_constant__ CUten
 ;
 #endif
 // triangleOutRun's VEC form at C 128 (a bf16 product and pair, the whole plane): true where it ran
-inline bool triOutTcRun(bool pair16, const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset, const half* Wout, const half* t2,
-                        float* pair, int L, int Lp, const float* ob) {
+LF_ONCE_H bool triOutTcRun(bool pair16, const __nv_bfloat16* prod, const float* cnScale, const float* cnOffset, const half* Wout, const half* t2,
+                        float* pair, int L, int Lp, const float* ob)
+#if LF_BODY_H
+{
   if (!ready() || !pair16) return false;
 #if defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && (LF_TC5_PAIR128_2CTA & 2)
   {
@@ -1392,4 +1404,7 @@ inline bool triOutTcRun(bool pair16, const __nv_bfloat16* prod, const float* cnS
   CK(cudaGetLastError());
   return true;
 }
+#else
+;
+#endif
 }  // namespace ptc

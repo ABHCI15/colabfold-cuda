@@ -87,8 +87,10 @@ inline void scaleRows(T* x, const float* mask, size_t rows, int C, T* y = nullpt
 #endif
 enum class PairUpdate { TriOut, TriIn, GridRow, GridCol, Transition };
 template <class T>
-void runPairUpdate(PairUpdate u, float* pair, const float* mask, int n, int C, const std::string& pre, bool swap,
-                   bool divide, int transitionFactor) {
+LF_ONCE_H void runPairUpdate(PairUpdate u, float* pair, const float* mask, int n, int C, const std::string& pre, bool swap,
+                   bool divide, int transitionFactor)
+#if LF_BODY_H
+{
   int heads = (int)M.meta(pre + ".pairAttention1.heads"), D = (int)M.meta(pre + ".pairAttention1.dimension");
   if (u != PairUpdate::TriOut && tin90::LNH.want) tin90::lnhStandalone();
   switch (u) {
@@ -99,6 +101,9 @@ void runPairUpdate(PairUpdate u, float* pair, const float* mask, int n, int C, c
     case PairUpdate::Transition: transition<T>(pair, (size_t)n * n, C, transitionFactor, pre + ".pairTransition"); break;
   }
 }
+#else
+;
+#endif
 template <class T>
 void parallelPairUpdates(float* pair, const float* mask, int n, int C, const std::string& pre, bool swap, bool divide,
                          int transitionFactor, std::initializer_list<PairUpdate> updates) {
@@ -5247,8 +5252,10 @@ inline void singleTrackJoin() {
   ST_PENDING = false;
 }
 template <class T>
-void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n, int C, int Cs,
-                         const std::string& B, const float* extraBias) {
+LF_ONCE_H void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n, int C, int Cs,
+                         const std::string& B, const float* extraBias)
+#if LF_BODY_H
+{
   if (isDeadSingleAttention(B) && isDeadTransition(B + ".singleTransition")) return;
   static const int stEagerEnv = -1;
   const bool stCaptureOnly = hopperKernels() && (stEagerEnv >= 0 ? !stEagerEnv : !ST_EAGER_LOOP);
@@ -5335,6 +5342,9 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
   singleTrackJoin();      // (a block before may have forked where this one, its attention dead or its logits larger, does not - CODEX's finding)
   singleTrack<T>(single, pair, seqMask, n, C, Cs, B, extraBias); stage("single");
 }
+#else
+;
+#endif
 // (ada384.cuh's block ends with the single track's pair logits too)
 inline bool ada384On(int C) {
 #if LF_ADA384_ON
@@ -5410,12 +5420,14 @@ int parallelPairformerFastLoop(float* pair, float* single, const float* pairMask
 }
 #endif
 template <class T>
-void pairformerBlockAt(float* pair, float* single, const float* pairMask, const float* seqMask, int n, int C,
+LF_ONCE_H void pairformerBlockAt(float* pair, float* single, const float* pairMask, const float* seqMask, int n, int C,
                        int Cs, const std::string& B, bool swap, bool divide, const float* extraBias = nullptr
 #if LF_GT3_TIN8 || LF_ROWCOL8
                        , const std::string& nextB = ""
 #endif
-                       ) {
+                       )
+#if LF_BODY_H
+{
   if (M.flag("trunk.dialect.parallelPairformer")) {
     // the single track reads the pair ENTERING the block: kept in par.base by the pair updates
     parallelPairUpdates<T>(pair, pairMask, n, C, B, swap, divide, 4, { PairUpdate::TriOut, PairUpdate::TriIn,
@@ -5511,6 +5523,9 @@ void pairformerBlockAt(float* pair, float* single, const float* pairMask, const 
   scheduleSingleTrack<T>(pair, single, seqMask, n, C, Cs, B, extraBias);
   if (heads12 && TRANS_HEADS.made) { fprintf(stderr, "a transition's pair logits were made and not read\n"); lfExit(1); }
 }
+#else
+;
+#endif
 template <class T>
 void pairformerBlock(Trunk& t, int k
 #if LF_GT3_TIN8 || LF_ROWCOL8

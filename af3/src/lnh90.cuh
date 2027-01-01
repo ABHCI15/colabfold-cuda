@@ -165,7 +165,9 @@ __global__ void __launch_bounds__(NTHR, 1) lnh90K(const __grid_constant__ Params
 
 // where it runs: a Hopper card in a build that holds the kernel, a bf16 pair, enough rows to fill the persistent blocks
 // outStride: per-head float stride in `out` (0 -> rows); only needs to be a multiple of 4 floats (16 B TMA stride alignment).
-inline bool run(bool pair16, const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, const float* rowBias, size_t outStride) {
+LF_ONCE_H bool run(bool pair16, const float* x, const float* scale, const float* offset, const half* W, float* out, size_t rows, const float* rowBias, size_t outStride)
+#if LF_BODY_H
+{
   static const bool hopper = hopperKernels();
   static const bool on = true;
   const size_t stride = outStride ? outStride : rows;
@@ -182,6 +184,9 @@ inline bool run(bool pair16, const float* x, const float* scale, const float* of
   trunkPdlLaunch<6>(lnh90K<false>, dim3((unsigned)std::min((p.tiles + R - 1) / R, sms)), dim3(NTHR), (size_t)SMEM, p);
   return true;
 }
+#else
+;
+#endif
 inline bool run16(bool pair16, const float* x, const float* scale, const float* offset, const half* W, half* out, size_t rows, const float* rowBias, size_t outStride) {
   static const bool hopper = hopperKernels();
   static const bool on = true;
@@ -641,7 +646,9 @@ __global__ void __launch_bounds__(NTHR, 1) lnh90H8K(const __grid_constant__ Para
 ;
 #endif
 
-inline bool run16H8(bool pair16, const float* x, const float* scale, const float* offset, const half* W, half* out, size_t rows, int L, int stride) {
+LF_ONCE_H bool run16H8(bool pair16, const float* x, const float* scale, const float* offset, const half* W, half* out, size_t rows, int L, int stride)
+#if LF_BODY_H
+{
   static const bool hopper = hopperKernels();
   if (!hopper || !pair16 || L <= 0 || stride < L || rows < (size_t)h90Min() * h90Min() || (rows >> 31) ||
       rows != (size_t)L * L || rows > ((1ULL << 40) - 1) / (2ULL * (uint64_t)C) || (((uintptr_t)x & 15) != 0))
@@ -664,6 +671,9 @@ inline bool run16H8(bool pair16, const float* x, const float* scale, const float
   }
   return true;
 }
+#else
+;
+#endif
 #else
 inline bool run16H8(bool, const float*, const float*, const float*, const half*, half*, size_t, int, int) { return false; }
 #endif

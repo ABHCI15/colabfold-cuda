@@ -3,6 +3,7 @@
 // Included inside fusedtriangle.cuh ONLY when LF_TC5_GRID128 && defined(LF_AF3_MAIN_TU). Zero -lcuda;
 // pre-encodes all TMA maps before launching so any failure falls back atomically with outputs untouched.
 #pragma once
+#include "host_once.h"
 #include "tc5grid128.h"
 
 #if LF_TC5_GRID128 && defined(LF_AF3_MAIN_TU)
@@ -130,10 +131,12 @@ inline bool gridInTc2Vt8Run(bool pair16, const float* pair, const float* lnScale
 }
 
 // C=128 BF16-pair -> FP16 q/k/v/gate (+ optional bias) when kv8 == nullptr (--no-fp8*).
-inline bool gridInTc2F16Run(bool pair16, const float* pair, const float* lnScale, const float* lnOffset,
+LF_ONCE_H bool gridInTc2F16Run(bool pair16, const float* pair, const float* lnScale, const float* lnOffset,
                             const half* Wq, const float* qb, half* out, int n, size_t q0, size_t rows, bool tr,
                             const half* Wb, half* bias, int heads, int stride, bool swap,
-                            uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi) {
+                            uint8_t* kv8, uint8_t* vt8, size_t wlo, size_t whi)
+#if LF_BODY_H
+{
   const size_t wHi = std::min(whi, rows);
   const int sms = devSms();
   if (!ready() || !pair16 || LF_PAIR_FP16 || sms < 2 || !pair || !lnScale || !lnOffset || !Wq || !out ||
@@ -162,6 +165,9 @@ inline bool gridInTc2F16Run(bool pair16, const float* pair, const float* lnScale
                      tr, heads, stride, swap, qb ? qb + 3 * C : nullptr, sms, STREAM);
   return true;
 }
+#else
+;
+#endif
 
 }  // namespace tc5grid128
 #endif

@@ -12,6 +12,7 @@
 // kernel tests every one anyway. A weight whose LayerNorm could pass 448 (e4m3 would clip a channel: sqrt(127) |gamma_c| +
 // |beta_c|) or whose bound needs k below -14 is left to gridInK.
 #pragma once
+#include "host_once.h"
 #include "gin8h12.h"
 namespace gin8h12 {
 struct Made { uint8_t* w8 = nullptr; float inv[3] = { 1.f, 1.f, 1.f }; const half* wq = nullptr; const float* g = nullptr;
@@ -42,7 +43,9 @@ inline bool scalesOf(const std::vector<half>& w, const std::vector<float>& g, co
   }
   return true;
 }
-inline const Made* weights(const std::string& key, const half* Wq, const float* g, const float* b) {
+LF_ONCE_H const Made* weights(const std::string& key, const half* Wq, const float* g, const float* b)
+#if LF_BODY_H
+{
   static LF_TLS std::map<std::string, Made> made;
   static LF_TLS bool hooked = false;
   if (!hooked) { FORGET_HOOKS.push_back([] { for (auto& [k, m] : made) if (m.w8) CK(cudaFreeAsync(m.w8, STREAM)); made.clear(); }); hooked = true; }
@@ -74,14 +77,19 @@ inline const Made* weights(const std::string& key, const half* Wq, const float* 
   Made& r = made[key] = m;
   return r.ok ? &r : nullptr;
 }
+#else
+;
+#endif
 // gridIn128's call through gridIn8hSm12K where it applies (true: it ran); false - gridInRaw runs it, as before. Only for
 // k and v e4m3 (--fp8: kv8; a transposed V only as gridInK's VT16 takes it: whole grid rows, 240 tokens or more) under --approx with f16 sums allowed, not under PV_HACC_OFF (the seed's second
 // run, on f32 sums) or PV_HACC_HOLD, nor for a gate bias (AF3 has none) unless Track A makes the gate after, nor where
 // gridInRaw would run on fewer than 8 warps
 template <int C>
-inline bool run(const float* pair, const std::string& pre, const std::string& wq, const float* qb, half* out, int n, size_t q0,
+LF_ONCE_H bool run(const float* pair, const std::string& pre, const std::string& wq, const float* qb, half* out, int n, size_t q0,
                 size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap, uint8_t* kv8, bool wide,
-                uint8_t* vt8, size_t wlo, size_t whi) {
+                uint8_t* vt8, size_t wlo, size_t whi)
+#if LF_BODY_H
+{
 #if LF_GRID_QG_PACK
   if (GRID_Q8.qgPack) return false;
 #endif
@@ -167,4 +175,7 @@ inline bool run(const float* pair, const std::string& pre, const std::string& wq
 #endif
   return true;
 }
+#else
+;
+#endif
 }  // namespace gin8h12

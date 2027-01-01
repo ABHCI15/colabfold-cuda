@@ -1398,9 +1398,11 @@ inline bool run(bool pair16, const float* x, const float* scale, const float* of
 inline bool run16H8(bool pair16, const float* x, const float* scale, const float* offset, const half* W, half* out, size_t rows, int L, int stride);
 }
 template <int N, int C = 128>
-inline void lnHeadsRaw(const float* x, const float* scale, const float* offset, const half* w, float* out, size_t rows,
+LF_ONCE_H void lnHeadsRaw(const float* x, const float* scale, const float* offset, const half* w, float* out, size_t rows,
                        half* biasOut = nullptr, int L = 0, int H = 0, int stride = 0, bool tr = false, size_t r0 = 0,
-                       const float* pairMask = nullptr, const float* rowBias = nullptr) {
+                       const float* pairMask = nullptr, const float* rowBias = nullptr)
+#if LF_BODY_H
+{
   if constexpr (N == 16 && C == 128) {
     if (biasOut && !out && H == 8 && !tr && r0 == 0 && !pairMask && !rowBias && PAIR16) {
       if (lnh90::run16H8(true, x, scale, offset, w, biasOut, rows, L, stride)) return;
@@ -1415,6 +1417,9 @@ inline void lnHeadsRaw(const float* x, const float* scale, const float* offset, 
     lnHeadsK<C, N, WARPS, PT><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(
       x, scale, offset, w8, out, rows, biasOut, L, H, stride, tr, r0, pairMask, rowBias));
 }
+#else
+;
+#endif
 template <int N, int C = 128>
 inline void lnHeads128(const float* x, const std::string& scale, const std::string& offset, const std::string& w,
                        float* out, size_t rows, const float* rowBias = nullptr) {
@@ -2848,13 +2853,15 @@ inline LF_TLS GridQ8 GRID_Q8;
 #endif
 #include "gridinp12.cuh"
 template <int WARPS, int NCI = 64, int C = 128, int MT = 1>
-void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb, half* out,
+LF_ONCE_H void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb, half* out,
               int n, size_t q0, size_t rows, bool tr, const half* Wb, half* bias, int heads, int stride, bool swap,
               uint8_t* kv8 = nullptr, uint8_t* vt8 = nullptr, size_t wlo = 0, size_t whi = SIZE_MAX
 #if LF_VSMOOTH_SM89
               , const float* vCorr = nullptr
 #endif
-              ) {
+              )
+#if LF_BODY_H
+{
   constexpr int NQ = 4 * C, R = 16 * WARPS * MT, MB = gridInMinB(C, WARPS, NCI, MT);
   size_t smem = gridInSmem(WARPS, NCI, C);
   // a Volta: the kernel reads its weights from gridInTilesT's transposed stage layout (once a weight, cached); on every
@@ -3026,6 +3033,9 @@ void gridInAt(const float* pair, const float* lnScale, const float* lnOffset, co
   };
   if (PAIR16) go3(P16{}); else go3(float{});
 }
+#else
+;
+#endif
 inline size_t gridOutSmem(int warps, int C = 128) { return (size_t)C * (C + 8) * 2 + (size_t)16 * warps * (C + 8) * 2; }
 inline bool gridFusedFits(int C = 128) { return fitsSmem(gridInSmem(2, 64, C)) && fitsSmem(gridOutSmem(2, C)); }
 #include "pair_tc5.cuh"
@@ -3038,14 +3048,16 @@ inline bool gridFusedFits(int C = 128) { return fitsSmem(gridInSmem(2, 64, C)) &
 #include "trans90.cuh"    // (Hopper: the pair transition, and the PTX helpers gin90.cuh shares)
 #include "gin90.cuh"      // (Hopper: this projection on wgmma)
 template <int C = 128>
-inline void gridInRaw(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb,
+LF_ONCE_H void gridInRaw(const float* pair, const float* lnScale, const float* lnOffset, const half* Wq, const float* qb,
                       half* out, int n, size_t q0, size_t rows, bool tr, const half* Wb = nullptr, half* bias = nullptr,
                       int heads = 0, int stride = 0, bool swap = false, uint8_t* kv8 = nullptr, bool wide = false,
                       uint8_t* vt8 = nullptr, size_t wlo = 0, size_t whi = SIZE_MAX, bool tc = true
 #if LF_VSMOOTH_SM89
                       , const float* vCorr = nullptr
 #endif
-                      ) {
+                      )
+#if LF_BODY_H
+{
   // a B200: its common AF3 form on tcgen05 (pair_tc5.cuh; tc false: gridInK there too - test_pair_tc5 compares the two)
   if (C == 128 && tc && ptc::gridInTcRun(PAIR16, pair, lnScale, lnOffset, Wq, qb, out, n, q0, rows, tr, Wb, bias, heads, stride, swap, kv8, vt8, wlo, whi)) return;
 #if LF_TC5_GRID128 && defined(LF_AF3_MAIN_TU)
@@ -3096,6 +3108,9 @@ inline void gridInRaw(const float* pair, const float* lnScale, const float* lnOf
         );
   }
 }
+#else
+;
+#endif
 // GeForce Blackwell, --fp8 --approx: AF3's projection with q, k and v on e4m3 MMAs with f16 sums, the gate on HMMA.F16 and the
 // bias on f32 sums, two 8-warp blocks an SM where gridInK seats one (gridIn8hSm12K, gin8h12_tu.cu; its host half
 // gin8h12host.cuh) - cf-af3's unit alone (LF_AF3_MAIN_TU: what else includes this header links no gin8h12_tu.cu);
@@ -3132,7 +3147,9 @@ inline void gridIn128(const float* pair, const std::string& pre, const std::stri
                );
 }
 template <int WARPS, int WQ = 1, int C = 128>
-void gridOutAt(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
+LF_ONCE_H void gridOutAt(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr)
+#if LF_BODY_H
+{
   constexpr int WD = C, R = 16 * WARPS;
   size_t smem = (size_t)WD / WQ * (C + 8) * 2 + (size_t)R * (WD + 8) * 2;
   WITH_PAIR_T(
@@ -3143,6 +3160,9 @@ void gridOutAt(const half* gathered, const half* Wout, const float* ob, float* p
     if (!attr) { smemAttr((gridOutK<C, WD, WARPS, PT, WQ>), (int)smem); attr = true; }
     gridOutK<C, WD, WARPS, PT, WQ><<<(unsigned)((rows + R - 1) / R), 32 * WARPS, smem, STREAM>>>(gathered, WoutT, pair, n, q0, rows, tr, ob));
 }
+#else
+;
+#endif
 // a small pair, a 64-row block an SM: two warp sets (gridOutSK). false: not taken
 template <int C = 128>
 inline bool gridOutSets(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr) {
@@ -3212,8 +3232,10 @@ inline void gridOutGate(const half* gathered, const half* Wout, const float* ob,
 template <int C = 128>
 // (tc false: the mma.sync form where tcgen05 would run - a B200; test_pair_tc5 compares the two)
 // (persist: gridOutPK where it applies - AF2 asks for it)
-inline void gridOutRaw(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr,
-                       bool tc = true, bool persist = false) {
+LF_ONCE_H void gridOutRaw(const half* gathered, const half* Wout, const float* ob, float* pair, int n, size_t q0, size_t rows, bool tr,
+                       bool tc = true, bool persist = false)
+#if LF_BODY_H
+{
 #if LF_GATE_OUT_SM12
   if constexpr (C == 128) {
     if (go12::GATE_OUT12.att) { go12::gridOutGate(gathered, Wout, ob, pair, n, q0, rows, tr); return; }    // (go12: the gate is made here)
@@ -3243,6 +3265,9 @@ inline void gridOutRaw(const half* gathered, const half* Wout, const float* ob, 
     default: gridOutAt<GO_WARPS, 1, C>(gathered, Wout, ob, pair, n, q0, rows, tr);
   }
 }
+#else
+;
+#endif
 template <int C = 128>
 inline void gridOut128(const half* gathered, const std::string& w, float* pair, int n, size_t q0, size_t rows, bool tr,
                        const float* ob = nullptr) {

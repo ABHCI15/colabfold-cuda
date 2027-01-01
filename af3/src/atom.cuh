@@ -178,7 +178,9 @@ __global__ void perAtomK(const float* pos, const float* mask, const int* element
 #endif
 // The reference embedding's prefix is "targetFeat.reference" for target_feat and
 // "atomReference" for the diffusion head; the two are the same tensors.
-inline float* perAtomConditioning(const std::string& ref, int rows) {
+LF_ONCE_H float* perAtomConditioning(const std::string& ref, int rows)
+#if LF_BODY_H
+{
   int C = (int)M.meta(ref + ".channels");
   float* act = scratch<float>(ref + ".cond", (size_t)rows * C);
   perAtomK<<<blocks((size_t)rows * C), 256, 0, STREAM>>>(
@@ -188,6 +190,9 @@ inline float* perAtomConditioning(const std::string& ref, int rows) {
     Wopt(ref + ".embedAtomFeaturesBias"), act, rows, C, M.flag("trunk.dialect.rawRefCharge"));
   return act;
 }
+#else
+;
+#endif
 
 // ---------------------------------------------------------------- the encoder's pieces
 // x[r] *= m[r % period]
@@ -348,7 +353,9 @@ __global__ void addConstK(float* x, float v, size_t n)
 #else
 ;
 #endif
-inline void adaCond(const float* cond, size_t rows, int C, int condC, const std::string& w, float* scale, float* shift) {
+LF_ONCE_H void adaCond(const float* cond, size_t rows, int C, int condC, const std::string& w, float* scale, float* shift)
+#if LF_BODY_H
+{
   if (ADA_RAW) {            // chai: the conditioning as it is, scale = cond Ws + 1 (no bias), shift = cond Wb
     linear<float, float>(cond, scale, rows, condC, C, w + "SingleCondScaleWeights");
     addConstK<<<blocks(rows * C), 256, 0, STREAM>>>(scale, 1.f, rows * C);
@@ -364,10 +371,15 @@ inline void adaCond(const float* cond, size_t rows, int C, int condC, const std:
   if (hasW(w + "SingleCondShift"))
     addBiasRowsK<false><<<blocks((C & 3) == 0 ? (rows * (C >> 2)) : (rows * C)), 256, 0, STREAM>>>(shift, W(w + "SingleCondShift"), rows, C);
 }
+#else
+;
+#endif
 // The key side's scale and shift are per ATOM (a key row is a gathered query row), so they are
 // computed over the query rows and the block gathers the projected keys and values instead.
-inline AtomBlockCache prepareAtomBlock(const std::string& B, const float* qCond, size_t qRows, int C,
-                                       float* pairLogits) {
+LF_ONCE_H AtomBlockCache prepareAtomBlock(const std::string& B, const float* qCond, size_t qRows, int C,
+                                       float* pairLogits)
+#if LF_BODY_H
+{
   AtomBlockCache c{};
   auto a = [&](const std::string& tag, size_t n) { return scratch<float>(B + tag, n); };
   c.qScale = a(".qs", qRows * C); c.qShift = a(".qh", qRows * C);
@@ -407,6 +419,9 @@ inline AtomBlockCache prepareAtomBlock(const std::string& B, const float* qCond,
   }
   return c;
 }
+#else
+;
+#endif
 __device__ __forceinline__ float4 load4(const float* p) { return __ldg(reinterpret_cast<const float4*>(p)); }
 __device__ __forceinline__ float4 load4(const half* p) {
   uint2 u = __ldg(reinterpret_cast<const uint2*>(p));
@@ -1831,7 +1846,9 @@ struct AtomFq {
 #if LF_ATOM12_FQ
 inline LF_TLS bool ATOM12_FQ_ACTIVE = false;
 #endif
-inline half* atomFqQkvW(const std::string& B, bool& fresh) {
+LF_ONCE_H half* atomFqQkvW(const std::string& B, bool& fresh)
+#if LF_BODY_H
+{
   static std::map<const half*, half*> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);
   (void)hook;
@@ -1844,11 +1861,16 @@ inline half* atomFqQkvW(const std::string& B, bool& fresh) {
   }
   return pw;
 }
+#else
+;
+#endif
 inline CUtensorMap atomFqQkvMap(half* pw) {
   return tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, pw, {128, 128, 4}, {256, 32768}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
 }
 // can the whole stack run so? (a single yes for every block: the state between them has one form)
-inline bool atomFqOn(const std::string& E, const std::vector<AtomBlockCache>& blocks, size_t q1, int C, int Wd, bool noRes, bool chiral, bool part) {
+LF_ONCE_H bool atomFqOn(const std::string& E, const std::vector<AtomBlockCache>& blocks, size_t q1, int C, int Wd, bool noRes, bool chiral, bool part)
+#if LF_BODY_H
+{
 #if LF_ATOM12_FQ
   ATOM12_FQ_ACTIVE = false;
   if (ATOM_HALF && C == 128 && Wd == 128 && !chiral && !part && blocks.size() >= 2 &&
@@ -1892,6 +1914,9 @@ inline bool atomFqOn(const std::string& E, const std::vector<AtomBlockCache>& bl
   return false;
 #endif
 }
+#else
+;
+#endif
 inline void atomFqStart(int src, const std::string& B0, const AtomBlockCache& bc, size_t q1, const float* q, const float* x, const int* idx,
                         const float* gmask, const float* qMask, const float* Wp, size_t n, int dense, __nv_bfloat16* act16,
                         atomatt90::ByteOut out8) {
@@ -1930,8 +1955,10 @@ inline void atomFqStart(int src, const std::string& B0, const AtomBlockCache& bc
   p.stQ = q; p.stActOut16 = act16; p.stX = x; p.stIdx = idx; p.stGmask = gmask; p.stQMask = qMask; p.stWp = Wp; p.stN = n; p.stDense = dense;
   affn90::fq::tu_launchStart(p, src, fresh, STREAM, pdlOn());
 }
-inline void atomFqFfn(const AtomFq& fq, const std::string& B, const AtomBlockCache& bc, size_t q1, const half* gathered, const float* mask,
-                      float* act, half* act16Out, bool deferAdd = true, bool noRes = false, half* projectedOut = nullptr) {
+LF_ONCE_H void atomFqFfn(const AtomFq& fq, const std::string& B, const AtomBlockCache& bc, size_t q1, const half* gathered, const float* mask,
+                      float* act, half* act16Out, bool deferAdd = true, bool noRes = false, half* projectedOut = nullptr)
+#if LF_BODY_H
+{
   const size_t A = (size_t)NS * q1;
 #if LF_ATOM12_FQ
   if (ATOM12_FQ_ACTIVE) {
@@ -2012,17 +2039,22 @@ inline void atomFqFfn(const AtomFq& fq, const std::string& B, const AtomBlockCac
   }
 }
 #else
+;
+#endif
+#else
 struct AtomFq;
 #endif
 template <class T>
-void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCache& bc, const AtomShape& sh,
+LF_ONCE_H void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCache& bc, const AtomShape& sh,
                           int C, int heads, int D, const std::string& B, const float* prevGateAll = nullptr,
                           const float* prevMaskAll = nullptr, bool deferAdd = false, const float* postMaskAll = nullptr,
                           const float* prevAttGateAll = nullptr, bool preNormed = false,
                           const float* foldMaskAll = nullptr, bool* didFold = nullptr,
                           half* act16Out = nullptr, bool* didAct16Out = nullptr,
                           __nv_bfloat16* actBf16All = nullptr, bool cond16 = false,
-                          bool actIn16 = false, bool actOut16 = false, const AtomFq* fq = nullptr) {
+                          bool actIn16 = false, bool actOut16 = false, const AtomFq* fq = nullptr)
+#if LF_BODY_H
+{
   if (didFold) *didFold = false;
   if (didAct16Out) *didAct16Out = false;
   size_t q1 = (size_t)sh.subsets * sh.queries;                  // one sample's query rows
@@ -2381,6 +2413,9 @@ void crossAttentionBlockT(float* actAll, const AtomStep& st, const AtomBlockCach
     else addSigmoidGated<T>(act, projected, tg, R * C, q1 * C, postMask, C);
   }
 }
+#else
+;
+#endif
 inline void crossAttentionBlock(float* act, const AtomStep& st, const AtomBlockCache& bc, const AtomShape& sh,
                                 int C, int heads, int D, const std::string& B, const float* prevGate = nullptr,
                                 const float* prevMask = nullptr, bool deferAdd = false, const float* postMask = nullptr,
@@ -2958,8 +2993,10 @@ __global__ void aggregateK(const float* tokenAtoms, const float* atomMask, float
 
 // Per-block pair logits off a pair conditioning: LN (scale only), one projection to
 // blocks * heads, then laid out per block.
-inline std::vector<float*> atomPairLogits(const std::string& P, const float* pair, size_t pairRows, int Cp, int nblocks,
-                                          int heads, const AtomShape& sh) {
+LF_ONCE_H std::vector<float*> atomPairLogits(const std::string& P, const float* pair, size_t pairRows, int Cp, int nblocks,
+                                          int heads, const AtomShape& sh)
+#if LF_BODY_H
+{
   std::vector<float*> out;
   size_t per = (size_t)sh.subsets * heads * sh.queries * sh.keys;
   float* pn = scratch<float>("apl.pn", pairRows * Cp);
@@ -2987,6 +3024,9 @@ inline std::vector<float*> atomPairLogits(const std::string& P, const float* pai
   }
   return out;
 }
+#else
+;
+#endif
 
 __global__ void packAtomPairLogitsMMAK(const float* __restrict__ pl, const float* __restrict__ qMask,
                                        const float* __restrict__ kMask, float4* __restrict__ out,
@@ -3079,8 +3119,10 @@ __global__ void computeAtomConsecK(const int* __restrict__ q2kIdx, const float* 
 #else
 ;
 #endif
-inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float* qMask, const float* kMask,
-                                  int subsets, int heads, int D, int queries, int keys, bool keyMasked) {
+LF_ONCE_H void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float* qMask, const float* kMask,
+                                  int subsets, int heads, int D, int queries, int keys, bool keyMasked)
+#if LF_BODY_H
+{
   if (!ATOM_HALF || D != 32 || queries != 32 || keys != 128 || logits.empty()) return;
   size_t per = (size_t)subsets * heads * 32 * 128;
   float* tmp = scratch<float>("apl.flat", per);
@@ -3121,6 +3163,9 @@ inline void packAtomPairLogitsMMA(const std::vector<float*>& logits, const float
     CK(cudaMemcpyAsync(pl, tmp, per * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
   }
 }
+#else
+;
+#endif
 
 // The encoder's per-fold part, and the decoder's: everything but the activation.
 struct EncoderOut {
@@ -3138,8 +3183,10 @@ struct EncoderOut {
 // trunkSingle [tokens][Cs] and trunkPair [tokens^2][Cz] may be null (target_feat).
 inline LF_TLS float* ENC_TP_GIVEN = nullptr;
 inline LF_TLS TokenPairRows ENC_TP_ROWS;       // (several GPUs: every rank's rows of it, prepareDiffusion's)
-inline EncoderOut prepareEncoder(const std::string& E, const std::string& refPrefix, const float* trunkSingle,
-                                 const float* trunkPair) {
+LF_ONCE_H EncoderOut prepareEncoder(const std::string& E, const std::string& refPrefix, const float* trunkSingle,
+                                 const float* trunkPair)
+#if LF_BODY_H
+{
   AtomShape sh = atomShape();
   EncoderOut o{};
   o.C = (int)M.meta(E + ".channels"); int Cp = (int)M.meta(E + ".pairChannels");
@@ -3272,6 +3319,9 @@ inline EncoderOut prepareEncoder(const std::string& E, const std::string& refPre
     o.blocks.push_back(prepareAtomBlock(E + ".blocks." + std::to_string(b), o.qCond, qRows, C, logits[b]));
   return o;
 }
+#else
+;
+#endif
 // rf3's chirality signal: per atom, d/dx of sum over its centres of (improper dihedral - ideal)^2,
 // a central difference in double over each of the atom's (centre, corner) entries - an inverted
 // index built once, so each atom sums its own terms (deterministic, no atomics). Transcribed from
@@ -3334,7 +3384,9 @@ __global__ void __launch_bounds__(128, 8) chiralGradK(const float* __restrict__ 
 #endif
 struct Chirality { int *centers, *offsets, *entries, *active; float* angles; size_t atoms, activeCount; int ns; };
 inline LF_TLS Chirality CHIRALITY{};                               // reset with each input of a batch
-inline const Chirality& chirality(size_t atoms) {           // the inverted index, once per input
+LF_ONCE_H const Chirality& chirality(size_t atoms)
+#if LF_BODY_H
+{           // the inverted index, once per input
   Chirality& c = CHIRALITY;
   if (!c.centers) {
     int count = (int)M.meta("chiral.count");
@@ -3359,6 +3411,9 @@ inline const Chirality& chirality(size_t atoms) {           // the inverted inde
   }
   return c;
 }
+#else
+;
+#endif
 // The encoder's per-step part: the activation from (scaled) positions, the blocks, the
 // per-token aggregation. Fills o.skip and o.tokenAct.
 inline bool atomC16Capable(size_t qRows, size_t q1, int C, int Wd, bool up0, bool noRes,
@@ -3388,7 +3443,9 @@ inline bool atomC16Capable(size_t qRows, size_t q1, int C, int Wd, bool up0, boo
   return true;
 #endif
 }
-inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPositions, const float* snProj = nullptr) {
+LF_ONCE_H void encoderStep(const std::string& E, EncoderOut& o, const float* atomPositions, const float* snProj = nullptr)
+#if LF_BODY_H
+{
   AtomShape sh = atomShape();
   int C = o.C;
   size_t atoms = (size_t)sh.tokens * sh.dense, q1 = (size_t)sh.subsets * sh.queries, qRows = q1 * NS;
@@ -3566,6 +3623,9 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
       Fdev("batch.refMask"), o.tokenAct, rows, sh.tokens, sh.dense, o.perToken, q1, snProj);
   }
 }
+#else
+;
+#endif
 inline EncoderOut atomEncoder(const std::string& E, const std::string& refPrefix, const float* trunkSingle,
                               const float* trunkPair, const float* atomPositions) {
   EncoderOut o = prepareEncoder(E, refPrefix, trunkSingle, trunkPair);

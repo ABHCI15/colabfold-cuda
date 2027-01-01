@@ -251,8 +251,10 @@ __global__ void __launch_bounds__(384, 1) contractPPK(const __grid_constant__ Pa
 ;
 #endif
 
-inline bool contract(int ne, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
-                     const __nv_bfloat16* x, const __nv_bfloat16* y, __nv_bfloat16* p) {
+LF_ONCE_H bool contract(int ne, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
+                     const __nv_bfloat16* x, const __nv_bfloat16* y, __nv_bfloat16* p)
+#if LF_BODY_H
+{
   if (!applies(ne, ldA, csA, ldC, csC)) return false;
   Params q;
   const std::array<uint64_t, 3> dims = { (uint64_t)ne, (uint64_t)ne, (uint64_t)C };
@@ -273,6 +275,9 @@ inline bool contract(int ne, int ldA, size_t csA, int ldC, size_t csC, int C, fl
   pdlLaunch(contractPPK, dim3((unsigned)std::min(C, sms)), dim3(384), (size_t)SMEM, q);
   return true;
 }
+#else
+;
+#endif
 
 #undef CTRPP_DEVI
 }  // namespace ctrpp

@@ -205,8 +205,10 @@ LF_H90_LAUNCH(void tu_launchTout(int R, int NST, const Params& p, int sms, cudaS
 // where it runs: a Hopper card in a build that holds the kernel, a bf16 pair, at least 64 positions a row, no output bias, enough
 // tiles to fill the persistent blocks
 template <int R = 2, int NST = 2>
-inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const float* of, const half* Wout, const half* t2, float* pair, int L, int Lp,
-                const float* ob = nullptr) {
+LF_ONCE_H bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const float* of, const half* Wout, const half* t2, float* pair, int L, int Lp,
+                const float* ob = nullptr)
+#if LF_BODY_H
+{
   static const bool hopper = hopperKernels();
   if (!hopper || !pair16 || L < h90TriMin() || Lp % 8) return false;
   using LY = Lay<R, NST>;
@@ -228,6 +230,9 @@ inline bool run(bool pair16, const __nv_bfloat16* prod, const float* sc, const f
 #endif
   return true;
 }
+#else
+;
+#endif
 #endif
 
 // ---- gated output kernel: computes sigmoid(LN_in(pair) Wg + gb) from the pair tile already loaded for the residual,

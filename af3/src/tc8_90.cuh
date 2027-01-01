@@ -721,8 +721,10 @@ __global__ void __launch_bounds__(384, 1) contract400_1ctaK(const __grid_constan
 ;
 #endif
 
-inline bool contract400_1ctaLaunch(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b,
-                                   void* p, int rows, int sms, const float* dScale = nullptr) {
+LF_ONCE_H bool contract400_1ctaLaunch(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha, const void* a, const void* b,
+                                   void* p, int rows, int sms, const float* dScale = nullptr)
+#if LF_BODY_H
+{
   static LF_TLS bool attr = false;
   if (!attr) {
     smemAttrNamed(contract400_1ctaK<false>, (size_t)SMEM400_1, "tc8::contract400_1ctaK");
@@ -750,6 +752,9 @@ inline bool contract400_1ctaLaunch(int np, int ldA, size_t csA, int ldC, size_t 
   else pdlLaunch(contract400_1ctaK<false>, grid, dim3(384), (size_t)SMEM400_1, pr);
   return true;
 }
+#else
+;
+#endif
 
 // 385 to 400 tokens with the e4m3 product (WARP 629c2265): whether the one-block kernel above takes the plane, and the launch.
 #ifndef LF_TC8_400_P8
@@ -938,8 +943,10 @@ inline bool contract400P8(int np, size_t cs, int C, float alpha, const void* a, 
   return contract400_1ctaLaunch(np, np, cs, np, cs, C, alpha, a, b, p, L, gemm16Sms(), dScale);
 }
 
-inline bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
-                     const void* a, const void* b, __nv_bfloat16* p, int L = 0) {
+LF_ONCE_H bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
+                     const void* a, const void* b, __nv_bfloat16* p, int L = 0)
+#if LF_BODY_H
+{
   static const int env = 1;
   static const int env528 = 1;
   static const bool hopper = hopperKernels();
@@ -1060,6 +1067,9 @@ inline bool contract(int np, int ldA, size_t csA, int ldC, size_t csC, int C, fl
   else pdlLaunch(contractK, dim3((unsigned)C), dim3(NTHR), (size_t)SMEM, pr);
   return true;
 }
+#else
+;
+#endif
 }  // namespace tc8
 
 // Hopper BF16 resident-B triangle contraction (ne <= 272, 3 consumer WGs: 96|96|80 cols, TMA staged output, PDL).
@@ -1400,8 +1410,10 @@ __global__ void __launch_bounds__(512, 1) contractRK(const __grid_constant__ Par
 ;
 #endif
 
-inline bool contract(int ne, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
-                     const __nv_bfloat16* x, const __nv_bfloat16* y, __nv_bfloat16* p) {
+LF_ONCE_H bool contract(int ne, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
+                     const __nv_bfloat16* x, const __nv_bfloat16* y, __nv_bfloat16* p)
+#if LF_BODY_H
+{
   static const int env = 1;
   static const bool hopper = hopperKernels();
   if (!env || !hopper || ne > NEMAX || ne < 160 || (ldA & 7) || (ldC & 7) || (csA & 7) || (csC & 7) || ldA < ne || ldC < ne) return false;
@@ -1452,4 +1464,7 @@ inline bool contract(int ne, int ldA, size_t csA, int ldC, size_t csC, int C, fl
   pdlLaunch(contractK, dim3((unsigned)C), dim3(NTHR), (size_t)SMEM, pr);
   return true;
 }
+#else
+;
+#endif
 }  // namespace tc16

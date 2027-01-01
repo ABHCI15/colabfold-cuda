@@ -53,8 +53,10 @@ __global__ void addConstraintRowsK(float* out, const float* __restrict__ index, 
 #endif
 
 // the table for one site, rebuilt for each job (known by its file's id: the next job's is mapped at the same address, and takes the same segment)
-inline ConstraintTable constraintTableFor(const std::string& site, const std::string& batchKey,
-                                          const std::function<lf::ContactTable()>& build) {
+LF_ONCE_H ConstraintTable constraintTableFor(const std::string& site, const std::string& batchKey,
+                                          const std::function<lf::ContactTable()>& build)
+#if LF_BODY_H
+{
   static LF_TLS std::map<std::string, std::pair<long, std::pair<ConstraintTable, std::vector<float*>>>> cache;
   if (!M.has(batchKey)) return {};
   const long id = M.segs[M.at(batchKey).seg].id;
@@ -84,6 +86,9 @@ inline ConstraintTable constraintTableFor(const std::string& site, const std::st
     throw;
   }
 }
+#else
+;
+#endif
 inline std::vector<float> hostCopy(const std::string& k) { const float* p = M.f(k); return std::vector<float>(p, p + M.len(k)); }
 
 // boltz2's contact conditioning at the site whose weights are `pre` + contact* (trunk.embedder., confidence.reembed.):
