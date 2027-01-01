@@ -11,7 +11,7 @@
 
 namespace be2_attn80 {
 
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || (LF_BE2_ATTN_SM80 == 1 && __CUDA_ARCH__ > 800 && __CUDA_ARCH__ < 890))
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860 || (LF_BE2_ATTN_SM80 == 1 && __CUDA_ARCH__ > 800 && __CUDA_ARCH__ < 890))
 #define LF_BE2_ATTN_SM80_DEV 1
 #else
 #define LF_BE2_ATTN_SM80_DEV 0
