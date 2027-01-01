@@ -52,6 +52,21 @@
 #if LF_TRIOUT80_F16_EXT < 0 || LF_TRIOUT80_F16_EXT > 3
 #error "LF_TRIOUT80_F16_EXT must be in 0..3"
 #endif
+#ifndef LF_TRIOUT80_F16_EXT_ENV
+#define LF_TRIOUT80_F16_EXT_ENV 0
+#endif
+#if LF_TRIOUT80_F16_EXT_ENV != 0 && LF_TRIOUT80_F16_EXT_ENV != 1
+#error "LF_TRIOUT80_F16_EXT_ENV must be 0 or 1"
+#endif
+#ifndef LF_TRIOUT80_F16_EXT_SM12_MIN_SMS
+#define LF_TRIOUT80_F16_EXT_SM12_MIN_SMS 150
+#endif
+#if LF_TRIOUT80_F16_EXT_SM12_MIN_SMS < 0
+#error "LF_TRIOUT80_F16_EXT_SM12_MIN_SMS must be >= 0"
+#endif
+#if LF_TRIOUT80_F16_EXT && LF_TRIOUT80_F16_EXT_ENV && !defined(__CUDACC_RTC__)
+#include <cstdlib>
+#endif
 #if LF_TRIOUT80_F16_EXT && defined(LF_AF3_MAIN_TU) && !defined(LF_TRIOUT80_STANDALONE)
 #include "mx8triout12.h"
 #include "triwide_ada.h"
@@ -1311,9 +1326,34 @@ inline F16Device* f16Device(bool& capturing) {
   return &devices.emplace(id, d).first->second;
 }
 
-inline bool eligibleF16Ext(int cc, int C, int K) {
-  if (!(((LF_TRIOUT80_F16_EXT & 1) && cc == 89) ||
-        ((LF_TRIOUT80_F16_EXT & 2) && (cc == 120 || cc == 121)))) return false;
+inline int runtimeExtMask() {
+#if LF_TRIOUT80_F16_EXT && LF_TRIOUT80_F16_EXT_ENV && !defined(__CUDACC_RTC__)
+  static const int mask = [] {
+    const char* v = std::getenv("LF_TRIOUT80_F16_EXT");
+    if (!v || !*v) return (int)LF_TRIOUT80_F16_EXT;
+    const int parsed = std::atoi(v);
+    return (parsed >= 0 && parsed <= 3) ? (parsed & (int)LF_TRIOUT80_F16_EXT) : 0;
+  }();
+  return mask;
+#else
+  return (int)LF_TRIOUT80_F16_EXT;
+#endif
+}
+
+inline bool eligibleF16Ext(int cc, int C, int K, int sms = -1) {
+  const int extMask = runtimeExtMask();
+  if (!(((extMask & 1) && cc == 89) ||
+        ((extMask & 2) && (cc == 120 || cc == 121)))) return false;
+  if ((cc == 120 || cc == 121) && LF_TRIOUT80_F16_EXT_SM12_MIN_SMS > 0) {
+    int cardSms = sms;
+    if (cardSms < 0) {
+      bool cap = false;
+      F16Device* d = f16Device(cap);
+      if (!d) return false;
+      cardSms = d->sms;
+    }
+    if (cardSms < LF_TRIOUT80_F16_EXT_SM12_MIN_SMS) return false;
+  }
 #if defined(LF_AF3_MAIN_TU)
   // triangleOutRun tries F16 *before* its FP8 dispatchers. Defer whenever
   // they may take this call, without probing either dispatcher in capture.
@@ -1365,8 +1405,9 @@ inline bool runF16(const __nv_bfloat16* prod, const float* sc, const float* of, 
   // Cheap-gate non-ext architectures (Ampere, Hopper, B200) on ccOf() first so
   // control cards pay zero extra runtime/map overhead.
   const int baseCc = ccOf();
-  const bool wantExt = ((LF_TRIOUT80_F16_EXT & 1) && baseCc == 89) ||
-                       ((LF_TRIOUT80_F16_EXT & 2) && (baseCc == 120 || baseCc == 121));
+  const int extMask = runtimeExtMask();
+  const bool wantExt = ((extMask & 1) && baseCc == 89) ||
+                       ((extMask & 2) && (baseCc == 120 || baseCc == 121));
   bool capturing = false;
   F16Device* device = nullptr;
   bool ext = false;
@@ -1374,7 +1415,7 @@ inline bool runF16(const __nv_bfloat16* prod, const float* sc, const float* of, 
     device = f16Device(capturing);
     if (!device) return false;
     ext = true;
-    if (!eligibleF16Ext(device->cc, C, K) || !sc || !of || !Wout ||
+    if (!eligibleF16Ext(device->cc, C, K, device->sms) || !sc || !of || !Wout ||
         (((uintptr_t)sc | (uintptr_t)of) & 7) || ((uintptr_t)Wout & 1) ||
         K <= 0 || K > C || (K & 63) || L <= 0 || L > 65535 || Lp <= 0 ||
         rm.T || rm.J < 0 || rm.i0 < 0 || rm.j0 < 0) return false;
