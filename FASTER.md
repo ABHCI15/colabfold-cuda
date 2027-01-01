@@ -2172,7 +2172,7 @@ Batch 66 and Batch 67 folded the same inputs, and the output files were compared
 | H100, uneven lengths | 224 | 0 | none |
 | H100, `--f32`, low memory and ESMFold2 | 96 | 0 | 10: the `--memory` limit is too small for the model |
 | H100, small programs and ColabFold | 34 | 0 | none |
-| A10, folds | 39 | 0 | none |
+| A10 | 39 | 0 | none |
 | T4, small programs | 15 | 0 | 1: `cf-msap --f32` at 1,000 tokens, out of memory |
 | Two H100s | 32 | 0 | 8: `--gpus=2` refuses `--f32` |
 
@@ -2256,7 +2256,7 @@ Seven H100 rows read slower in single cold folds. Warm folds at 400 and 1,000 to
 | Kernel forms, H100 | MASON, NEON, CODEX | Hopper build of `cf-af3` and `cf-af2` | Stop compiling kernel variants that no job can reach. An H100 `cf-af3` holds 4,671 kernel variants instead of 4,957. Each one was traced through the code that picks kernels. A request for a missing variant stops with a message. |
 | Kernel forms, other cards | CODEX | RTX 40, RTX 50, Hopper and B200 builds | Leave kernels written for Ampere's INT8 path, OFold's Ampere paths and the small-memory fallback empty on cards that never launch them. |
 | Kernel lists | MASON | All seven programs | Write the lists of shared kernels again. 715 entries that nothing launches are gone, and the small programs no longer compile those kernels. |
-| #2117 `LF_BE2_DENSE90` 0, off | Alex Naka | BioEmu-2 on Hopper | One dense attention kernel for the denoiser. Sampling took 8% to 34% less time on an H100 between 100 and 1,400 residues. Off until its accuracy check is finished. |
+| #2117 `LF_BE2_DENSE90` 0, off | Alex Naka | BioEmu-2 on Hopper | One dense attention kernel for the denoiser. Sampling took 7% to 34% less time on an H100 between 100 and 1,400 residues. Off until its accuracy check is finished. |
 | #2119 `LF_AF2_MSA8_12_SM12` 0, off | OSYDEN | ColabFold on RTX 50 and RTX PRO 6000, `--fp8` | Run row and column attention over the main MSA in FP8. |
 | #2121 `LF_AF2_FLASH8H_BFW_SM12` 0, off | OSYDEN | ColabFold on RTX 50 and RTX PRO 6000, `--fp8 --approx=2`, from 800 residues | Process more queries per tile in pair attention. OSYDEN measured 4.2% to 5.4% less fold time at 800, 832 and 833 residues on an RTX PRO 6000 Workstation, with the same output. |
 | #2116, off | CUBEANS2 | V100, `--approx=3` only | Sparse triangle attention with a capped number of averaged keys. The command line does not accept level 3. |
