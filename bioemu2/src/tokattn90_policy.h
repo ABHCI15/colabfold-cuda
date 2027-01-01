@@ -67,8 +67,7 @@ inline constexpr bool fitsLongTbias16(int T, int H, int layers, int C) {
 
 // Deterministic form selection: 1 = R1 (BQ=64, NST=4, MB=2), 2 = R2 (BQ=128, NST=3, MB=2).
 // R2 requires at least 2 query tiles and enough CTAs to fill >= 1 CTA/SM so sharing K/V never under-fills.
-inline constexpr int selectForm(int T, int H, int S, int sms, int formOverride = 0) {
-  if (formOverride == 1 || formOverride == 2) return formOverride;
+inline constexpr int selectForm(int T, int H, int S, int sms) {
   if (T <= 0 || H <= 0 || S <= 0) return 1;
   const int qt = (T + BQ - 1) / BQ;
   if (qt < 2) return 1;

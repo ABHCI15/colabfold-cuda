@@ -7,9 +7,6 @@
 #include <array>
 #include <atomic>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
 #include <mutex>
 #include <type_traits>
 
@@ -899,7 +896,7 @@ __global__ void tokAttn90R2K(const __grid_constant__ Params p)
 }
 
 // ============================================================================
-// Host setup, TMA encoding, CUDA-graph-capture safety, and dispatch tracing
+// Host setup, TMA encoding, CUDA graph capture
 // ============================================================================
 
 using TmaEncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*,
@@ -1041,96 +1038,17 @@ uint8_t initDeviceMask(int& smsOut, bool capturing) {
   return bits;
 }
 
-bool traceEnabled() {
-  static const bool on = [] {
-    const char* v = std::getenv("BE2_DENSE90_TRACE");
-    return v && v[0] != '\0' && std::strcmp(v, "0") != 0;
-  }();
-  return on;
-}
-
-int envFormOverride() {
-  static const int ov = [] {
-    const char* v = std::getenv("BE2_DENSE90_FORM");
-    if (!v || v[0] == '\0') return 0;
-    if (std::strcmp(v, "1") == 0) return 1;
-    if (std::strcmp(v, "2") == 0) return 2;
-    return 0;
-  }();
-  return ov;
-}
-
-std::mutex gTraceMu;
-TraceStats gTrace{};
-
-struct TraceExitPrinter {
-  ~TraceExitPrinter() {
-    if (!traceEnabled()) return;
-    std::lock_guard<std::mutex> lock(gTraceMu);
-    if (gTrace.dispatches == 0) return;
-    std::fprintf(stderr,
-                 "[be2_dense90] summary dispatches=%llu r1=%llu r2=%llu last_form=R%d T=%d S=%d H=%d D=%d\n",
-                 (unsigned long long)gTrace.dispatches,
-                 (unsigned long long)gTrace.r1Dispatches,
-                 (unsigned long long)gTrace.r2Dispatches,
-                 gTrace.lastForm, gTrace.lastT, gTrace.lastS, gTrace.lastH, D);
-  }
-};
-
-void recordDispatch(int form, int T, int S, int H) {
-  static TraceExitPrinter printer;
-  (void)printer;
-  std::lock_guard<std::mutex> lock(gTraceMu);
-  const bool changed = (gTrace.dispatches == 0) ||
-                       (gTrace.lastForm != form) ||
-                       (gTrace.lastT != T) ||
-                       (gTrace.lastS != S) ||
-                       (gTrace.lastH != H);
-  ++gTrace.dispatches;
-  if (form == 1) ++gTrace.r1Dispatches;
-  else ++gTrace.r2Dispatches;
-  gTrace.lastForm = form;
-  gTrace.lastT = T;
-  gTrace.lastS = S;
-  gTrace.lastH = H;
-  if (traceEnabled() && changed) {
-    std::fprintf(stderr,
-                 "[be2_dense90] dispatch #%llu form=R%d T=%d S=%d H=%d D=%d\n",
-                 (unsigned long long)gTrace.dispatches, form, T, S, H, D);
-  }
-}
-
 }  // namespace
 
-bool enabled() {
-  static const bool on = [] {
-    const char* v = std::getenv("BE2_DENSE90");
-    return !v || v[0] == '\0' || std::strcmp(v, "0") != 0;
-  }();
-  return on;
-}
-
 bool ready(bool capturing) {
-  if (!enabled()) return false;
   int sms = 0;
   const uint8_t m = initDeviceMask(sms, capturing);
   return (m & (BIT_R1 | BIT_R2)) != 0u;
 }
 
-TraceStats traceStats() {
-  std::lock_guard<std::mutex> lock(gTraceMu);
-  return gTrace;
-}
-
-void resetTraceStats() {
-  std::lock_guard<std::mutex> lock(gTraceMu);
-  gTrace = TraceStats{};
-}
-
 bool launchToken48(const half* qkvg, const float* qBias, const half* bias16, int biasStride,
                    const int* keyMask, half* out, int T, int H, int S, bool capturing,
-                   cudaStream_t stream, int formOverride) {
-  if (!enabled()) return false;
+                   cudaStream_t stream) {
   if (!qkvg || !out) return false;
   if (T <= 0 || H <= 0 || H > 65535 || S <= 0) return false;
   if ((((uintptr_t)qkvg | (uintptr_t)out) & 15u) != 0u) return false;
@@ -1145,8 +1063,7 @@ bool launchToken48(const half* qkvg, const float* qBias, const half* bias16, int
   const uint8_t mask = initDeviceMask(sms, isCap);
   if ((mask & (BIT_R1 | BIT_R2)) == 0u) return false;
 
-  const int ov = (formOverride != 0) ? formOverride : envFormOverride();
-  int form = selectForm(T, H, S, sms, ov);
+  int form = selectForm(T, H, S, sms);
   if (form == 2 && !(mask & BIT_R2)) form = 1;
   if (form == 1 && !(mask & BIT_R1)) form = (mask & BIT_R2) ? 2 : 0;
   if (form == 0) return false;
@@ -1200,7 +1117,6 @@ bool launchToken48(const half* qkvg, const float* qBias, const half* bias16, int
   } else {
     tokAttn90R1K<<<grid, LayR1::THREADS, (size_t)LayR1::BYTES, stream>>>(p);
   }
-  recordDispatch(form, T, S, H);
   return true;
 }
 

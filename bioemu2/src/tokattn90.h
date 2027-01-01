@@ -10,8 +10,6 @@
 //       R2 (BQ=128, BK=64, 384 thr, setmaxnreg 24/104, NST=3, MB=2, shared K/V)
 //
 // Default-OFF compile-time opt-in: --define=LF_BE2_DENSE90=1.
-// Runtime opt-out when compiled in: BE2_DENSE90=0.
-// Optional dispatch trace: BE2_DENSE90_TRACE=1.
 #pragma once
 
 #ifndef LF_BE2_DENSE90
@@ -30,24 +28,11 @@
 
 namespace be2_tok90 {
 
-struct TraceStats {
-  uint64_t dispatches = 0;
-  uint64_t r1Dispatches = 0;
-  uint64_t r2Dispatches = 0;
-  int lastForm = 0;
-  int lastT = 0;
-  int lastS = 0;
-  int lastH = 0;
-};
-
-bool enabled();
 bool ready(bool capturing = false);
-TraceStats traceStats();
-void resetTraceStats();
 
 bool launchToken48(const half* qkvg, const float* qBias, const half* bias16, int biasStride,
                    const int* keyMask, half* out, int T, int H, int S, bool capturing,
-                   cudaStream_t stream, int formOverride = 0);
+                   cudaStream_t stream);
 
 }  // namespace be2_tok90
 #endif

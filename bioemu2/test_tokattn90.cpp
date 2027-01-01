@@ -286,9 +286,8 @@ void testFormSelection() {
   assert(be2_tok90::selectForm(494, 16, 5, 132) == 2);   // R2 CTAs = 320 >= 132
   assert(be2_tok90::selectForm(1025, 16, 1, 132) == 2);  // R2 CTAs = 144 >= 132
   assert(be2_tok90::selectForm(1025, 16, 5, 132) == 2);  // R2 CTAs = 720 >= 132
-  // Overrides always win.
-  assert(be2_tok90::selectForm(494, 16, 5, 132, 1) == 1);
-  assert(be2_tok90::selectForm(17, 16, 1, 132, 2) == 2);
+  assert(be2_tok90::selectForm(129, 16, 5, 132) == 2);  // two query groups yield 160 CTAs
+  assert(be2_tok90::selectForm(1024, 16, 1, 132) == 1); // eight query groups yield 128 CTAs
 }
 
 void testSmemAndSwizzleBijections() {
