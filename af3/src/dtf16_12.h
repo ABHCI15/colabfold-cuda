@@ -9,6 +9,12 @@
 #ifndef LF_DT_F16_WAVE12
 #define LF_DT_F16_WAVE12 1   // 1: recalibrated ST=2 vs ST=3 sm_120a waveCost weights; 0: stock weights
 #endif
+#ifndef LF_DT_F16_WIDE192_SM12
+#define LF_DT_F16_WIDE192_SM12 0   // 1: add 96x192 (ST=2, 2-CTA) and 128x192 (ST=2, 1-CTA) tiles + raise SLICE_MAX on >=170 SMs
+#endif
+#if LF_DT_F16_WIDE192_SM12 != 0 && LF_DT_F16_WIDE192_SM12 != 1
+#error "LF_DT_F16_WIDE192_SM12 must be 0 or 1"
+#endif
 #if LF_DT_F16_SM12
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>

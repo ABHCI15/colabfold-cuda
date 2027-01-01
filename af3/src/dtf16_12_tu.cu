@@ -119,6 +119,16 @@ template <int BM, int BN, int BK, int ST>
 __host__ __device__ constexpr size_t gemmSmem() {
   return (size_t)(8 * BK) + (size_t)ST * (BM + BN) * BK + 2 * ST * 8;
 }
+#if LF_DT_F16_WIDE192_SM12
+template <int BM, int BN, int BK, int ST, int WM_W, int WN_W>
+__host__ __device__ constexpr size_t gemmSmemEpi() {
+  constexpr size_t data = (size_t)ST * (BM + BN) * BK;
+  constexpr size_t wn = BN / WN_W, wm = BM / WM_W, nw = WM_W * WN_W;
+  constexpr size_t pitch = (nw * wm * (wn * 2 + 16) <= data) ? (wn * 2 + 16) : (wn * 2);
+  constexpr size_t epi = nw * wm * pitch;
+  return (size_t)(8 * BK) + (data > epi ? data : epi) + 2 * ST * 8;
+}
+#endif
 
 // BK is in bytes (64 B = 32 FP16 elements, 64B TMA swizzle). Kbytes = 2 * K.
 template <int BM, int BN, int WM_W, int WN_W, int ST, int MINB, int GRP>
@@ -129,16 +139,25 @@ dtF16Gemm12K(const __grid_constant__ CUtensorMap tmA, const __grid_constant__ CU
   constexpr int BK = 64, KS = 2;
   constexpr int NW = WM_W * WN_W, WM = BM / WM_W, WN = BN / WN_W, MT = WM / 16, NT = WN / 8;
   constexpr int A_BYTES = BM * BK, B_BYTES = BN * BK, STG = A_BYTES + B_BYTES;
+#if LF_DT_F16_WIDE192_SM12
+  constexpr int PITCH = (NW * WM * (WN * 2 + 16) <= ST * STG) ? (WN * 2 + 16) : (WN * 2);
+  constexpr uint32_t OFF_BAR = (ST * STG >= NW * WM * PITCH) ? (uint32_t)(ST * STG) : (uint32_t)(NW * WM * PITCH);
+  constexpr uint32_t ALIGN = 512u;
+  static_assert(NT % 2 == 0 && WM % 16 == 0 && NW * WM * PITCH <= (int)OFF_BAR, "tile/epilogue layout");
+  static_assert(gemmSmemEpi<BM, BN, BK, ST, WM_W, WN_W>() <= 50176u, "multi-CTA sm_120/121 SMEM budget");
+#else
   constexpr int PITCH = WN * 2 + 16;
+  constexpr uint32_t OFF_BAR = (uint32_t)(ST * STG);
   constexpr uint32_t ALIGN = 512u;
   static_assert(NT % 2 == 0 && WM % 16 == 0 && NW * WM * PITCH <= ST * STG, "tile/epilogue layout");
   static_assert(gemmSmem<BM, BN, BK, ST>() <= 50176u, "multi-CTA sm_120/121 SMEM budget");
+#endif
   extern __shared__ __align__(1024) uint8_t smraw[];
   const uint32_t s0 = su(smraw);
   const uint32_t pad = (ALIGN - (s0 & (ALIGN - 1u))) & (ALIGN - 1u);
   const uint32_t sbase = s0 + pad;
   uint8_t* sg = smraw + pad;
-  const uint32_t bars = sbase + (uint32_t)(ST * STG);
+  const uint32_t bars = sbase + OFF_BAR;
   const int tid = (int)threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int wm = warp / WN_W, wn = warp % WN_W;
   const int gridM = (M + BM - 1) / BM, gridN = (N + BN - 1) / BN;
@@ -262,6 +281,11 @@ static constexpr size_t SM_96x96_3C   = gemmSmem<96, 96, 64, 2>();   // 25,120 B
 static constexpr size_t SM_96x128_2C  = gemmSmem<96, 128, 64, 3>();  // 43,568 B (2 CTAs/SM)
 static constexpr size_t SM_64x128_3C  = gemmSmem<64, 128, 64, 2>();  // 25,120 B (3 CTAs/SM)
 static constexpr size_t SM_128x128_2C = gemmSmem<128, 128, 64, 3>(); // 49,712 B (2 CTAs/SM)
+#if LF_DT_F16_WIDE192_SM12
+static constexpr size_t SM_96x192_2C  = gemmSmemEpi<96, 192, 64, 2, 2, 4>();  // 37,408 B (2 CTAs/SM)
+static constexpr size_t SM_128x192_1C = gemmSmemEpi<128, 192, 64, 2, 2, 4>(); // 49,696 B (1 CTA/SM)
+static_assert(SM_96x192_2C <= 50176u && SM_128x192_1C <= 50176u, "sm_120/121 SMEM budget");
+#endif
 static_assert(SM_96x96_3C <= 33792u && SM_64x128_3C <= 33792u &&
               SM_96x128_2C <= 50176u && SM_128x128_2C <= 50176u, "sm_120/121 SMEM budget");
 
@@ -301,6 +325,16 @@ bool ready() {
     (void)cudaGetLastError();
     return false;
   }
+#if LF_DT_F16_WIDE192_SM12
+  auto k4 = dtF16Gemm12K<96, 192, 2, 4, 2, 2, 4>;
+  auto k5 = dtF16Gemm12K<128, 192, 2, 4, 2, 1, 4>;
+  if (cudaFuncGetAttributes(&a, k4) != cudaSuccess || cudaFuncGetAttributes(&a, k5) != cudaSuccess ||
+      cudaFuncSetAttribute(k4, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SM_96x192_2C) != cudaSuccess ||
+      cudaFuncSetAttribute(k5, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SM_128x192_1C) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+#endif
   return true;
 }
 
@@ -364,6 +398,32 @@ bool launchGemm(const half* X, const half* Wt, half* Y, int M, int N, int K, int
 
   const int Kbytes = 2 * K;
   CUtensorMap tmA, tmB;
+#if LF_DT_F16_WIDE192_SM12
+  if (sms >= 170 && M > 3000 && M <= 8192 && N >= 192 && (N % 192) == 0) {
+    const int gN192 = N / 192;
+    const int t96 = ((M + 95) / 96) * gN192;
+    const int t128 = ((M + 127) / 128) * gN192;
+    const int t64 = ((M + 63) / 64) * ((N + 63) / 64);
+    const bool use96 = (t64 > 8 * sms && t96 <= 2 * sms);
+    const bool use128 = (!use96 && t64 > 8 * sms && t128 <= 2 * sms);
+    if (use96) {
+      if (!encode2D(&tmA, X, Kbytes, M, 96u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
+          !encode2D(&tmB, Wt, Kbytes, N, 192u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B))
+        return false;
+      dtF16Gemm12K<96, 192, 2, 4, 2, 2, 4><<<(unsigned)t96, 256, SM_96x192_2C, stream>>>(
+          tmA, tmB, Y, M, N, Kbytes, ldy, alpha);
+      return true;
+    }
+    if (use128) {
+      if (!encode2D(&tmA, X, Kbytes, M, 128u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
+          !encode2D(&tmB, Wt, Kbytes, N, 192u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B))
+        return false;
+      dtF16Gemm12K<128, 192, 2, 4, 2, 1, 4><<<(unsigned)t128, 256, SM_128x192_1C, stream>>>(
+          tmA, tmB, Y, M, N, Kbytes, ldy, alpha);
+      return true;
+    }
+  }
+#endif
   if (pick == 0) {
     if (!encode2D(&tmA, X, Kbytes, M, 96u, CU_TENSOR_MAP_L2_PROMOTION_L2_128B) ||
         !encode2D(&tmB, Wt, Kbytes, N, 96u, CU_TENSOR_MAP_L2_PROMOTION_L2_256B))
