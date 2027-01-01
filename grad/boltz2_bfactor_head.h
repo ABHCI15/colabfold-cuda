@@ -97,11 +97,12 @@ B2_BF_NO_CONTRACT inline void forwardScalar(int n, int Cs, int bfBins,
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
+  if (n <= 0 || Cs < 0 || bfBins <= 0) return;
   for (int t = 0; t < n; ++t) {
     const R* sRow = sData + (size_t)t * (size_t)Cs;
     double* lgRow = lgData + (size_t)t * (size_t)bfBins;
     int k = 0;
-    for (; k + 3 < bfBins; k += 4) {
+    for (; k <= bfBins - 4; k += 4) {
       const R* w0 = wData + (size_t)(k + 0) * (size_t)Cs;
       const R* w1 = wData + (size_t)(k + 1) * (size_t)Cs;
       const R* w2 = wData + (size_t)(k + 2) * (size_t)Cs;
@@ -140,12 +141,13 @@ B2_BF_NO_CONTRACT inline void backwardScalar(int n, int Cs, int bfBins,
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
+  if (n <= 0 || Cs < 0 || bfBins <= 0) return;
   for (int t = 0; t < n; ++t) {
     const R* sRow = sData + (size_t)t * (size_t)Cs;
     const double* glRow = glData + (size_t)t * (size_t)bfBins;
     double* dsRow = dsData + (size_t)t * (size_t)Cs;
     int k = 0;
-    for (; k + 3 < bfBins; k += 4) {
+    for (; k <= bfBins - 4; k += 4) {
       const double g0 = glRow[k + 0], g1 = glRow[k + 1], g2 = glRow[k + 2], g3 = glRow[k + 3];
       if (g0 == 0.0 && g1 == 0.0 && g2 == 0.0 && g3 == 0.0) continue;
       if (g0 != 0.0 && g1 != 0.0 && g2 != 0.0 && g3 != 0.0) {
@@ -216,19 +218,20 @@ inline void forwardAvx2(int n, int Cs, int bfBins,
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-  const int padBins = (bfBins + 3) & ~3;
-  std::vector<double> wT((size_t)Cs * (size_t)padBins, 0.0);
-  std::vector<double> bD((size_t)padBins, 0.0);
+  if (n <= 0 || Cs < 0 || bfBins <= 0) return;
+  const size_t padBins = ((size_t)bfBins + 3u) & ~size_t(3u);
+  std::vector<double> wT((size_t)Cs * padBins, 0.0);
+  std::vector<double> bD(padBins, 0.0);
   for (int k = 0; k < bfBins; ++k) {
     bD[(size_t)k] = (double)bData[k];
     const R* wRow = wData + (size_t)k * (size_t)Cs;
-    for (int q = 0; q < Cs; ++q) wT[(size_t)q * (size_t)padBins + (size_t)k] = (double)wRow[q];
+    for (int q = 0; q < Cs; ++q) wT[(size_t)q * padBins + (size_t)k] = (double)wRow[q];
   }
   const double* wTp = wT.data();
   const double* bDp = bD.data();
   const int kVec = bfBins & ~3;
   int t = 0;
-  for (; t + 3 < n; t += 4) {
+  for (; t <= n - 4; t += 4) {
     const R* s0 = sData + (size_t)(t + 0) * (size_t)Cs;
     const R* s1 = sData + (size_t)(t + 1) * (size_t)Cs;
     const R* s2 = sData + (size_t)(t + 2) * (size_t)Cs;
@@ -238,7 +241,7 @@ inline void forwardAvx2(int n, int Cs, int bfBins,
     double* lg2 = lgData + (size_t)(t + 2) * (size_t)bfBins;
     double* lg3 = lgData + (size_t)(t + 3) * (size_t)bfBins;
     int k = 0;
-    for (; k + 7 < kVec; k += 8) {
+    for (; k <= kVec - 8; k += 8) {
       __m256d a00 = _mm256_loadu_pd(bDp + k), a01 = _mm256_loadu_pd(bDp + k + 4);
       __m256d a10 = a00, a11 = a01;
       __m256d a20 = a00, a21 = a01;
@@ -298,7 +301,7 @@ inline void forwardAvx2(int n, int Cs, int bfBins,
     const R* s0 = sData + (size_t)t * (size_t)Cs;
     double* lg0 = lgData + (size_t)t * (size_t)bfBins;
     int k = 0;
-    for (; k + 7 < kVec; k += 8) {
+    for (; k <= kVec - 8; k += 8) {
       __m256d a0 = _mm256_loadu_pd(bDp + k), a1 = _mm256_loadu_pd(bDp + k + 4);
       const double* wp = wTp + k;
       for (int q = 0; q < Cs; ++q, wp += padBins) {
@@ -337,12 +340,13 @@ inline void backwardAvx2(int n, int Cs, int bfBins,
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
+  if (n <= 0 || Cs < 0 || bfBins <= 0) return;
   for (int t = 0; t < n; ++t) {
     const R* sRow = sData + (size_t)t * (size_t)Cs;
     const double* glRow = glData + (size_t)t * (size_t)bfBins;
     double* dsRow = dsData + (size_t)t * (size_t)Cs;
     int k = 0;
-    for (; k + 3 < bfBins; k += 4) {
+    for (; k <= bfBins - 4; k += 4) {
       const double g0 = glRow[k + 0], g1 = glRow[k + 1], g2 = glRow[k + 2], g3 = glRow[k + 3];
       if (g0 == 0.0 && g1 == 0.0 && g2 == 0.0 && g3 == 0.0) continue;
       if (g0 != 0.0 && g1 != 0.0 && g2 != 0.0 && g3 != 0.0) {
@@ -358,7 +362,7 @@ inline void backwardAvx2(int n, int Cs, int bfBins,
         const __m256d vg0 = _mm256_set1_pd(g0), vg1 = _mm256_set1_pd(g1);
         const __m256d vg2 = _mm256_set1_pd(g2), vg3 = _mm256_set1_pd(g3);
         int q = 0;
-        for (; q + 3 < Cs; q += 4) {
+        for (; q <= Cs - 4; q += 4) {
           const __m256d vsq = load4AsPd(sRow + q);
           __m256d vdq = _mm256_loadu_pd(dsRow + q);
           vdq = _mm256_add_pd(vdq, _mm256_mul_pd(vg0, load4AsPd(w0 + q)));
@@ -389,7 +393,7 @@ inline void backwardAvx2(int n, int Cs, int bfBins,
           double* gWRow = gWData + (size_t)(k + j) * (size_t)Cs;
           const __m256d vgk = _mm256_set1_pd(gk);
           int q = 0;
-          for (; q + 3 < Cs; q += 4) {
+          for (; q <= Cs - 4; q += 4) {
             _mm256_storeu_pd(dsRow + q, _mm256_add_pd(_mm256_loadu_pd(dsRow + q), _mm256_mul_pd(vgk, load4AsPd(wRow + q))));
             _mm256_storeu_pd(gWRow + q, _mm256_add_pd(_mm256_loadu_pd(gWRow + q), _mm256_mul_pd(vgk, load4AsPd(sRow + q))));
           }
@@ -408,7 +412,7 @@ inline void backwardAvx2(int n, int Cs, int bfBins,
       double* gWRow = gWData + (size_t)k * (size_t)Cs;
       const __m256d vgk = _mm256_set1_pd(gk);
       int q = 0;
-      for (; q + 3 < Cs; q += 4) {
+      for (; q <= Cs - 4; q += 4) {
         _mm256_storeu_pd(dsRow + q, _mm256_add_pd(_mm256_loadu_pd(dsRow + q), _mm256_mul_pd(vgk, load4AsPd(wRow + q))));
         _mm256_storeu_pd(gWRow + q, _mm256_add_pd(_mm256_loadu_pd(gWRow + q), _mm256_mul_pd(vgk, load4AsPd(sRow + q))));
       }
@@ -442,13 +446,14 @@ inline void forwardAvx512(int n, int Cs, int bfBins,
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-  const int padBins = (bfBins + 7) & ~7;
-  std::vector<double> wT((size_t)Cs * (size_t)padBins, 0.0);
-  std::vector<double> bD((size_t)padBins, 0.0);
+  if (n <= 0 || Cs < 0 || bfBins <= 0) return;
+  const size_t padBins = ((size_t)bfBins + 7u) & ~size_t(7u);
+  std::vector<double> wT((size_t)Cs * padBins, 0.0);
+  std::vector<double> bD(padBins, 0.0);
   for (int k = 0; k < bfBins; ++k) {
     bD[(size_t)k] = (double)bData[k];
     const R* wRow = wData + (size_t)k * (size_t)Cs;
-    for (int q = 0; q < Cs; ++q) wT[(size_t)q * (size_t)padBins + (size_t)k] = (double)wRow[q];
+    for (int q = 0; q < Cs; ++q) wT[(size_t)q * padBins + (size_t)k] = (double)wRow[q];
   }
   const double* wTp = wT.data();
   const double* bDp = bD.data();
@@ -456,7 +461,7 @@ inline void forwardAvx512(int n, int Cs, int bfBins,
   const int kRem = bfBins - kVec;
   const __mmask8 remMask = (kRem > 0) ? (uint8_t)((1u << kRem) - 1u) : 0u;
   int t = 0;
-  for (; t + 3 < n; t += 4) {
+  for (; t <= n - 4; t += 4) {
     const R* s0 = sData + (size_t)(t + 0) * (size_t)Cs;
     const R* s1 = sData + (size_t)(t + 1) * (size_t)Cs;
     const R* s2 = sData + (size_t)(t + 2) * (size_t)Cs;
@@ -466,7 +471,7 @@ inline void forwardAvx512(int n, int Cs, int bfBins,
     double* lg2 = lgData + (size_t)(t + 2) * (size_t)bfBins;
     double* lg3 = lgData + (size_t)(t + 3) * (size_t)bfBins;
     int k = 0;
-    for (; k + 15 < kVec; k += 16) {
+    for (; k <= kVec - 16; k += 16) {
       __m512d a00 = _mm512_loadu_pd(bDp + k), a01 = _mm512_loadu_pd(bDp + k + 8);
       __m512d a10 = a00, a11 = a01;
       __m512d a20 = a00, a21 = a01;
@@ -530,7 +535,7 @@ inline void forwardAvx512(int n, int Cs, int bfBins,
     const R* s0 = sData + (size_t)t * (size_t)Cs;
     double* lg0 = lgData + (size_t)t * (size_t)bfBins;
     int k = 0;
-    for (; k + 15 < kVec; k += 16) {
+    for (; k <= kVec - 16; k += 16) {
       __m512d a0 = _mm512_loadu_pd(bDp + k), a1 = _mm512_loadu_pd(bDp + k + 8);
       const double* wp = wTp + k;
       for (int q = 0; q < Cs; ++q, wp += padBins) {
@@ -571,12 +576,13 @@ inline void backwardAvx512(int n, int Cs, int bfBins,
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
+  if (n <= 0 || Cs < 0 || bfBins <= 0) return;
   for (int t = 0; t < n; ++t) {
     const R* sRow = sData + (size_t)t * (size_t)Cs;
     const double* glRow = glData + (size_t)t * (size_t)bfBins;
     double* dsRow = dsData + (size_t)t * (size_t)Cs;
     int k = 0;
-    for (; k + 3 < bfBins; k += 4) {
+    for (; k <= bfBins - 4; k += 4) {
       const double g0 = glRow[k + 0], g1 = glRow[k + 1], g2 = glRow[k + 2], g3 = glRow[k + 3];
       if (g0 == 0.0 && g1 == 0.0 && g2 == 0.0 && g3 == 0.0) continue;
       if (g0 != 0.0 && g1 != 0.0 && g2 != 0.0 && g3 != 0.0) {
@@ -592,7 +598,7 @@ inline void backwardAvx512(int n, int Cs, int bfBins,
         const __m512d vg0 = _mm512_set1_pd(g0), vg1 = _mm512_set1_pd(g1);
         const __m512d vg2 = _mm512_set1_pd(g2), vg3 = _mm512_set1_pd(g3);
         int q = 0;
-        for (; q + 7 < Cs; q += 8) {
+        for (; q <= Cs - 8; q += 8) {
           const __m512d vsq = load8AsPd(sRow + q);
           __m512d vdq = _mm512_loadu_pd(dsRow + q);
           vdq = _mm512_add_pd(vdq, _mm512_mul_pd(vg0, load8AsPd(w0 + q)));
@@ -623,7 +629,7 @@ inline void backwardAvx512(int n, int Cs, int bfBins,
           double* gWRow = gWData + (size_t)(k + j) * (size_t)Cs;
           const __m512d vgk = _mm512_set1_pd(gk);
           int q = 0;
-          for (; q + 7 < Cs; q += 8) {
+          for (; q <= Cs - 8; q += 8) {
             _mm512_storeu_pd(dsRow + q, _mm512_add_pd(_mm512_loadu_pd(dsRow + q), _mm512_mul_pd(vgk, load8AsPd(wRow + q))));
             _mm512_storeu_pd(gWRow + q, _mm512_add_pd(_mm512_loadu_pd(gWRow + q), _mm512_mul_pd(vgk, load8AsPd(sRow + q))));
           }
@@ -642,7 +648,7 @@ inline void backwardAvx512(int n, int Cs, int bfBins,
       double* gWRow = gWData + (size_t)k * (size_t)Cs;
       const __m512d vgk = _mm512_set1_pd(gk);
       int q = 0;
-      for (; q + 7 < Cs; q += 8) {
+      for (; q <= Cs - 8; q += 8) {
         _mm512_storeu_pd(dsRow + q, _mm512_add_pd(_mm512_loadu_pd(dsRow + q), _mm512_mul_pd(vgk, load8AsPd(wRow + q))));
         _mm512_storeu_pd(gWRow + q, _mm512_add_pd(_mm512_loadu_pd(gWRow + q), _mm512_mul_pd(vgk, load8AsPd(sRow + q))));
       }
@@ -665,7 +671,7 @@ void bfactorLinearForward(int n, int Cs, int bfBins,
                                  const R* __restrict__ wData,
                                  const R* __restrict__ bData,
                                  double* __restrict__ lgData) {
-  if (n <= 0 || bfBins <= 0) return;
+  if (n <= 0 || Cs < 0 || bfBins <= 0) return;
 #if B2_BFACTOR_X86_AVX512 && !defined(__CUDACC__)
   if (Cs >= 8 && bfBins >= 8 && bfactor_detail::cpuHasAvx512F()) {
     bfactor_detail::forwardAvx512(n, Cs, bfBins, sData, wData, bData, lgData);
@@ -689,7 +695,7 @@ void bfactorLinearBackward(int n, int Cs, int bfBins,
                                   double* __restrict__ dsData,
                                   double* __restrict__ gWData,
                                   double* __restrict__ gBData) noexcept {
-  if (n <= 0 || bfBins <= 0) return;
+  if (n <= 0 || Cs < 0 || bfBins <= 0) return;
 #if B2_BFACTOR_X86_AVX512 && !defined(__CUDACC__)
   if (Cs >= 8 && bfactor_detail::cpuHasAvx512F()) {
     bfactor_detail::backwardAvx512(n, Cs, bfBins, sData, wData, glData, dsData, gWData, gBData);
