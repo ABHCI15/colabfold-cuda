@@ -2203,6 +2203,11 @@ template <bool HAD>
 __global__ void quantRowE4K(const half* __restrict__ x, uint8_t* __restrict__ x8, float* __restrict__ xSc, int M, int K)
 #if LF_OWN_DIFF
 {
+#if defined(LF_DENOISEGEMM90_TU)
+  // qkvHyb && !qkvAllE8 arms ADALN_DUAL8 for C=768 and both half operands.
+  // Even the vector fallback of gatedAddAdaLn writes the E4 rows and sets ADALN_DUAL_DONE.
+  if constexpr (LF_ON_SM90A) LF_TRAP
+#endif
   const int row = (int)blockIdx.x * 4 + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   if (row >= M) {
