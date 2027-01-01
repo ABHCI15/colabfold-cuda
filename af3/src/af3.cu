@@ -1174,8 +1174,18 @@ static int foldMain(int argc, char** argv) {
                                                   ((LF_FL_SEER_JOINT_MODELS & 4) && m == "rosettafold3"));
     fl90::VSMOOTH_MODEL_ON = (m == "openbind0" ||        // (Boltz-2 too, and RoseTTAFold3 once scored: vsmooth_b2_rf3.h)
         ((((LF_VSMOOTH_B2_RF3 & 1) && m == "boltz2") || ((LF_VSMOOTH_B2_RF3 & 2) && m == "rosettafold3")) && !lfmath::allowApprox())) && !fl90::PV8T_REFUSED;
+#ifndef LF_B2_ROWCOL8
+#define LF_B2_ROWCOL8 0
+#endif
+#if LF_B2_ROWCOL8 != 0 && LF_B2_ROWCOL8 != 1
+#error "LF_B2_ROWCOL8 must be 0 or 1"
+#endif
 #if LF_ROWCOL8
+#if LF_B2_ROWCOL8
+    gout90::ROWCOL8_MODEL = (m == "openbind0" || m == "boltz2");
+#else
     gout90::ROWCOL8_MODEL = (m == "openbind0");
+#endif
 #endif
 #if LF_ROWCOL16
     gout90::ROWCOL16_MODEL = (m == "openbind0");
