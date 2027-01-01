@@ -210,14 +210,12 @@ flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, i
   };
   if constexpr (PVSKIP) {
     issueTileIdx(pickTile(0), 0);
-  } else {
+  } else
+#endif
+  {
     if (n >= BK) issueFast(0);
     else issueLast(0, 0);
   }
-#else
-  if (n >= BK) issueFast(0);
-  else issueLast(0, 0);
-#endif
 
   const bool warpLive = q0 + warp * 32 < n;
   uint32_t qa[MT][2][4];
@@ -447,7 +445,9 @@ flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, i
       issueGate(st ^ 1);
       if (warpLive) computeTile(st, last == 0, (tCur * BK + BK > n), tCur * BK);
     }
-  } else {
+  } else
+#endif
+  {
     for (int tile = 0; tile < tiles - 1; ++tile) {
       const int st = tile & 1;
       cpWait<0>();
@@ -464,23 +464,6 @@ flashGrid2RSm86K(const half* __restrict__ qkvg, const half* __restrict__ bias, i
       if (warpLive) computeTile(st, last == 0, (tiles * BK > n), last * BK);
     }
   }
-#else
-  for (int tile = 0; tile < tiles - 1; ++tile) {
-    const int st = tile & 1;
-    cpWait<0>();
-    __syncthreads();
-    if (tile + 2 < tiles || (tiles * BK == n)) issueFast(st ^ 1);
-    else issueLast((tile + 1) * BK, st ^ 1);
-    if (warpLive) computeTile(st, tile == 0, false, 0);
-  }
-  {
-    const int last = tiles - 1, st = last & 1;
-    cpWait<0>();
-    __syncthreads();
-    issueGate(st ^ 1);
-    if (warpLive) computeTile(st, last == 0, (tiles * BK > n), last * BK);
-  }
-#endif
 
   cpWait<0>();
   __syncthreads();
