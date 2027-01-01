@@ -78,13 +78,20 @@ inline constexpr bool longStrideOk(int n, int stride) {
   return n > 0 && stride > 0 && (stride & 7) == 0 && (int64_t)stride >= longMinBiasStride64(n);
 }
 inline constexpr bool longIsNInRange(int n) { return n >= LONG_MIN_N && n <= LONG_MAX_N; }
-inline constexpr bool longIsKeyLive(int kb, int localK, int n) { return (kb * LONG_BK + localK) < n; }
+inline constexpr bool longIsKeyLive(int kb, int localK, int n) {
+  return kb >= 0 && localK >= 0 && n > 0 &&
+         (int64_t)kb * (int64_t)LONG_BK + (int64_t)localK < (int64_t)n;
+}
 inline constexpr int longBlockLiveKeys(int kb, int n) {
-  const int rem = n - kb * LONG_BK;
-  return rem <= 0 ? 0 : (rem < LONG_BK ? rem : LONG_BK);
+  if (kb < 0 || n <= 0) return 0;
+  const int64_t rem = (int64_t)n - (int64_t)kb * (int64_t)LONG_BK;
+  return rem <= 0 ? 0 : (rem < (int64_t)LONG_BK ? (int)rem : LONG_BK);
 }
 inline constexpr int longSlabKeyPhys(int kb, int sub8, int offsetIn8) {
-  return kb * LONG_BK + (sub8 << 3) + offsetIn8;
+  if (kb < 0 || sub8 < 0 || offsetIn8 < 0) return -1;
+  const int64_t phys = (int64_t)kb * (int64_t)LONG_BK + (int64_t)sub8 * 8 + (int64_t)offsetIn8;
+  constexpr int64_t kMax = (int64_t)std::numeric_limits<int>::max();
+  return phys > kMax ? std::numeric_limits<int>::max() : (int)phys;
 }
 
 // Compute the 32-bit packed half2 mask for a key pair (phys0, phys0 + 1) inside computeSlab:
@@ -227,15 +234,22 @@ inline size_t metaBytesWideLong(int n, size_t rows, int heads, int nkKeep = LONG
 }
 
 inline size_t groupBytesWideLong(int n, int heads, int nkKeep = LONG_NK_KEEP, bool adapt = false) {
-  return metaBytesWideLong(n, LONG_RB, heads, nkKeep, adapt) - metaBytesWideLong(n, 0, heads, nkKeep, adapt);
+  const size_t lo = metaBytesWideLong(n, 0, heads, nkKeep, adapt);
+  const size_t hi = metaBytesWideLong(n, LONG_RB, heads, nkKeep, adapt);
+  if (hi == 0 || hi < lo) return 0;
+  return hi - lo;
 }
 
 inline size_t bytesPerRowWideLong(int n, int heads, int nkKeep = LONG_NK_KEEP, bool adapt = false) {
-  return (groupBytesWideLong(n, heads, nkKeep, adapt) + LONG_RB - 1) / LONG_RB;
+  const size_t grp = groupBytesWideLong(n, heads, nkKeep, adapt);
+  return grp == 0 ? 0 : (grp - 1u) / (size_t)LONG_RB + 1u;
 }
 
 inline size_t fixedBytesWideLong(int n, int heads, int nkKeep = LONG_NK_KEEP, bool adapt = false) {
-  return metaBytesWideLong(n, 0, heads, nkKeep, adapt) + groupBytesWideLong(n, heads, nkKeep, adapt);
+  const size_t lo = metaBytesWideLong(n, 0, heads, nkKeep, adapt);
+  const size_t hi = metaBytesWideLong(n, LONG_RB, heads, nkKeep, adapt);
+  if (hi == 0 || hi < lo) return 0;
+  return hi;
 }
 
 // Pure-C++ IEEE-754 order-preserving key conversion matching wide_topk_long_k exactly:
