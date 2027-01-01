@@ -7720,11 +7720,16 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
     barWait(full + s, sph);
     ldsm4x(raw, su(smem) + stOff + bOffStage + brow * 64 + ((bkb ^ ((brow >> 1) & 3)) << 4));
   };
-  uint8_t actT[12];
+  uint32_t remCur = ctaMask, remPre = ctaMask;
   if constexpr (TOK_SP) {
-    int kA = 0; uint32_t mA = ctaMask;
-    while (mA) { actT[kA++] = (uint8_t)(__ffs(mA) - 1); mA &= mA - 1u; }
+    if (remPre) remPre &= remPre - 1u;
+    if (remPre) remPre &= remPre - 1u;
   }
+  auto popBit = [](uint32_t& m) __attribute__((always_inline)) {
+    const int idx = __ffs(m) - 1;
+    m &= m - 1u;
+    return idx;
+  };
   auto doStep = [&](int it, int t, auto keysTag, auto firstTag, auto lastTag) __attribute__((always_inline)) {
     constexpr int keys = decltype(keysTag)::value;
     constexpr int FIRST_M = decltype(firstTag)::value;
@@ -7785,7 +7790,7 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
         barWait(empty + ns, ((it + 2) / NST - 1) & 1);
         if (wgLead && rl.tmaKind == 1) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
       }
-      issueStage(ns, it + 2, TOK_SP ? (int)actT[it + 2] : (it + 2));  // #627b: behind the QK wait
+      issueStage(ns, it + 2, TOK_SP ? popBit(remPre) : (it + 2));  // #627b: behind the QK wait
     }
     wgWait0(); fenceR(S);
     __half2 x0 = asH2(S[0]), x1 = asH2(S[1]);
@@ -7852,10 +7857,10 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
   int gStg = is11 ? 2 : 1;
   int kG = 1;
   if constexpr (TOK_SP) {
-    doStep(0, (int)actT[0], std::integral_constant<int, BK>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
+    doStep(0, popBit(remCur), std::integral_constant<int, BK>{}, std::integral_constant<int, 1>{}, std::integral_constant<int, 0>{});
 #pragma unroll 1
     for (int it = 1; it < nAct - 2; ++it)
-      doStep(it, (int)actT[it], std::integral_constant<int, BK>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
+      doStep(it, popBit(remCur), std::integral_constant<int, BK>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
     gStg = nAct % NST;
     kG = nAct / NST;
     if (wgLead) {
@@ -7865,8 +7870,8 @@ __global__ void __launch_bounds__(Lay7WgVT::THREADS, 1) tok90_7wg600_pv8tK(const
       barExpect(full + gStg, useG8 ? (KV_B / 2) : KV_B);
       tma3(su(smem) + (uint32_t)gStg * L::STAGE + (uint32_t)wg * KV_B, &p.mg, full + gStg, useG8 ? (h * D) : (3 * Wd + h * D), rl.qt * BQ, rl.row);
     }
-    doStep(nAct - 2, (int)actT[nAct - 2], std::integral_constant<int, BK>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
-    const int tLast = (int)actT[nAct - 1];
+    doStep(nAct - 2, popBit(remCur), std::integral_constant<int, BK>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{});
+    const int tLast = popBit(remCur);
     if (tLast == tiles - 1)
       doStep(nAct - 1, tLast, std::integral_constant<int, LW>{}, std::integral_constant<int, 0>{}, std::integral_constant<int, 1>{});
     else
