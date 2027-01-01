@@ -1173,7 +1173,7 @@ inline void condLayerHalf(const CondLayer& L, float* x, int R, int D, const floa
   if (L.windowed) {
 #if LF_BE2_ATTN_SM80
     const int S = perSample > 0 ? R / perSample : 0;
-    if (ccOf() >= 80 && ccOf() < 89 && D == L.heads * 32 && perSample > 0 && R == S * perSample &&
+    if (be2_attn80::acceptsDevice(ccOf()) && D == L.heads * 32 && perSample > 0 && R == S * perSample &&
         be2_attn80::launchWindow(qkvg, lw(L, a + "proj_q_bias"), bias, Idev("atom_pad_mask"), hh,
                                  perSample, L.heads, S, ccOf(), STREAM)) {
     } else
@@ -1187,7 +1187,7 @@ inline void condLayerHalf(const CondLayer& L, float* x, int R, int D, const floa
     }
   }
 #if LF_BE2_ATTN_SM80
-  else if (ccOf() >= 80 && ccOf() < 89 && D == L.heads * 48 && perSample > 0 && (R % perSample) == 0 &&
+  else if (be2_attn80::acceptsDevice(ccOf()) && D == L.heads * 48 && perSample > 0 && (R % perSample) == 0 &&
            be2_attn80::launchToken48(qkvg, lw(L, a + "proj_q_bias"), bias, Idev("token_pad_mask"), hh,
                                      perSample, L.heads, R / perSample, ccOf(), STREAM)) {
   }

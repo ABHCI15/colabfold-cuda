@@ -4,7 +4,7 @@
 //   - windowAttentionSm80K:  sm_80 FP32 bias SMEM + RR-sample sharing (RR=4 / RR=2 / RR=1)
 //     for HD=32, WQ=32, WK=128 sliding-window atom attention.
 //
-// Default-OFF compile-time opt-in: --define=LF_BE2_ATTN_SM80=1.
+// LF_BE2_ATTN_SM80: 0 keeps the baseline, 1 opts in across Ampere, 2 selects only sm_80.
 #pragma once
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -12,12 +12,16 @@
 #ifndef LF_BE2_ATTN_SM80
 #define LF_BE2_ATTN_SM80 0
 #endif
-#if LF_BE2_ATTN_SM80 != 0 && LF_BE2_ATTN_SM80 != 1
-#error "LF_BE2_ATTN_SM80 must be 0 or 1"
+#if LF_BE2_ATTN_SM80 < 0 || LF_BE2_ATTN_SM80 > 2
+#error "LF_BE2_ATTN_SM80 must be 0, 1 or 2"
 #endif
 
 #if LF_BE2_ATTN_SM80
 namespace be2_attn80 {
+
+inline constexpr bool acceptsDevice(int cc) {
+  return cc == 80 || (LF_BE2_ATTN_SM80 == 1 && cc > 80 && cc < 89);
+}
 
 bool launchWindow(const half* qkvg, const float* qBias, const float* bias, const int* pad,
                   half* out, int N, int H, int S, int cc, cudaStream_t stream);

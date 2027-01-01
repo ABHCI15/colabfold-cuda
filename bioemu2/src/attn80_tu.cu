@@ -1,5 +1,5 @@
 // Standalone TU for BioEmu-2 exact 16-bit sm_80 (Ampere) denoiser attention kernels.
-// Default-OFF (LF_BE2_ATTN_SM80=0); compiles as an empty TU when disabled.
+// LF_BE2_ATTN_SM80=0 leaves this translation unit empty.
 #include "attn80.cuh"
 
 #if LF_BE2_ATTN_SM80
@@ -11,7 +11,7 @@
 
 namespace be2_attn80 {
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 890
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || (LF_BE2_ATTN_SM80 == 1 && __CUDA_ARCH__ > 800 && __CUDA_ARCH__ < 890))
 #define LF_BE2_ATTN_SM80_DEV 1
 #else
 #define LF_BE2_ATTN_SM80_DEV 0
@@ -567,7 +567,7 @@ bool probeKernel(K fn, size_t smem, int cc, int optinSmem) {
 }
 
 uint8_t readyMaskForDevice(int cc) {
-  if (cc < 80 || cc >= 89) return 0u;
+  if (!acceptsDevice(cc)) return 0u;
   static std::atomic<uint8_t> cache[64]{};
   static std::mutex mu;
 
@@ -606,7 +606,7 @@ uint8_t readyMaskForDevice(int cc) {
 
 bool launchWindow(const half* qkvg, const float* qBias, const float* bias, const int* pad,
                   half* out, int N, int H, int S, int cc, cudaStream_t stream) {
-  if (cc < 80 || cc >= 89) return false;
+  if (!acceptsDevice(cc)) return false;
   if (!qkvg || !qBias || !bias || !pad || !out) return false;
   if (N <= 0 || (N % WQ) != 0 || H <= 0 || H > 65535 || S <= 0) return false;
   if ((((uintptr_t)qkvg | (uintptr_t)bias) & 15u) != 0u) return false;
@@ -636,7 +636,7 @@ bool launchWindow(const half* qkvg, const float* qBias, const float* bias, const
 
 bool launchToken48(const half* qkvg, const float* qBias, const float* bias, const int* keyMask,
                    half* out, int T, int H, int S, int cc, cudaStream_t stream) {
-  if (cc < 80 || cc >= 89) return false;
+  if (!acceptsDevice(cc)) return false;
   if (!qkvg || !qBias || !bias || !keyMask || !out) return false;
   if (T <= 0 || H <= 0 || H > 65535 || S <= 0) return false;
   if ((((uintptr_t)qkvg) & 15u) != 0u || (((uintptr_t)qBias) & 7u) != 0u || (((uintptr_t)out) & 3u) != 0u) {
