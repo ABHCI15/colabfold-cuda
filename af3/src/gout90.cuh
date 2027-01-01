@@ -19,7 +19,7 @@
 #define LF_GT3F16_BIAS 1   // 3-WG goutTrans3F16K<HACC_W2=false> for gridbias90 (RF3 16-bit, bit-exact to goutTrans90K)
 #endif
 #ifndef LF_RF3_GT3_HACC
-#define LF_RF3_GT3_HACC 0  // opt-in HACC_W2=true + RF3_TRIM in biased goutTrans3F16K (RF3 16-bit --approx=2)
+#define LF_RF3_GT3_HACC 0  // opt-in HACC_W2=true + RF3_TRIM in biased goutTrans3F16K (dense RF3 16-bit --approx=2)
 #endif
 #if LF_RF3_GT3_HACC != 0 && LF_RF3_GT3_HACC != 1
 #error "LF_RF3_GT3_HACC must be 0 or 1"
@@ -504,6 +504,9 @@ inline int gt3Narrow(int tiles, int sms) {
   const int grid = std::min((tiles + 2) / 3, sms), rem = tiles % (3 * grid);
   return rem > 0 && (rem + grid - 1) / grid <= 2 ? 1 : 0;
 }
+#if LF_RF3_GT3_HACC
+inline thread_local bool RF3_GT3_HACC_MODEL = false;
+#endif
 struct ParamsT {
   CUtensorMap mx, mp, mw, mwg, m1, m2;
   const float *ob, *qb, *gmG, *btG, *gmT, *btT, *b1, *b2;
