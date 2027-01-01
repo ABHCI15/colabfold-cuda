@@ -13,9 +13,7 @@
 #pragma once
 #include "../../af3/src/kshard.h"
 #include "trunk.cuh"
-#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
 #include "tokattn90.h"
-#endif
 
 namespace be2 {
 
@@ -29,7 +27,7 @@ struct Denoiser {
   float* p = nullptr;          // [N, 128, 16] the windowed pair
   float* wbias = nullptr;      // [layers][NW, 4, 32, 128]
   float* tbias = nullptr;      // [layers][16, T, T], or null: made per call (a card short of room)
-#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+#if LF_BE2_DENSE90
   half* tbias16 = nullptr;     // [layers][16, T, tbias16Stride] FP16*LOG2E (Hopper exact dense path)
   int tbias16Stride = 0;
 #endif
@@ -42,7 +40,7 @@ struct Denoiser {
 };
 inline void freeDenoiser(Denoiser& d);
 
-#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+#if LF_BE2_DENSE90
 inline bool useDense90Token(int T, int heads, int D) {
   return GEMM_HALF && hopperKernels() && heads == be2_tok90::HEADS && D == heads * be2_tok90::HD &&
          T > 0 && be2_tok90::ready(capturingNow());
@@ -231,7 +229,7 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
   const int Dt = dimP(sc + "single_embed/weight", 0), Wi = Cs + Si;
   const size_t wb = (size_t)N * WK * Ha, tbn = (size_t)Ht * Pn;
   auto align64 = [](size_t n) { return (n + 63) & ~size_t(63); };
-#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+#if LF_BE2_DENSE90
   const bool useDense90 = useDense90Token(T, Ht, Dt);
   const int stride16 = be2_tok90::bias16Stride(T);
   const size_t tbn16 = (size_t)Ht * (size_t)T * (size_t)stride16;
@@ -351,7 +349,7 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
   if (d.tbias) {
     tokenBiasAll(d.z, P(tb + "norm_z/weight"), P(tb + "proj_z/weight"), d.tbias, T, C, Ht, d.layers);
   }
-#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+#if LF_BE2_DENSE90
   if (d.tbias16) {
     tokenBiasAll16(d.z, P(tb + "norm_z/weight"), P(tb + "proj_z/weight"), d.tbias16, T, C, Ht, d.layers, d.tbias16Stride);
   }
@@ -377,7 +375,7 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
   // When the denoiser owns z, its last reader is tokenBias, and 16 layers x 16 heads fit z exactly.
   // Stage the result separately until all layers have read z. foldInput drops this scratch
   // before sampling. Allow another GiB for projection scratch and the half weight pool.
-#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+#if LF_BE2_DENSE90
   if (useDense90) {
     const size_t tbias16Bytes = tbn16 * (size_t)d.layers * sizeof(half);
     if (ownZ && GEMM_HALF && !d.tbias16 && Pn > ((size_t)1 << 20) && d.layers == 16 && Ht == 16 &&
@@ -415,7 +413,7 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
   return d;
 }
 inline void freeDenoiser(Denoiser& d) {
-#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+#if LF_BE2_DENSE90
   const bool hasAlloc = d.buf || d.z || d.q0 || d.p || d.wbias || d.tbias || d.tbias16 || d.sc0 || d.a0;
 #else
   const bool hasAlloc = d.buf || d.z || d.q0 || d.p || d.wbias || d.tbias || d.sc0 || d.a0;

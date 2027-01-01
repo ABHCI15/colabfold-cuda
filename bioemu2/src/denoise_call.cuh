@@ -662,7 +662,7 @@ inline void denoise(const Denoiser& d, const float* x, float sigma, float* den, 
         a, nullptr, nullptr, nullptr, RT, T, N, cIn);
   }
   // the layers
-#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+#if LF_BE2_DENSE90
   const bool useDense90 = GEMM_HALF && !d.tbias && (d.tbias16 != nullptr || useDense90Token(T, 16, Dt));
   const int tbias16Stride = useDense90 ? (d.tbias16 ? d.tbias16Stride : be2_tok90::bias16Stride(T)) : 0;
   const size_t tbn16 = useDense90 ? ((size_t)16 * (size_t)T * (size_t)tbias16Stride) : 0;
@@ -692,7 +692,7 @@ inline void denoise(const Denoiser& d, const float* x, float sigma, float* den, 
     condLayer(atomL, q, (int)RN, Ca, condA, maps.atomTok, d.wbias + wb * l, N, tAtom,
               l > 0 ? dq : nullptr, preGateQ, 2 * Dc + Ca, l == 0 ? hh0 : nullptr,
               stepP, condAStride, l > 0 ? cqcStride : 0);
-#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+#if LF_BE2_DENSE90
     const float* bias = useDense90 ? nullptr : (d.tbias ? d.tbias + tbn * l : tbias);
     const half* bias16 = useDense90 ? (d.tbias16 ? d.tbias16 + tbn16 * l : tbias16) : nullptr;
     if (useDense90) {

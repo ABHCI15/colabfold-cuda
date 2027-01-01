@@ -9,10 +9,14 @@
 //       R1 (BQ=64,  BK=64, 160 thr, NST=4, MB=2, pipelined PV+QK)
 //       R2 (BQ=128, BK=64, 384 thr, setmaxnreg 24/104, NST=3, MB=2, shared K/V)
 //
-// Default-OFF compile-time opt-in: --define=LF_BE2_DENSE90=1.
+// On by default. --define=LF_BE2_DENSE90=0 leaves it out, as does a build without a Hopper target.
 #pragma once
 
 #ifndef LF_BE2_DENSE90
+#define LF_BE2_DENSE90 1
+#endif
+#if defined(LF_BUILD_NO_H90_ATTN) && LF_BE2_DENSE90
+#undef LF_BE2_DENSE90
 #define LF_BE2_DENSE90 0
 #endif
 #if LF_BE2_DENSE90 != 0 && LF_BE2_DENSE90 != 1

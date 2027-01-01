@@ -1,5 +1,5 @@
 // Standalone TU for BioEmu-2 exact dense Hopper (sm_90a) token attention (H=16, D=48).
-// Default-OFF (LF_BE2_DENSE90=0); compiles as an empty stub when disabled and on non-sm_90a archs.
+// An empty stub with LF_BE2_DENSE90=0 and on archs other than sm_90a.
 #include "tokattn90.h"
 
 #if LF_BE2_DENSE90

@@ -7,9 +7,7 @@
 #pragma once
 #include "../../af3/src/kshard.h"
 #include "net.cuh"
-#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
 #include "tokattn90.h"
-#endif
 
 namespace be2 {
 
@@ -413,7 +411,7 @@ inline void tokenBiasAll(const float* z, const float* normWAll, const float* pro
   }
 }
 
-#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+#if LF_BE2_DENSE90
 // [rows, LH] FP32 -> [LH, T, stride] FP16 (pre-multiplied by LOG2E with NaN-preserving clampHalf,
 // padded columns [T, stride) zeroed) for Hopper sm_90a TMA SW128 token attention.
 __global__ void __launch_bounds__(256, 4)

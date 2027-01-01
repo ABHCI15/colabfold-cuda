@@ -5,9 +5,7 @@
 #include "layers.cuh"
 #include "../../af3/src/flash.cuh"
 #include "attn80.cuh"
-#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
 #include "tokattn90.h"
-#endif
 
 namespace be2 {
 // ---------------------------------------------------------------- attentions
@@ -1162,7 +1160,7 @@ inline void condLayerHalf(const CondLayer& L, float* x, int R, int D, const floa
                           int perSample, float* tOut = nullptr,
                           const float* preH = nullptr, const float* preGate = nullptr, int preLdg = 0,
                           half* preAdaLn = nullptr,
-#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+#if LF_BE2_DENSE90
                           const StepParamsDev* stepP = nullptr, size_t condStride = 0, size_t preGateStride = 0,
                           const half* bias16 = nullptr, int bias16Stride = 0) {
 #else
@@ -1194,7 +1192,7 @@ inline void condLayerHalf(const CondLayer& L, float* x, int R, int D, const floa
                                                                     Idev("atom_pad_mask"), hh, perSample, L.heads);
     }
   }
-#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+#if LF_BE2_DENSE90
   else if (bias16 != nullptr) {
     if (!be2_tok90::launchToken48(qkvg, lw(L, a + "proj_q_bias"), bias16, bias16Stride,
                                   Idev("token_pad_mask"), hh, perSample, L.heads, R / perSample,
@@ -1245,13 +1243,13 @@ inline void condLayer(const CondLayer& L, float* x, int R, int D, const float* c
                       int perSample, float* tOut = nullptr,
                       const float* preH = nullptr, const float* preGate = nullptr, int preLdg = 0,
                       half* preAdaLn = nullptr,
-#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+#if LF_BE2_DENSE90
                       const StepParamsDev* stepP = nullptr, size_t condStride = 0, size_t preGateStride = 0,
                       const half* bias16 = nullptr, int bias16Stride = 0) {
 #else
                       const StepParamsDev* stepP = nullptr, size_t condStride = 0, size_t preGateStride = 0) {
 #endif
-#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+#if LF_BE2_DENSE90
   if (GEMM_HALF) { condLayerHalf(L, x, R, D, cond, map, bias, perSample, tOut, preH, preGate, preLdg, preAdaLn, stepP, condStride, preGateStride, bias16, bias16Stride); return; }
 #else
   if (GEMM_HALF) { condLayerHalf(L, x, R, D, cond, map, bias, perSample, tOut, preH, preGate, preLdg, preAdaLn, stepP, condStride, preGateStride); return; }
