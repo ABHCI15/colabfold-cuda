@@ -994,7 +994,8 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   if (opts.confidenceMode == lf::ConfidenceMode::Full && !warm && !contacts.empty() && mg::RANK == 0) contactText = matrixText2(contacts.data(), T);
   Ef2PdbTemplate pdbCache;
   if (!warm && !external && mg::RANK == 0 && out != "/dev/null" && !cifPath(native(out))) {
-    try { pdbCache = loadEf2PdbTemplate(o.dir + "/pdb.template"); } catch (const JobFailure&) {}
+    std::string preloadErr;
+    tryLoadEf2PdbTemplate(o.dir + "/pdb.template", pdbCache, preloadErr);
   }
   int best = 0;
   // (a sample's files are formatted and written on a thread while the next one is scored: 42 ms each at 1,000 tokens)

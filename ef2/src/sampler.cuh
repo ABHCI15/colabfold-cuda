@@ -745,32 +745,46 @@ struct Ef2PdbTemplate {
   bool loaded = false;
 };
 
-inline bool ef2PdbIndexField(const std::string& field, double& v) {
+inline bool ef2PdbIndexField(const std::string& field, int64_t& out) {
+  if (field.find('\0') != std::string::npos) return false;
   char* end = nullptr;
-  v = std::strtod(field.c_str(), &end);
+  const double v = std::strtod(field.c_str(), &end);
   if (end == field.c_str()) return false;
   while (*end && std::isspace((unsigned char)*end)) ++end;
-  return !*end && std::isfinite(v) && std::fabs(v) <= 1e9;
+  if (end != field.c_str() + field.size()) return false;
+  if (!std::isfinite(v) || std::fabs(v) > 1e9 || std::floor(v) != v) return false;
+  out = (int64_t)llround(v);
+  return true;
 }
 
-inline Ef2PdbTemplate loadEf2PdbTemplate(const std::string& templatePath) {
+inline bool tryLoadEf2PdbTemplate(const std::string& templatePath, Ef2PdbTemplate& t, std::string& err) {
+  t = Ef2PdbTemplate{};
   std::ifstream in(templatePath);
-  if (!in) lfFailJob("no " + templatePath + " (cpp/featurise/ef2-featurise writes it)");
-  Ef2PdbTemplate t;
+  if (!in) { err = "no " + templatePath + " (cpp/featurise/ef2-featurise writes it)"; return false; }
   std::string line;
   while (std::getline(in, line)) {
-    if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
-      double hi = 0, lo = 0;
-      if (!ef2PdbIndexField(line.substr(30, 8), hi) || !ef2PdbIndexField(line.substr(38, 8), lo))
-        lfFailJob("pdb.template has non-finite or out-of-range atom index");
-      const int64_t atom = (int64_t)llround(hi) * 1000LL + (int64_t)llround(lo);
+    if (line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) {
+      if (line.size() < 66) { err = "pdb.template has truncated ATOM/HETATM record"; return false; }
+      int64_t hi = 0, lo = 0;
+      if (!ef2PdbIndexField(line.substr(30, 8), hi) || !ef2PdbIndexField(line.substr(38, 8), lo)) {
+        err = "pdb.template has non-finite or out-of-range atom index";
+        return false;
+      }
+      const int64_t atom = hi * 1000LL + lo;
       t.slots.push_back({t.text.size() + 30, atom});
     }
     t.text.append(line);
     t.text.push_back('\n');
   }
-  if (in.bad()) lfFailJob("error reading " + templatePath);
+  if (in.bad()) { err = "error reading " + templatePath; return false; }
   t.loaded = true;
+  return true;
+}
+
+inline Ef2PdbTemplate loadEf2PdbTemplate(const std::string& templatePath) {
+  Ef2PdbTemplate t;
+  std::string err;
+  if (!tryLoadEf2PdbTemplate(templatePath, t, err)) lfFailJob(err);
   return t;
 }
 
