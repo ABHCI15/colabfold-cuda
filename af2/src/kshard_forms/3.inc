@@ -142,8 +142,6 @@ template __global__ void tk90::tok90_7wgCoverK<false, 48, false, false, false>(c
 template __global__ void tk90::tok90_7wgCoverK<false, 48, true, true, false>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90_7wgCoverK<false, 48, true, true, true>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90_7wgCoverK<false, 64, false, false, false>(const __grid_constant__ tk90::Params);
-template __global__ void tk90::tok90_7wgCoverK<false, 64, true, true, false>(const __grid_constant__ tk90::Params);
-template __global__ void tk90::tok90_7wgCoverK<false, 64, true, true, true>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90_7wgCoverK<true, 16, false, false, false>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90_7wgCoverK<true, 16, true, true, false>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90_7wgCoverK<true, 16, true, true, true>(const __grid_constant__ tk90::Params);
@@ -154,8 +152,6 @@ template __global__ void tk90::tok90_7wgCoverK<true, 48, false, false, false>(co
 template __global__ void tk90::tok90_7wgCoverK<true, 48, true, true, false>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90_7wgCoverK<true, 48, true, true, true>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90_7wgCoverK<true, 64, false, false, false>(const __grid_constant__ tk90::Params);
-template __global__ void tk90::tok90_7wgCoverK<true, 64, true, true, false>(const __grid_constant__ tk90::Params);
-template __global__ void tk90::tok90_7wgCoverK<true, 64, true, true, true>(const __grid_constant__ tk90::Params);
 template __global__ void tk90::tok90_m32_pv8tK<16>(const __grid_constant__ tk90::M32VtParams);
 template __global__ void tk90::tok90_m32_pv8tK<32>(const __grid_constant__ tk90::M32VtParams);
 template __global__ void tk90::tok90_m32_pv8tK<48>(const __grid_constant__ tk90::M32VtParams);

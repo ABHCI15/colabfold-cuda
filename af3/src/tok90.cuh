@@ -10082,6 +10082,14 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         if (last <= 16)      go7c(std::integral_constant<int, 16>{});
         else if (last <= 32) go7c(std::integral_constant<int, 32>{});
         else if (last <= 48) go7c(std::integral_constant<int, 48>{});
+#if (defined(LF_TOK90_TU) || !defined(LF_EF2_BUILD)) && LF_TOK_5S3Q_EXACT
+        // The earlier 5s3q arm takes every HA tail >= 48 at QT=19 (114+ SMs) and QT=22 (128+ SMs).
+        else if constexpr (HA) {
+          static_assert(tok7wgCov == 1 && tok5s3qEnv == 1, "recheck 7wgCover tails");
+          fprintf(stderr, "tok90: unexpected 7wgCover half tail at n=%d\n", n);
+          lfExit(1);
+        }
+#endif
         else                 go7c(std::integral_constant<int, 64>{});
       };
       const bool useAp = usePvHacc && p7.approx && TOK90_V512;
