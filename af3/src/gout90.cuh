@@ -18,6 +18,12 @@
 #ifndef LF_GT3F16_BIAS
 #define LF_GT3F16_BIAS 1   // 3-WG goutTrans3F16K<HACC_W2=false> for gridbias90 (RF3 16-bit, bit-exact to goutTrans90K)
 #endif
+#ifndef LF_RF3_GT3_HACC
+#define LF_RF3_GT3_HACC 0  // opt-in HACC_W2=true + RF3_TRIM in biased goutTrans3F16K (RF3 16-bit --approx=2)
+#endif
+#if LF_RF3_GT3_HACC != 0 && LF_RF3_GT3_HACC != 1
+#error "LF_RF3_GT3_HACC must be 0 or 1"
+#endif
 #ifndef LF_GT3_RELU_HACC
 #define LF_GT3_RELU_HACC 0 // opt-in HACC f16 WGMMA + W1/W2 overlap in goutTrans3ReluF16HaccK (--approx=2, cf-af2)
 #endif
@@ -6264,11 +6270,29 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
 #pragma unroll
     for (int e = 0; e < 8; ++e) fenceR4(af[e]);
     if constexpr (HACC_W2) {
+#if LF_GT3F16_BIAS && LF_GRIDBIAS90_FAST && LF_RF3_GT3_HACC
+      if constexpr (BIASED) {
+#pragma unroll
+        for (int nb = 0; nb < 16; ++nb) {
+          const auto b = gridbias90::loadCachedPair<1>(sGmT, reinterpret_cast<const unsigned*>(sBiasMeta), 8 * nb + 2 * q);
+          const float2 g0 = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb]));
+          const float2 g1 = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb + 1]));
+          const uint32_t v0 = packH(0.5f * gridbias90::addValue(g0.x, b.lo, b.present),
+                                    0.5f * gridbias90::addValue(g0.y, b.hi, b.present));
+          const uint32_t v1 = packH(0.5f * gridbias90::addValue(g1.x, b.lo, b.present),
+                                    0.5f * gridbias90::addValue(g1.y, b.hi, b.present));
+          asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(accH[2 * nb]) : "r"(v0));
+          asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(accH[2 * nb + 1]) : "r"(v1));
+        }
+      } else
+#endif
+      {
 #pragma unroll
       for (int i = 0; i < 32; ++i) {
         uint32_t v;
         asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(v) : "r"(accH[i]), "r"(0x38003800u));
         asm("tanh.approx.f16x2 %0, %1;\n" : "=r"(accH[i]) : "r"(v));
+      }
       }
       barWait(xFull + cw, it & 1);
       const __half2 hh = __float2half2_rn(trim16::half<true, RF3_TRIM>());
@@ -6389,8 +6413,19 @@ __global__ void __launch_bounds__(LayT3::NTHR, 1) goutTrans3F16K(const __grid_co
         if constexpr (HACC_W2) {
           const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb]));
           const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&accH[2 * nb + 1]));
-          v0 = packB(bflo(x0[nb]) + f0.x, bfhi(x0[nb]) + f0.y);
-          v1 = packB(bflo(x1[nb]) + f1.x, bfhi(x1[nb]) + f1.y);
+#if LF_GT3F16_BIAS && LF_GRIDBIAS90_FAST && LF_RF3_GT3_HACC
+          if constexpr (BIASED) {
+            const auto b = gridbias90::loadCachedPair<2>(sBtT, reinterpret_cast<const unsigned*>(sBiasMeta), 8 * nb + 2 * q);
+            v0 = packB(bflo(x0[nb]) + gridbias90::addValue(f0.x, b.lo, b.present),
+                       bfhi(x0[nb]) + gridbias90::addValue(f0.y, b.hi, b.present));
+            v1 = packB(bflo(x1[nb]) + gridbias90::addValue(f1.x, b.lo, b.present),
+                       bfhi(x1[nb]) + gridbias90::addValue(f1.y, b.hi, b.present));
+          } else
+#endif
+          {
+            v0 = packB(bflo(x0[nb]) + f0.x, bfhi(x0[nb]) + f0.y);
+            v1 = packB(bflo(x1[nb]) + f1.x, bfhi(x1[nb]) + f1.y);
+          }
         } else {
 #if LF_GT3F16_BIAS && LF_GRIDBIAS90_FAST
           if constexpr (BIASED) {
