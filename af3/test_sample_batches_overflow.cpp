@@ -1,5 +1,7 @@
 // Regression test for size_t multiplication overflow in af3/src/sample_batches.h.
-#include "af3/src/sample_batches.h"
+// Build & run (from the repository root):
+//   g++ -std=c++17 -O2 -Wall -Wextra -Werror af3/test_sample_batches_overflow.cpp -o /tmp/test_sample_batches_overflow && /tmp/test_sample_batches_overflow
+#include "src/sample_batches.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -79,6 +81,50 @@ void testExceedsVectorMaxSizeRejected() {
   REQ(out.empty() && calls == 0, "total size exceeding vector::max_size() must return empty without throwing");
 }
 
+void testExactMaxSizeBoundary() {
+  // Verify exact <= vs > boundary on the direct path (limit = 0, no positions.reserve() call)
+  // so every remaining clause and comparison operator in the guard is mutation-testable.
+  const size_t maxFloats = std::vector<float>().max_size();
+
+  // Exact fit for 1 sample: coordinatesPerSample == max_size() must be accepted.
+  {
+    const std::vector<uint64_t> seeds = {1};
+    int calls = 0;
+    auto out = sampleBatches(seeds, 0, maxFloats, [&](const std::vector<uint64_t>&, size_t) {
+      ++calls;
+      return std::vector<float>{1.0f};
+    });
+    REQ(calls == 1 && out.size() == 1u, "exact max_size() for 1 sample must be accepted");
+  }
+  // One over max_size() for 1 sample: coordinatesPerSample > max_size() must be rejected.
+  if (maxFloats < std::numeric_limits<size_t>::max()) {
+    const std::vector<uint64_t> seeds = {1};
+    int calls = 0;
+    auto out = sampleBatches(seeds, 0, maxFloats + 1u, [&](const std::vector<uint64_t>&, size_t) {
+      ++calls;
+      return std::vector<float>{1.0f};
+    });
+    REQ(out.empty() && calls == 0, "max_size() + 1 for 1 sample must be rejected");
+  }
+  // Exact fit vs one-over for 2 samples.
+  {
+    const std::vector<uint64_t> seeds = {1, 2};
+    int okCalls = 0;
+    auto okOut = sampleBatches(seeds, 0, maxFloats / 2u, [&](const std::vector<uint64_t>&, size_t) {
+      ++okCalls;
+      return std::vector<float>{1.0f};
+    });
+    REQ(okCalls == 1 && okOut.size() == 1u, "2 * (max_size() / 2) must be accepted");
+
+    int badCalls = 0;
+    auto badOut = sampleBatches(seeds, 0, (maxFloats / 2u) + 1u, [&](const std::vector<uint64_t>&, size_t) {
+      ++badCalls;
+      return std::vector<float>{1.0f};
+    });
+    REQ(badOut.empty() && badCalls == 0, "2 * (max_size() / 2 + 1) must be rejected");
+  }
+}
+
 void testZeroCoordsAndNormalBatchesPreserved() {
   // coordinatesPerSample == 0 must not divide by zero.
   {
@@ -114,6 +160,7 @@ int main() {
   testOverflowWrapToZeroRejected();
   testDirectPathOverflowRejected();
   testExceedsVectorMaxSizeRejected();
+  testExactMaxSizeBoundary();
   testZeroCoordsAndNormalBatchesPreserved();
   std::printf("test_sample_batches_overflow: PASS\n");
   return 0;

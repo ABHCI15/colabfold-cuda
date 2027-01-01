@@ -4,7 +4,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <limits>
 #include <vector>
 
 inline size_t sampleBatchWidth(size_t count, int limit) {
@@ -16,9 +15,11 @@ inline std::vector<float> sampleBatches(const std::vector<uint64_t>& seeds, int 
                                         size_t coordinatesPerSample, Sample sample) {
   if (seeds.empty()) return {};
   std::vector<float> positions;
+  // positions.max_size() is a size_t (at most SIZE_MAX / sizeof(float)), so
+  // checking against positions.max_size() / coordinatesPerSample prevents both
+  // size_t multiplication wraparound and std::vector::reserve() length_error.
   if (coordinatesPerSample != 0 &&
-      (seeds.size() > std::numeric_limits<size_t>::max() / coordinatesPerSample ||
-       seeds.size() > positions.max_size() / coordinatesPerSample)) {
+      seeds.size() > positions.max_size() / coordinatesPerSample) {
     return {};
   }
   const size_t width = sampleBatchWidth(seeds.size(), limit);
