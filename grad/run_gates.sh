@@ -84,11 +84,14 @@ build grad/test-af2sm -O1 grad/test_af2sm.cu "$BL/af2.a"
 build grad/test-af2io -O1 grad/test_af2io.cu
 build grad/test-af2io-f64 -O2 -DGRAD_F64 grad/test_af2io.cu
 build grad/test-af2sm-f64 -O2 -DGRAD_F64 grad/test_af2sm.cu
-build grad/test-af2loss -O2 grad/test_af2loss.cu
+# Build AF2's host violation/lDDT kernels as C++. nvcc's CUDA frontend deliberately
+# sees no x86 intrinsics. Standalone one-file commands still use the header-only path.
+af2loss_host=(-DLF_GRAD_AF2_LOSS_HOST=1 grad/af2loss_host.cpp)
+build grad/test-af2loss -O2 grad/test_af2loss.cu "${af2loss_host[@]}"
 build grad/test-af2tmpl -O1 grad/test_af2tmpl.cu "$BL/af2.a"
 build grad/test-af2model -O1 grad/test_af2model.cu
 build grad/test-af2model-f64 -O2 -DGRAD_F64 grad/test_af2model.cu
-build grad/train-af2-smoke -O2 grad/train_af2_smoke.cu
+build grad/train-af2-smoke -O2 grad/train_af2_smoke.cu "${af2loss_host[@]}"
 build grad/train-of3 -O2 --default-stream per-thread grad/train_of3.cu -lnccl
 build grad/train-of3-gemm80 -O2 -ULF_GRAD_GEMM80 -DLF_GRAD_GEMM80=1 --default-stream per-thread grad/train_of3.cu -lnccl
 # Build the CPU linear passes as C++. nvcc's CUDA frontend deliberately

@@ -288,12 +288,25 @@ static int parseOverrideArg(const char* s) {
   std::exit(2);
 }
 
-static void runBench(int ov) {
-#ifdef AF2LOSS_CLASH_SIMD_RUNTIME
+static const char* currentDispatchTier() noexcept {
+#if defined(AF2LOSS_CLASH_SIMD_DISPATCH_API)
+  return detail::clashGridDispatchTier();
+#else
+  return "scalar";
+#endif
+}
+
+static void setSimdOverride(int ov) noexcept {
+#if defined(AF2LOSS_CLASH_SIMD_DISPATCH_API)
   detail::clashGridSimdOverride() = ov;
 #else
   (void)ov;
 #endif
+}
+
+static void runBench(int ov) {
+  setSimdOverride(ov);
+  const char* tier = currentDispatchTier();
   for (int L : {512, 1024, 2048}) {
     Truth T;
     std::vector<double> x14;
@@ -337,8 +350,8 @@ static void runBench(int ov) {
     h.updateVec(dx);
     h.updateVec(ld);
 
-    std::printf("BENCH L=%d viol_grad_ms=%.4f viol_nograd_ms=%.4f lddt_ms=%.4f total_ms=%.4f digest=%016llx\n",
-                L, vGradMs, vNoGradMs, lddtMs, vGradMs + lddtMs, (unsigned long long)h.h);
+    std::printf("BENCH tier=%s L=%d viol_grad_ms=%.4f viol_nograd_ms=%.4f lddt_ms=%.4f total_ms=%.4f digest=%016llx\n",
+                tier, L, vGradMs, vNoGradMs, lddtMs, vGradMs + lddtMs, (unsigned long long)h.h);
   }
 }
 
@@ -375,11 +388,7 @@ int main(int argc, char** argv) {
   (void)rNames;
 
   auto runAllModes = [&](int overrideMode, uint64_t outModeHashes[4]) -> uint64_t {
-#ifdef AF2LOSS_CLASH_SIMD_RUNTIME
-    detail::clashGridSimdOverride() = overrideMode;
-#else
-    (void)overrideMode;
-#endif
+    setSimdOverride(overrideMode);
     Fnv64 comb;
     for (int m = 0; m < 4; ++m) {
       outModeHashes[m] = evalSuiteDigest(cases, rModes[m]);
@@ -390,9 +399,10 @@ int main(int argc, char** argv) {
 
   uint64_t modeHashes[4] = {0};
   const uint64_t combined = runAllModes(ov, modeHashes);
+  const char* activeTier = currentDispatchTier();
 
-  std::printf("PARITY override=%d NEAREST=%016llx UPWARD=%016llx DOWNWARD=%016llx TOWARDZERO=%016llx DIGEST_ALL=%016llx\n",
-              ov,
+  std::printf("PARITY tier=%s override=%d NEAREST=%016llx UPWARD=%016llx DOWNWARD=%016llx TOWARDZERO=%016llx DIGEST_ALL=%016llx\n",
+              activeTier, ov,
               (unsigned long long)modeHashes[0],
               (unsigned long long)modeHashes[1],
               (unsigned long long)modeHashes[2],
@@ -409,22 +419,30 @@ int main(int argc, char** argv) {
     }
   }
 
-#ifdef AF2LOSS_CLASH_SIMD_RUNTIME
-  // When invoked standalone without explicit override, also cross-check auto vs avx512 vs avx2 vs scalar!
+#if defined(AF2LOSS_CLASH_SIMD_DISPATCH_API)
+  // When invoked standalone without explicit override, also cross-check auto vs scalar, AVX2, and AVX-512F!
   if (!hasExplicitOv) {
     for (int testOv : {0, 1, 2}) {
       uint64_t otherModes[4] = {0};
       const uint64_t otherAll = runAllModes(testOv, otherModes);
+      const char* otherTier = currentDispatchTier();
+      std::printf("PARITY tier=%s override=%d NEAREST=%016llx UPWARD=%016llx DOWNWARD=%016llx TOWARDZERO=%016llx DIGEST_ALL=%016llx\n",
+                  otherTier, testOv,
+                  (unsigned long long)otherModes[0],
+                  (unsigned long long)otherModes[1],
+                  (unsigned long long)otherModes[2],
+                  (unsigned long long)otherModes[3],
+                  (unsigned long long)otherAll);
       for (int m = 0; m < 4; ++m) {
         if (otherModes[m] != modeHashes[m]) {
-          std::fprintf(stderr, "INTERNAL DIFF override=%d mode=%s: got %016llx vs auto %016llx\n",
-                       testOv, rNames[m], (unsigned long long)otherModes[m], (unsigned long long)modeHashes[m]);
+          std::fprintf(stderr, "INTERNAL DIFF tier=%s override=%d mode=%s: got %016llx vs auto %016llx\n",
+                       otherTier, testOv, rNames[m], (unsigned long long)otherModes[m], (unsigned long long)modeHashes[m]);
           ++diffs;
         }
       }
       if (otherAll != combined) ++diffs;
     }
-    detail::clashGridSimdOverride() = -1;
+    setSimdOverride(-1);
   }
 #endif
 

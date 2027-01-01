@@ -717,7 +717,27 @@ struct ClashSpatialGrid {
 // ---------------------------------------------------------------------------------------------------
 // Runtime x86-64 AVX-512F / AVX2 SIMD kernels (0-ULP bit-exact, FMA-contraction matched) for
 // ClashSpatialGrid / violationLoss / lddtCa.
+// With a host object (LF_GRAD_AF2_LOSS_HOST=1), only grad/af2loss_host.cpp compiles the ISA-specific
+// definitions while CUDA/C++ callers see declarations only. Standalone callers keep header-only mode.
 // ---------------------------------------------------------------------------------------------------
+#define AF2LOSS_CLASH_SIMD_DISPATCH_API 1
+
+#if defined(LF_GRAD_AF2_LOSS_HOST) && LF_GRAD_AF2_LOSS_HOST && !defined(LF_GRAD_AF2_LOSS_HOST_IMPL)
+#define AF2LOSS_HOST_DECL_ONLY 1
+#else
+#define AF2LOSS_HOST_DECL_ONLY 0
+#endif
+
+#if defined(LF_GRAD_AF2_LOSS_HOST_IMPL)
+#define AF2LOSS_HOST_API
+#else
+#define AF2LOSS_HOST_API inline
+#endif
+
+#if AF2LOSS_HOST_DECL_ONLY
+int& clashGridSimdOverride() noexcept;
+const char* clashGridDispatchTier() noexcept;
+#else
 #if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64)) && \
     ((defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 7) || (defined(__clang__) && __clang_major__ >= 10))
 #define AF2LOSS_CLASH_SIMD_RUNTIME 1
@@ -726,7 +746,7 @@ struct ClashSpatialGrid {
 #endif
 
 // Test override knob: -1 = auto, 0 = forced scalar, 1 = forced AVX2, 2 = forced AVX-512F.
-inline int& clashGridSimdOverride() noexcept {
+AF2LOSS_HOST_API int& clashGridSimdOverride() noexcept {
   static int ov = -1;
   return ov;
 }
@@ -766,10 +786,15 @@ static inline int hwClashGridSimdMode() noexcept {
 #if defined(__AVX512F__) && defined(__AVX2__) && defined(__FMA__) && defined(__POPCNT__)
   return 2;
 #elif AF2LOSS_CLASH_SIMD_RUNTIME
-  static const int mode = (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx2") &&
-                           __builtin_cpu_supports("fma") && __builtin_cpu_supports("popcnt"))
-                              ? 2
-                              : (__builtin_cpu_supports("avx2") ? 1 : 0);
+  static const int mode = []() noexcept {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx2") &&
+            __builtin_cpu_supports("fma") && __builtin_cpu_supports("popcnt"))
+               ? 2
+               : (__builtin_cpu_supports("avx2") ? 1 : 0);
+  }();
   return mode;
 #elif defined(__AVX2__)
   return 1;
@@ -786,7 +811,12 @@ static inline bool hwClashGridHasFma() noexcept {
 #if defined(__FMA__) || defined(__AVX512F__)
   return true;
 #elif AF2LOSS_CLASH_SIMD_RUNTIME
-  static const bool has = __builtin_cpu_supports("fma");
+  static const bool has = []() noexcept {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("fma") != 0;
+  }();
   return has;
 #else
   return false;
@@ -803,6 +833,25 @@ static inline int activeClashGridSimdMode() noexcept {
   if (ov == 1) return hw >= 1 ? 1 : 0;
   if (ov == 2) return hw >= 2 ? 2 : (hw >= 1 ? 1 : 0);
   return hw;
+}
+
+AF2LOSS_HOST_API const char* clashGridDispatchTier() noexcept {
+  const int simdMode = activeClashGridSimdMode();
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64)) && \
+    (AF2LOSS_CLASH_SIMD_RUNTIME || (defined(__AVX512F__) && defined(__AVX2__) && defined(__FMA__) && defined(__POPCNT__)))
+  if (simdMode == 2) return "AVX-512F";
+#endif
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64)) && \
+    (AF2LOSS_CLASH_SIMD_RUNTIME || defined(__AVX2__))
+  if (simdMode == 1) {
+#if AF2LOSS_CLASH_SIMD_RUNTIME || (defined(__AVX2__) && defined(__FMA__))
+    if (distSq3EpsUsesFma() && hwClashGridHasFma()) return "AVX2+FMA";
+#endif
+    return "AVX2";
+  }
+#endif
+  (void)simdMode;
+  return "scalar";
 }
 
 // Scalar reference clash slice scanner over SoA arrays.
@@ -2176,6 +2225,7 @@ static inline void lddtDirResidueAvx2Fma(
 }
 #endif
 #endif
+#endif  // !AF2LOSS_HOST_DECL_ONLY
 
 #if defined(__GNUC__) && defined(__x86_64__) && !defined(__CUDACC__) && !defined(__FMA__)
 __attribute__((target("avx2")))
@@ -3568,7 +3618,10 @@ inline void unitBack(const double* v, double n, const double* g, double* out) {
 // --------------------------------------------------------------------------------------------------- violations
 // find_structural_violations + structural_violation_loss on the predicted atom14 positions: the loss, and its
 // gradient (times scale) into dpos
-inline double violationLoss(const Truth& T, const double* x, double scale, double* dx, Terms& out) {
+#if AF2LOSS_HOST_DECL_ONLY
+double violationLoss(const Truth& T, const double* x, double scale, double* dx, Terms& out);
+#else
+AF2LOSS_HOST_API double violationLoss(const Truth& T, const double* x, double scale, double* dx, Terms& out) {
   const int L = T.L;
   if (L <= 0 || !x) return 0.0;
   const size_t nL = (size_t)L;
@@ -4041,6 +4094,7 @@ inline double violationLoss(const Truth& T, const double* x, double scale, doubl
   out.violation = out.bondCN + out.angleCACN + out.angleCNCA + (out.clash + out.within) / (1e-6 + numAtoms);
   return out.violation;
 }
+#endif  // !AF2LOSS_HOST_DECL_ONLY
 
 // all_atom.find_optimal_renaming: 1 where the alternative naming is closer to the prediction (no gradient)
 inline std::vector<double> optimalRenaming(const Truth& T, const double* x) {
@@ -4198,7 +4252,10 @@ inline std::vector<double> optimalRenaming(const Truth& T, const double* x) {
 }
 
 // lddt.lddt, per residue, on CA
-inline std::vector<double> lddtCa(const Truth& T, const double* x14) {
+#if AF2LOSS_HOST_DECL_ONLY
+std::vector<double> lddtCa(const Truth& T, const double* x14);
+#else
+AF2LOSS_HOST_API std::vector<double> lddtCa(const Truth& T, const double* x14) {
   const int L = T.L;
   if (L <= 0) return {};
   std::vector<double> out((size_t)L, 1.0);
@@ -4516,6 +4573,7 @@ inline std::vector<double> lddtCa(const Truth& T, const double* x14) {
   });
   return out;
 }
+#endif  // !AF2LOSS_HOST_DECL_ONLY
 
 // --------------------------------------------------------------------------------------------------- the whole loss
 inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) {
@@ -4937,6 +4995,9 @@ inline Terms af2Loss(const Truth& T, const Pred& P, const Weights& W, Grads& G) 
   }
   return out;
 }
+
+#undef AF2LOSS_HOST_DECL_ONLY
+#undef AF2LOSS_HOST_API
 
 }  // namespace af2loss
 }  // namespace grad
