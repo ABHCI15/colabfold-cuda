@@ -3491,13 +3491,14 @@ even at this scale and stays on bf16. Both output kernels report nonfinite row s
 overflow the driver discards the failed attempt and repeats the seed group once with wide accumulators. Later
 groups in the same fold stay wide. A new job resets the flag. Jobs that cannot retry keep the wide path.
 
-## Seer on a 128-SM Ada: the saving is linear in tokens, and the accuracy question is open (2026-12-31)
+## Seer on a 128-SM Ada: trunk savings of 5.85 to 13.92% on three targets (2026-12-31)
 
 `LF_SEER_SM89` is not a small-Ada option. It reaches a 128-SM RTX 4090 -- its gate asks for
-`ccOf() == 89`, `--fast`, `--spatt`, `approxAllowed(2)`, 900..4096 tokens and a 128-wide pair, and
+`ccOf() == 89`, the default precision path, `--spatt`, `approxAllowed(2)`, 900..4096 tokens and a
+128-wide pair, and
 no SM count -- and there it is worth considerably more than the single figure usually quoted.
 
-Stock `32f55d8e4` against the same commit with `LF_SEER_SM89=1`, OpenBind-0, `--fast --approx=2
+Stock `32f55d8e4` against the same commit with `LF_SEER_SM89=1`, OpenBind-0, `--fp8 --approx=2
 --spatt`, mirrored ABBA, two reps a point, three FoldBench targets with real alignments:
 
 | target | tokens | mean | stock trunk |
@@ -3506,11 +3507,16 @@ Stock `32f55d8e4` against the same commit with `LF_SEER_SM89=1`, OpenBind-0, `--
 | `8jgg-assembly1` | 1,384 | -9.651% | 18,847 ms |
 | `8wt6-assembly1` | 1,838 | -13.921% | 38,158 ms |
 
-The interval slopes are -0.931 and -0.941 points per 100 tokens, and a straight line through the
-three leaves residuals of -0.007, +0.013 and -0.006. **So a figure for Seer means nothing without a
-token count attached**: it is -5.9% and -13.9% on the same silicon. The positive intercept is an
-artefact of the range, not a claim about short inputs, and nothing here extrapolates past the gate's
-4,096-token ceiling.
+**So a figure for Seer means nothing without a token count attached**: it is -5.9% and -13.9% on the
+same silicon, and the saving grows with the job.
+
+What these three points do not establish is a rule. The interval slopes are -0.931 and -0.941 points
+per 100 tokens and a straight line leaves residuals of -0.007, +0.013 and -0.006, which looks
+convincing and is close to guaranteed: three points against a two-parameter fit leave one residual
+degree of freedom, so small residuals are nearly arithmetic rather than evidence. Each point also
+changes target, chain count and alignment along with the token count, so token count is not the only
+variable moving. Read the table as three measured jobs. A scaling rule needs more points, and points
+that differ in length alone.
 
 `LF_SEER_SM89_FUSE_GIN` behaves differently: about -1.2% at both 933 and 1,384, flat where Seer
 scales, and it swaps `emb12::queryK` for `seer_sm89::gridInP16SeerSm89K` while leaving the output
