@@ -371,6 +371,16 @@ fusedTransitionK(float* __restrict__ x, const float* __restrict__ lnScale,
     float* __restrict__ hOut = nullptr)
 #if LF_OWN(2)
 {
+  // fusedTransitionRaw uses one weight stage only below cc80 and 16 warps only on cc12.x.
+  if constexpr (LF_NEVER_PRE_AMPERE && NST == 1) LF_TRAP
+  if constexpr (LF_ON_SM90A && WARPS == 16) LF_TRAP
+#if defined(LF_AF3_MAIN_TU)
+  // The AF3 driver only enters C=64 with !PAIR16. Only cc8.x and cc12.x arm TRANS_HEADS.
+  // At 128 channels a large input fits the 128-row tile (59,392 bytes) and three
+  // 64-row tiles fit an SM (125,952 bytes), so oneTile wins. A small input uses 4 warps.
+  // EF2 launches MT=2 directly from msaTransition, independently of this choice.
+  if constexpr (LF_ON_SM90A && ((C == 64 && sizeof(PT) == 2) || NH != 0 || MT == 2 || WARPS == 8)) LF_TRAP
+#endif
   constexpr int FT_ROWS = 16 * WARPS * MT, NTH = 32 * WARPS;
   constexpr int LDX = C + 8, KS = C / 16, NT = C / 8;
   constexpr size_t STAGE = ftStage<C, NC, RELU>();
