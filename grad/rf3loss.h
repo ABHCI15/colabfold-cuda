@@ -1226,8 +1226,9 @@ static inline int hwSimdExpMode() noexcept {
 }
 
 // 0-ULP bit-identical crossEntropy using Ziv-guarded SIMD exp(double) and branchless auto-vectorized grad updates.
+// Internal linkage avoids mixed nvcc/host-C++ ODR conflicts when __CUDACC__ and host TUs both instantiate <R, 0>.
 template <class R, int K_FIXED = 0>
-inline double crossEntropyFast(const R* __restrict__ lg, int K_arg, int bin, double scale, double* __restrict__ g) {
+static inline double crossEntropyFast(const R* __restrict__ lg, int K_arg, int bin, double scale, double* __restrict__ g) {
   const int K = K_FIXED > 0 ? K_FIXED : K_arg;
   if (K <= 0 || bin < 0 || bin >= K) return 0;
   if (K == 2) {
