@@ -39,6 +39,18 @@
 #else
 #define RF3_X86_RUNTIME_AVX512 0
 #endif
+#define RF3_PLDDT_GRID_SIMD_DISPATCH 1
+#define RF3_PLDDT_GRID_DISPATCH_QUERY 1
+#if defined(LF_GRAD_RF3_PLDDT_HOST) && LF_GRAD_RF3_PLDDT_HOST && !defined(LF_GRAD_RF3_PLDDT_HOST_IMPL)
+#define RF3_PLDDT_HOST_DECL_ONLY 1
+#else
+#define RF3_PLDDT_HOST_DECL_ONLY 0
+#endif
+#if defined(LF_GRAD_RF3_PLDDT_HOST_IMPL) && LF_GRAD_RF3_PLDDT_HOST_IMPL
+#define RF3_PLDDT_API
+#else
+#define RF3_PLDDT_API inline
+#endif
 #include "of3loss.h"
 
 namespace rf3 {
@@ -534,6 +546,664 @@ static inline double fillExpAvx2Fma(const R* __restrict__ lg, int K_arg, double*
 }
 #endif
 
+#if RF3_PLDDT_HOST_DECL_ONLY
+// With a host object (grad/rf3loss_host.cpp), only that translation unit compiles the
+// per-function SIMD targets and runtime dispatch; callers see declarations only.
+int& plddtGridSimdOverride() noexcept;
+int plddtGridHwMode() noexcept;
+int plddtGridActiveMode() noexcept;
+const char* plddtGridDispatchName() noexcept;
+#else
+static inline float distSq3F(float ex, float ey, float ez) noexcept {
+  return ex * ex + ey * ey + ez * ez;
+}
+
+// Detect once whether distSq3F() in this TU contracts into FMA and in which operand order:
+//   0: ((ex * ex) + (ey * ey)) + (ez * ez)          (no FMA contraction)
+//   1: fmaf(ez, ez, fmaf(ey, ey, ex * ex))           (FMA contracting y into x*x)
+//   2: fmaf(ez, ez, fmaf(ex, ex, ey * ey))           (FMA contracting x into y*y)
+// Three (u, v) pairs with exact v^2 separate all three modes across all four IEEE-754 rounding modes.
+static inline int probeDistSq3FFmaMode() noexcept {
+  volatile float vz = 0.0f;
+  volatile float vu1a = 1.0f + 0x1p-12f + 0x1p-23f, vv1a = 0x1p-12f;
+  const float r1_xy = distSq3F(vu1a, vv1a, vz);
+  volatile float vu1b = 1.0f + 0x1p-12f + 0x1p-23f, vv1b = 0x1p-12f;
+  const float r1_yx = distSq3F(vv1b, vu1b, vz);
+
+  volatile float vu2a = 1.0f + 3.0f * 0x1p-13f, vv2a = 5.0f * 0x1p-13f;
+  const float r2_xy = distSq3F(vu2a, vv2a, vz);
+  volatile float vu2b = 1.0f + 3.0f * 0x1p-13f, vv2b = 5.0f * 0x1p-13f;
+  const float r2_yx = distSq3F(vv2b, vu2b, vz);
+
+  volatile float vu3a = 1.0f + 7.0f * 0x1p-13f, vv3a = 5.0f * 0x1p-13f;
+  const float r3_xy = distSq3F(vu3a, vv3a, vz);
+  volatile float vu3b = 1.0f + 7.0f * 0x1p-13f, vv3b = 5.0f * 0x1p-13f;
+  const float r3_yx = distSq3F(vv3b, vu3b, vz);
+
+  const float u1 = vu1a, v1 = vv1a;
+  const float u2 = vu2a, v2 = vv2a;
+  const float u3 = vu3a, v3 = vv3a;
+  const float fma1 = std::fma(u1, u1, v1 * v1);
+  const float fma2 = std::fma(u2, u2, v2 * v2);
+  const float fma3 = std::fma(u3, u3, v3 * v3);
+  const float sep1 = std::fma(v1, v1, u1 * u1);
+  const float sep2 = std::fma(v2, v2, u2 * u2);
+  const float sep3 = std::fma(v3, v3, u3 * u3);
+
+  const bool m2 = (r1_xy == fma1 && r2_xy == fma2 && r3_xy == fma3) &&
+                  (r1_xy != sep1 || r2_xy != sep2 || r3_xy != sep3);
+  const bool m1 = (r1_yx == fma1 && r2_yx == fma2 && r3_yx == fma3) &&
+                  (r1_yx != sep1 || r2_yx != sep2 || r3_yx != sep3);
+  if (m2 && !m1) return 2;
+  if (m1 && !m2) return 1;
+  return 0;
+}
+
+static inline int distSq3FFmaMode() noexcept {
+  static const int mode = probeDistSq3FFmaMode();
+  return mode;
+}
+
+// Optional test override for plddtLoss spatial-grid SIMD dispatch: -1 = auto, 0 = scalar, 1 = AVX2, 2 = AVX-512F.
+RF3_PLDDT_API int& plddtGridSimdOverride() noexcept {
+  static int ov = -1;
+  return ov;
+}
+
+static inline int hwSimdPlddtGridMode() noexcept {
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64))
+#if defined(__AVX512F__)
+  return 2;
+#elif RF3_X86_RUNTIME_AVX512
+  static const int mode = [] {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("popcnt")) ? 2 :
+           __builtin_cpu_supports("avx2") ? 1 : 0;
+  }();
+  return mode;
+#elif defined(__AVX2__)
+  return 1;
+#elif RF3_X86_RUNTIME_AVX2
+  static const int mode = [] {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("avx2") ? 1 : 0;
+  }();
+  return mode;
+#else
+  return 0;
+#endif
+#else
+  return 0;
+#endif
+}
+
+static inline bool hwSimdHasFma() noexcept {
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64))
+#if defined(__FMA__) || defined(__AVX512F__)
+  return true;
+#elif RF3_X86_RUNTIME_AVX2
+  static const bool has = [] {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("fma") != 0;
+  }();
+  return has;
+#else
+  return false;
+#endif
+#else
+  return false;
+#endif
+}
+
+RF3_PLDDT_API int plddtGridHwMode() noexcept {
+  return hwSimdPlddtGridMode();
+}
+
+RF3_PLDDT_API int plddtGridActiveMode() noexcept {
+  const int hw = hwSimdPlddtGridMode();
+  const int ov = plddtGridSimdOverride();
+  int m = (ov >= 0) ? std::min(ov, hw) : hw;
+  if (m == 1 && distSq3FFmaMode() != 0 && !hwSimdHasFma()) m = 0;
+  return m;
+}
+
+RF3_PLDDT_API const char* plddtGridDispatchName() noexcept {
+  const int m = plddtGridActiveMode();
+  if (m == 2) return "AVX-512F";
+  if (m == 1) return (distSq3FFmaMode() != 0 && hwSimdHasFma()) ? "AVX2+FMA" : "AVX2";
+  return "scalar";
+}
+
+struct PlddtVox {
+  int64_t cx, cy, cz;
+  int start, count;
+  float minX, maxX, minY, maxY, minZ, maxZ;
+};
+
+struct PlddtPairTask {
+  int bA, bB;
+  uint64_t cost;
+};
+
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64)) && (RF3_X86_RUNTIME_AVX512 || defined(__AVX512F__))
+template <int FmaMode>
+#if RF3_X86_RUNTIME_AVX512
+#if defined(__clang__)
+__attribute__((target("avx512f,popcnt")))
+#else
+__attribute__((target("avx512f,popcnt"), optimize("fp-contract=off")))
+#endif
+#endif
+static inline void plddtGridWorkerAvx512(
+    const PlddtVox* __restrict__ buckets, const PlddtPairTask* __restrict__ tasks, size_t ti0, size_t ti1,
+    const float* __restrict__ pTx, const float* __restrict__ pTy, const float* __restrict__ pTz,
+    const float* __restrict__ pPx, const float* __restrict__ pPy, const float* __restrict__ pPz,
+    const int* __restrict__ pTok, int* __restrict__ q4W, int* __restrict__ cntW) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m512 v225 = _mm512_set1_ps(225.0f);
+  const __m512 v15 = _mm512_set1_ps(15.0f);
+  const __m512 v40 = _mm512_set1_ps(4.0f);
+  const __m512 v20 = _mm512_set1_ps(2.0f);
+  const __m512 v10 = _mm512_set1_ps(1.0f);
+  const __m512 v05 = _mm512_set1_ps(0.5f);
+  const __m512i vAbsMask = _mm512_set1_epi32(0x7fffffff);
+  const __m512i vOne = _mm512_set1_epi32(1);
+
+  for (size_t ti = ti0; ti < ti1; ++ti) {
+    const PlddtVox& bkA = buckets[(size_t)tasks[ti].bA];
+    const PlddtVox& bkB = buckets[(size_t)tasks[ti].bB];
+    const bool self = (tasks[ti].bA == tasks[ti].bB);
+    const int sA = bkA.start, eA = sA + bkA.count;
+    const int sB = bkB.start, eB = sB + bkB.count;
+
+    for (int pA = sA; pA < eA; ++pA) {
+      const float tx = pTx[pA], ty = pTy[pA], tz = pTz[pA];
+      if (!self) {
+        const float dxB = tx < bkB.minX ? bkB.minX - tx : (tx > bkB.maxX ? tx - bkB.maxX : 0.f);
+        const float dyB = ty < bkB.minY ? bkB.minY - ty : (ty > bkB.maxY ? ty - bkB.maxY : 0.f);
+        const float dzB = tz < bkB.minZ ? bkB.minZ - tz : (tz > bkB.maxZ ? tz - bkB.maxZ : 0.f);
+        if (dxB * dxB + dyB * dyB + dzB * dzB > 225.5f) continue;
+      }
+      const int ta = pTok[pA];
+      const float px = pPx[pA], py = pPy[pA], pz = pPz[pA];
+      const __m512 vtx = _mm512_set1_ps(tx), vty = _mm512_set1_ps(ty), vtz = _mm512_set1_ps(tz);
+      const __m512 vpx = _mm512_set1_ps(px), vpy = _mm512_set1_ps(py), vpz = _mm512_set1_ps(pz);
+      const __m512i vta = _mm512_set1_epi32(ta);
+      int q4A = 0, cntA = 0;
+
+      int pB = self ? (pA + 1) : sB;
+      for (; pB + 16 <= eB; pB += 16) {
+        const __m512 ex = _mm512_sub_ps(vtx, _mm512_loadu_ps(pTx + pB));
+        const __m512 ey = _mm512_sub_ps(vty, _mm512_loadu_ps(pTy + pB));
+        const __m512 ez = _mm512_sub_ps(vtz, _mm512_loadu_ps(pTz + pB));
+        __m512 g2;
+        if constexpr (FmaMode == 2) {
+          g2 = _mm512_fmadd_ps(ez, ez, _mm512_fmadd_ps(ex, ex, _mm512_mul_ps(ey, ey)));
+        } else if constexpr (FmaMode == 1) {
+          g2 = _mm512_fmadd_ps(ez, ez, _mm512_fmadd_ps(ey, ey, _mm512_mul_ps(ex, ex)));
+        } else {
+          g2 = _mm512_add_ps(_mm512_add_ps(_mm512_mul_ps(ex, ex), _mm512_mul_ps(ey, ey)), _mm512_mul_ps(ez, ez));
+        }
+        __mmask16 kCand = _mm512_cmp_ps_mask(g2, v225, _CMP_LT_OQ);
+        if (kCand == 0u) continue;
+        const __m512i vtok = _mm512_loadu_si512(static_cast<const void*>(pTok + pB));
+        kCand = _mm512_mask_cmpneq_epi32_mask(kCand, vtok, vta);
+        if (kCand == 0u) continue;
+        const __m512 dg = _mm512_maskz_sqrt_ps(kCand, g2);
+        const __mmask16 kAct = _mm512_mask_cmp_ps_mask(kCand, dg, v15, _CMP_LT_OQ);
+        if (kAct == 0u) continue;
+        const __m512 fx = _mm512_sub_ps(vpx, _mm512_loadu_ps(pPx + pB));
+        const __m512 fy = _mm512_sub_ps(vpy, _mm512_loadu_ps(pPy + pB));
+        const __m512 fz = _mm512_sub_ps(vpz, _mm512_loadu_ps(pPz + pB));
+        __m512 p2;
+        if constexpr (FmaMode == 2) {
+          p2 = _mm512_fmadd_ps(fz, fz, _mm512_fmadd_ps(fx, fx, _mm512_mul_ps(fy, fy)));
+        } else if constexpr (FmaMode == 1) {
+          p2 = _mm512_fmadd_ps(fz, fz, _mm512_fmadd_ps(fy, fy, _mm512_mul_ps(fx, fx)));
+        } else {
+          p2 = _mm512_add_ps(_mm512_add_ps(_mm512_mul_ps(fx, fx), _mm512_mul_ps(fy, fy)), _mm512_mul_ps(fz, fz));
+        }
+        const __m512 dp = _mm512_maskz_sqrt_ps(kAct, p2);
+        const __m512 diff = _mm512_sub_ps(dg, dp);
+        const __m512 del = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(diff), vAbsMask));
+        const __mmask16 m40 = _mm512_mask_cmp_ps_mask(kAct, del, v40, _CMP_LT_OQ);
+        const __mmask16 m20 = _mm512_mask_cmp_ps_mask(kAct, del, v20, _CMP_LT_OQ);
+        const __mmask16 m10 = _mm512_mask_cmp_ps_mask(kAct, del, v10, _CMP_LT_OQ);
+        const __mmask16 m05 = _mm512_mask_cmp_ps_mask(kAct, del, v05, _CMP_LT_OQ);
+        const uint64_t packed = (uint64_t)(uint16_t)m40 |
+                                ((uint64_t)(uint16_t)m20 << 16) |
+                                ((uint64_t)(uint16_t)m10 << 32) |
+                                ((uint64_t)(uint16_t)m05 << 48);
+#if defined(_MSC_VER)
+        q4A += (int)__popcnt64(packed);
+        cntA += (int)__popcnt((uint32_t)(uint16_t)kAct);
+#else
+        q4A += __builtin_popcountll(packed);
+        cntA += __builtin_popcount((uint32_t)(uint16_t)kAct);
+#endif
+        __m512i vh = _mm512_maskz_mov_epi32(m40, vOne);
+        vh = _mm512_mask_add_epi32(vh, m20, vh, vOne);
+        vh = _mm512_mask_add_epi32(vh, m10, vh, vOne);
+        vh = _mm512_mask_add_epi32(vh, m05, vh, vOne);
+        const __m512i curQ4 = _mm512_loadu_si512(static_cast<const void*>(q4W + pB));
+        _mm512_storeu_si512(static_cast<void*>(q4W + pB), _mm512_add_epi32(curQ4, vh));
+        const __m512i curCnt = _mm512_loadu_si512(static_cast<const void*>(cntW + pB));
+        _mm512_storeu_si512(static_cast<void*>(cntW + pB), _mm512_mask_add_epi32(curCnt, kAct, curCnt, vOne));
+      }
+      if (pB < eB) {
+        const __mmask16 kTail = (__mmask16)((1u << (eB - pB)) - 1u);
+        const __m512 ex = _mm512_sub_ps(vtx, _mm512_maskz_loadu_ps(kTail, pTx + pB));
+        const __m512 ey = _mm512_sub_ps(vty, _mm512_maskz_loadu_ps(kTail, pTy + pB));
+        const __m512 ez = _mm512_sub_ps(vtz, _mm512_maskz_loadu_ps(kTail, pTz + pB));
+        __m512 g2;
+        if constexpr (FmaMode == 2) {
+          g2 = _mm512_fmadd_ps(ez, ez, _mm512_fmadd_ps(ex, ex, _mm512_mul_ps(ey, ey)));
+        } else if constexpr (FmaMode == 1) {
+          g2 = _mm512_fmadd_ps(ez, ez, _mm512_fmadd_ps(ey, ey, _mm512_mul_ps(ex, ex)));
+        } else {
+          g2 = _mm512_add_ps(_mm512_add_ps(_mm512_mul_ps(ex, ex), _mm512_mul_ps(ey, ey)), _mm512_mul_ps(ez, ez));
+        }
+        __mmask16 kCand = _mm512_mask_cmp_ps_mask(kTail, g2, v225, _CMP_LT_OQ);
+        if (kCand != 0u) {
+          const __m512i vtok = _mm512_maskz_loadu_epi32(kTail, pTok + pB);
+          kCand = _mm512_mask_cmpneq_epi32_mask(kCand, vtok, vta);
+          if (kCand != 0u) {
+            const __m512 dg = _mm512_maskz_sqrt_ps(kCand, g2);
+            const __mmask16 kAct = _mm512_mask_cmp_ps_mask(kCand, dg, v15, _CMP_LT_OQ);
+            if (kAct != 0u) {
+              const __m512 fx = _mm512_sub_ps(vpx, _mm512_maskz_loadu_ps(kAct, pPx + pB));
+              const __m512 fy = _mm512_sub_ps(vpy, _mm512_maskz_loadu_ps(kAct, pPy + pB));
+              const __m512 fz = _mm512_sub_ps(vpz, _mm512_maskz_loadu_ps(kAct, pPz + pB));
+              __m512 p2;
+              if constexpr (FmaMode == 2) {
+                p2 = _mm512_fmadd_ps(fz, fz, _mm512_fmadd_ps(fx, fx, _mm512_mul_ps(fy, fy)));
+              } else if constexpr (FmaMode == 1) {
+                p2 = _mm512_fmadd_ps(fz, fz, _mm512_fmadd_ps(fy, fy, _mm512_mul_ps(fx, fx)));
+              } else {
+                p2 = _mm512_add_ps(_mm512_add_ps(_mm512_mul_ps(fx, fx), _mm512_mul_ps(fy, fy)), _mm512_mul_ps(fz, fz));
+              }
+              const __m512 dp = _mm512_maskz_sqrt_ps(kAct, p2);
+              const __m512 diff = _mm512_sub_ps(dg, dp);
+              const __m512 del = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(diff), vAbsMask));
+              const __mmask16 m40 = _mm512_mask_cmp_ps_mask(kAct, del, v40, _CMP_LT_OQ);
+              const __mmask16 m20 = _mm512_mask_cmp_ps_mask(kAct, del, v20, _CMP_LT_OQ);
+              const __mmask16 m10 = _mm512_mask_cmp_ps_mask(kAct, del, v10, _CMP_LT_OQ);
+              const __mmask16 m05 = _mm512_mask_cmp_ps_mask(kAct, del, v05, _CMP_LT_OQ);
+              const uint64_t packed = (uint64_t)(uint16_t)m40 |
+                                      ((uint64_t)(uint16_t)m20 << 16) |
+                                      ((uint64_t)(uint16_t)m10 << 32) |
+                                      ((uint64_t)(uint16_t)m05 << 48);
+#if defined(_MSC_VER)
+              q4A += (int)__popcnt64(packed);
+              cntA += (int)__popcnt((uint32_t)(uint16_t)kAct);
+#else
+              q4A += __builtin_popcountll(packed);
+              cntA += __builtin_popcount((uint32_t)(uint16_t)kAct);
+#endif
+              __m512i vh = _mm512_maskz_mov_epi32(m40, vOne);
+              vh = _mm512_mask_add_epi32(vh, m20, vh, vOne);
+              vh = _mm512_mask_add_epi32(vh, m10, vh, vOne);
+              vh = _mm512_mask_add_epi32(vh, m05, vh, vOne);
+              const __m512i curQ4 = _mm512_maskz_loadu_epi32(kAct, q4W + pB);
+              _mm512_mask_storeu_epi32(q4W + pB, kAct, _mm512_add_epi32(curQ4, vh));
+              const __m512i curCnt = _mm512_maskz_loadu_epi32(kAct, cntW + pB);
+              _mm512_mask_storeu_epi32(cntW + pB, kAct, _mm512_add_epi32(curCnt, vOne));
+            }
+          }
+        }
+      }
+      q4W[pA] += q4A;
+      cntW[pA] += cntA;
+    }
+  }
+}
+#endif
+
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64)) && (RF3_X86_RUNTIME_AVX2 || defined(__AVX2__))
+#if RF3_X86_RUNTIME_AVX2
+#if defined(__clang__)
+__attribute__((target("avx2")))
+#else
+__attribute__((target("avx2"), optimize("fp-contract=off")))
+#endif
+#endif
+static inline void plddtGridWorkerAvx2NoFma(
+    const PlddtVox* __restrict__ buckets, const PlddtPairTask* __restrict__ tasks, size_t ti0, size_t ti1,
+    const float* __restrict__ pTx, const float* __restrict__ pTy, const float* __restrict__ pTz,
+    const float* __restrict__ pPx, const float* __restrict__ pPy, const float* __restrict__ pPz,
+    const int* __restrict__ pTok, int* __restrict__ q4W, int* __restrict__ cntW) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m256 v225 = _mm256_set1_ps(225.0f);
+  const __m256 v15 = _mm256_set1_ps(15.0f);
+  const __m256 v40 = _mm256_set1_ps(4.0f);
+  const __m256 v20 = _mm256_set1_ps(2.0f);
+  const __m256 v10 = _mm256_set1_ps(1.0f);
+  const __m256 v05 = _mm256_set1_ps(0.5f);
+  const __m256 vSign = _mm256_set1_ps(-0.0f);
+
+  for (size_t ti = ti0; ti < ti1; ++ti) {
+    const PlddtVox& bkA = buckets[(size_t)tasks[ti].bA];
+    const PlddtVox& bkB = buckets[(size_t)tasks[ti].bB];
+    const bool self = (tasks[ti].bA == tasks[ti].bB);
+    const int sA = bkA.start, eA = sA + bkA.count;
+    const int sB = bkB.start, eB = sB + bkB.count;
+
+    for (int pA = sA; pA < eA; ++pA) {
+      const float tx = pTx[pA], ty = pTy[pA], tz = pTz[pA];
+      if (!self) {
+        const float dxB = tx < bkB.minX ? bkB.minX - tx : (tx > bkB.maxX ? tx - bkB.maxX : 0.f);
+        const float dyB = ty < bkB.minY ? bkB.minY - ty : (ty > bkB.maxY ? ty - bkB.maxY : 0.f);
+        const float dzB = tz < bkB.minZ ? bkB.minZ - tz : (tz > bkB.maxZ ? tz - bkB.maxZ : 0.f);
+        if (dxB * dxB + dyB * dyB + dzB * dzB > 225.5f) continue;
+      }
+      const int ta = pTok[pA];
+      const float px = pPx[pA], py = pPy[pA], pz = pPz[pA];
+      const __m256 vtx = _mm256_set1_ps(tx), vty = _mm256_set1_ps(ty), vtz = _mm256_set1_ps(tz);
+      const __m256 vpx = _mm256_set1_ps(px), vpy = _mm256_set1_ps(py), vpz = _mm256_set1_ps(pz);
+      const __m256i vta = _mm256_set1_epi32(ta);
+      __m256i vQ4A = _mm256_setzero_si256();
+      __m256i vCntA = _mm256_setzero_si256();
+
+      int pB = self ? (pA + 1) : sB;
+      for (; pB + 8 <= eB; pB += 8) {
+        const __m256 ex = _mm256_sub_ps(vtx, _mm256_loadu_ps(pTx + pB));
+        const __m256 ey = _mm256_sub_ps(vty, _mm256_loadu_ps(pTy + pB));
+        const __m256 ez = _mm256_sub_ps(vtz, _mm256_loadu_ps(pTz + pB));
+        const __m256 g2 = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(ex, ex), _mm256_mul_ps(ey, ey)), _mm256_mul_ps(ez, ez));
+        const __m256 mDist2 = _mm256_cmp_ps(g2, v225, _CMP_LT_OQ);
+        if (_mm256_movemask_ps(mDist2) == 0) continue;
+        const __m256i vtok = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pTok + pB));
+        const __m256i mCand = _mm256_andnot_si256(_mm256_cmpeq_epi32(vtok, vta), _mm256_castps_si256(mDist2));
+        if (_mm256_testz_si256(mCand, mCand)) continue;
+        const __m256 dg = _mm256_sqrt_ps(g2);
+        const __m256i mAct = _mm256_and_si256(mCand, _mm256_castps_si256(_mm256_cmp_ps(dg, v15, _CMP_LT_OQ)));
+        if (_mm256_testz_si256(mAct, mAct)) continue;
+        const __m256 fx = _mm256_sub_ps(vpx, _mm256_loadu_ps(pPx + pB));
+        const __m256 fy = _mm256_sub_ps(vpy, _mm256_loadu_ps(pPy + pB));
+        const __m256 fz = _mm256_sub_ps(vpz, _mm256_loadu_ps(pPz + pB));
+        const __m256 p2 = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(fx, fx), _mm256_mul_ps(fy, fy)), _mm256_mul_ps(fz, fz));
+        const __m256 dp = _mm256_sqrt_ps(p2);
+        const __m256 del = _mm256_andnot_ps(vSign, _mm256_sub_ps(dg, dp));
+        const __m256i m40 = _mm256_and_si256(mAct, _mm256_castps_si256(_mm256_cmp_ps(del, v40, _CMP_LT_OQ)));
+        const __m256i m20 = _mm256_and_si256(mAct, _mm256_castps_si256(_mm256_cmp_ps(del, v20, _CMP_LT_OQ)));
+        const __m256i m10 = _mm256_and_si256(mAct, _mm256_castps_si256(_mm256_cmp_ps(del, v10, _CMP_LT_OQ)));
+        const __m256i m05 = _mm256_and_si256(mAct, _mm256_castps_si256(_mm256_cmp_ps(del, v05, _CMP_LT_OQ)));
+        const __m256i negH = _mm256_add_epi32(_mm256_add_epi32(m40, m20), _mm256_add_epi32(m10, m05));
+        vQ4A = _mm256_sub_epi32(vQ4A, negH);
+        vCntA = _mm256_sub_epi32(vCntA, mAct);
+        const __m256i curQ4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q4W + pB));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(q4W + pB), _mm256_sub_epi32(curQ4, negH));
+        const __m256i curCnt = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cntW + pB));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(cntW + pB), _mm256_sub_epi32(curCnt, mAct));
+      }
+      __m128i qS = _mm_add_epi32(_mm256_castsi256_si128(vQ4A), _mm256_extracti128_si256(vQ4A, 1));
+      qS = _mm_add_epi32(qS, _mm_shuffle_epi32(qS, _MM_SHUFFLE(1, 0, 3, 2)));
+      qS = _mm_add_epi32(qS, _mm_shuffle_epi32(qS, _MM_SHUFFLE(2, 3, 0, 1)));
+      int q4A = _mm_cvtsi128_si32(qS);
+      __m128i cS = _mm_add_epi32(_mm256_castsi256_si128(vCntA), _mm256_extracti128_si256(vCntA, 1));
+      cS = _mm_add_epi32(cS, _mm_shuffle_epi32(cS, _MM_SHUFFLE(1, 0, 3, 2)));
+      cS = _mm_add_epi32(cS, _mm_shuffle_epi32(cS, _MM_SHUFFLE(2, 3, 0, 1)));
+      int cntA = _mm_cvtsi128_si32(cS);
+
+      for (; pB < eB; ++pB) {
+        if (ta == pTok[pB]) continue;
+        const float ex = tx - pTx[pB], ey = ty - pTy[pB], ez = tz - pTz[pB];
+        const float g2 = ((ex * ex) + (ey * ey)) + (ez * ez);
+        if (g2 < 225.0f) {
+          const float dg = std::sqrt(g2);
+          if (dg < 15.0f) {
+            const float fx = px - pPx[pB], fy = py - pPy[pB], fz = pz - pPz[pB];
+            const float p2 = ((fx * fx) + (fy * fy)) + (fz * fz);
+            const float del = std::fabs(dg - std::sqrt(p2));
+            const int h = (del < 4.0f) + (del < 2.0f) + (del < 1.0f) + (del < 0.5f);
+            q4A += h;
+            ++cntA;
+            q4W[pB] += h;
+            ++cntW[pB];
+          }
+        }
+      }
+      q4W[pA] += q4A;
+      cntW[pA] += cntA;
+    }
+  }
+}
+#endif
+
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64)) && (RF3_X86_RUNTIME_AVX2 || (defined(__AVX2__) && defined(__FMA__)))
+template <int FmaMode>
+#if RF3_X86_RUNTIME_AVX2
+#if defined(__clang__)
+__attribute__((target("avx2,fma")))
+#else
+__attribute__((target("avx2,fma"), optimize("fp-contract=off")))
+#endif
+#endif
+static inline void plddtGridWorkerAvx2Fma(
+    const PlddtVox* __restrict__ buckets, const PlddtPairTask* __restrict__ tasks, size_t ti0, size_t ti1,
+    const float* __restrict__ pTx, const float* __restrict__ pTy, const float* __restrict__ pTz,
+    const float* __restrict__ pPx, const float* __restrict__ pPy, const float* __restrict__ pPz,
+    const int* __restrict__ pTok, int* __restrict__ q4W, int* __restrict__ cntW) noexcept {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+  const __m256 v225 = _mm256_set1_ps(225.0f);
+  const __m256 v15 = _mm256_set1_ps(15.0f);
+  const __m256 v40 = _mm256_set1_ps(4.0f);
+  const __m256 v20 = _mm256_set1_ps(2.0f);
+  const __m256 v10 = _mm256_set1_ps(1.0f);
+  const __m256 v05 = _mm256_set1_ps(0.5f);
+  const __m256 vSign = _mm256_set1_ps(-0.0f);
+
+  for (size_t ti = ti0; ti < ti1; ++ti) {
+    const PlddtVox& bkA = buckets[(size_t)tasks[ti].bA];
+    const PlddtVox& bkB = buckets[(size_t)tasks[ti].bB];
+    const bool self = (tasks[ti].bA == tasks[ti].bB);
+    const int sA = bkA.start, eA = sA + bkA.count;
+    const int sB = bkB.start, eB = sB + bkB.count;
+
+    for (int pA = sA; pA < eA; ++pA) {
+      const float tx = pTx[pA], ty = pTy[pA], tz = pTz[pA];
+      if (!self) {
+        const float dxB = tx < bkB.minX ? bkB.minX - tx : (tx > bkB.maxX ? tx - bkB.maxX : 0.f);
+        const float dyB = ty < bkB.minY ? bkB.minY - ty : (ty > bkB.maxY ? ty - bkB.maxY : 0.f);
+        const float dzB = tz < bkB.minZ ? bkB.minZ - tz : (tz > bkB.maxZ ? tz - bkB.maxZ : 0.f);
+        if (dxB * dxB + dyB * dyB + dzB * dzB > 225.5f) continue;
+      }
+      const int ta = pTok[pA];
+      const float px = pPx[pA], py = pPy[pA], pz = pPz[pA];
+      const __m256 vtx = _mm256_set1_ps(tx), vty = _mm256_set1_ps(ty), vtz = _mm256_set1_ps(tz);
+      const __m256 vpx = _mm256_set1_ps(px), vpy = _mm256_set1_ps(py), vpz = _mm256_set1_ps(pz);
+      const __m256i vta = _mm256_set1_epi32(ta);
+      __m256i vQ4A = _mm256_setzero_si256();
+      __m256i vCntA = _mm256_setzero_si256();
+
+      int pB = self ? (pA + 1) : sB;
+      for (; pB + 8 <= eB; pB += 8) {
+        const __m256 ex = _mm256_sub_ps(vtx, _mm256_loadu_ps(pTx + pB));
+        const __m256 ey = _mm256_sub_ps(vty, _mm256_loadu_ps(pTy + pB));
+        const __m256 ez = _mm256_sub_ps(vtz, _mm256_loadu_ps(pTz + pB));
+        __m256 g2;
+        if constexpr (FmaMode == 2) {
+          g2 = _mm256_fmadd_ps(ez, ez, _mm256_fmadd_ps(ex, ex, _mm256_mul_ps(ey, ey)));
+        } else {
+          g2 = _mm256_fmadd_ps(ez, ez, _mm256_fmadd_ps(ey, ey, _mm256_mul_ps(ex, ex)));
+        }
+        const __m256 mDist2 = _mm256_cmp_ps(g2, v225, _CMP_LT_OQ);
+        if (_mm256_movemask_ps(mDist2) == 0) continue;
+        const __m256i vtok = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pTok + pB));
+        const __m256i mCand = _mm256_andnot_si256(_mm256_cmpeq_epi32(vtok, vta), _mm256_castps_si256(mDist2));
+        if (_mm256_testz_si256(mCand, mCand)) continue;
+        const __m256 dg = _mm256_sqrt_ps(g2);
+        const __m256i mAct = _mm256_and_si256(mCand, _mm256_castps_si256(_mm256_cmp_ps(dg, v15, _CMP_LT_OQ)));
+        if (_mm256_testz_si256(mAct, mAct)) continue;
+        const __m256 fx = _mm256_sub_ps(vpx, _mm256_loadu_ps(pPx + pB));
+        const __m256 fy = _mm256_sub_ps(vpy, _mm256_loadu_ps(pPy + pB));
+        const __m256 fz = _mm256_sub_ps(vpz, _mm256_loadu_ps(pPz + pB));
+        __m256 p2;
+        if constexpr (FmaMode == 2) {
+          p2 = _mm256_fmadd_ps(fz, fz, _mm256_fmadd_ps(fx, fx, _mm256_mul_ps(fy, fy)));
+        } else {
+          p2 = _mm256_fmadd_ps(fz, fz, _mm256_fmadd_ps(fy, fy, _mm256_mul_ps(fx, fx)));
+        }
+        const __m256 dp = _mm256_sqrt_ps(p2);
+        const __m256 del = _mm256_andnot_ps(vSign, _mm256_sub_ps(dg, dp));
+        const __m256i m40 = _mm256_and_si256(mAct, _mm256_castps_si256(_mm256_cmp_ps(del, v40, _CMP_LT_OQ)));
+        const __m256i m20 = _mm256_and_si256(mAct, _mm256_castps_si256(_mm256_cmp_ps(del, v20, _CMP_LT_OQ)));
+        const __m256i m10 = _mm256_and_si256(mAct, _mm256_castps_si256(_mm256_cmp_ps(del, v10, _CMP_LT_OQ)));
+        const __m256i m05 = _mm256_and_si256(mAct, _mm256_castps_si256(_mm256_cmp_ps(del, v05, _CMP_LT_OQ)));
+        const __m256i negH = _mm256_add_epi32(_mm256_add_epi32(m40, m20), _mm256_add_epi32(m10, m05));
+        vQ4A = _mm256_sub_epi32(vQ4A, negH);
+        vCntA = _mm256_sub_epi32(vCntA, mAct);
+        const __m256i curQ4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q4W + pB));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(q4W + pB), _mm256_sub_epi32(curQ4, negH));
+        const __m256i curCnt = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cntW + pB));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(cntW + pB), _mm256_sub_epi32(curCnt, mAct));
+      }
+      __m128i qS = _mm_add_epi32(_mm256_castsi256_si128(vQ4A), _mm256_extracti128_si256(vQ4A, 1));
+      qS = _mm_add_epi32(qS, _mm_shuffle_epi32(qS, _MM_SHUFFLE(1, 0, 3, 2)));
+      qS = _mm_add_epi32(qS, _mm_shuffle_epi32(qS, _MM_SHUFFLE(2, 3, 0, 1)));
+      int q4A = _mm_cvtsi128_si32(qS);
+      __m128i cS = _mm_add_epi32(_mm256_castsi256_si128(vCntA), _mm256_extracti128_si256(vCntA, 1));
+      cS = _mm_add_epi32(cS, _mm_shuffle_epi32(cS, _MM_SHUFFLE(1, 0, 3, 2)));
+      cS = _mm_add_epi32(cS, _mm_shuffle_epi32(cS, _MM_SHUFFLE(2, 3, 0, 1)));
+      int cntA = _mm_cvtsi128_si32(cS);
+
+      for (; pB < eB; ++pB) {
+        if (ta == pTok[pB]) continue;
+        const float ex = tx - pTx[pB], ey = ty - pTy[pB], ez = tz - pTz[pB];
+        float g2;
+        if constexpr (FmaMode == 2) {
+          g2 = std::fma(ez, ez, std::fma(ex, ex, ey * ey));
+        } else {
+          g2 = std::fma(ez, ez, std::fma(ey, ey, ex * ex));
+        }
+        if (g2 < 225.0f) {
+          const float dg = std::sqrt(g2);
+          if (dg < 15.0f) {
+            const float fx = px - pPx[pB], fy = py - pPy[pB], fz = pz - pPz[pB];
+            float p2;
+            if constexpr (FmaMode == 2) {
+              p2 = std::fma(fz, fz, std::fma(fx, fx, fy * fy));
+            } else {
+              p2 = std::fma(fz, fz, std::fma(fy, fy, fx * fx));
+            }
+            const float del = std::fabs(dg - std::sqrt(p2));
+            const int h = (del < 4.0f) + (del < 2.0f) + (del < 1.0f) + (del < 0.5f);
+            q4A += h;
+            ++cntA;
+            q4W[pB] += h;
+            ++cntW[pB];
+          }
+        }
+      }
+      q4W[pA] += q4A;
+      cntW[pA] += cntA;
+    }
+  }
+}
+#endif
+
+static inline void plddtGridWorkerScalar(
+    const PlddtVox* __restrict__ buckets, const PlddtPairTask* __restrict__ tasks, size_t ti0, size_t ti1,
+    const float* __restrict__ pTx, const float* __restrict__ pTy, const float* __restrict__ pTz,
+    const float* __restrict__ pPx, const float* __restrict__ pPy, const float* __restrict__ pPz,
+    const int* __restrict__ pTok, int* __restrict__ q4W, int* __restrict__ cntW) noexcept {
+  for (size_t ti = ti0; ti < ti1; ++ti) {
+    const PlddtVox& bkA = buckets[(size_t)tasks[ti].bA];
+    const PlddtVox& bkB = buckets[(size_t)tasks[ti].bB];
+    const bool self = (tasks[ti].bA == tasks[ti].bB);
+    const int sA = bkA.start, eA = sA + bkA.count;
+    const int sB = bkB.start, eB = sB + bkB.count;
+
+    for (int pA = sA; pA < eA; ++pA) {
+      const float tx = pTx[pA], ty = pTy[pA], tz = pTz[pA];
+      if (!self) {
+        const float dxB = tx < bkB.minX ? bkB.minX - tx : (tx > bkB.maxX ? tx - bkB.maxX : 0.f);
+        const float dyB = ty < bkB.minY ? bkB.minY - ty : (ty > bkB.maxY ? ty - bkB.maxY : 0.f);
+        const float dzB = tz < bkB.minZ ? bkB.minZ - tz : (tz > bkB.maxZ ? tz - bkB.maxZ : 0.f);
+        if (dxB * dxB + dyB * dyB + dzB * dzB > 225.5f) continue;
+      }
+      const int ta = pTok[pA];
+      const float px = pPx[pA], py = pPy[pA], pz = pPz[pA];
+      int q4A = 0, cntA = 0;
+
+      for (int pB = self ? (pA + 1) : sB; pB < eB; ++pB) {
+        if (ta == pTok[pB]) continue;
+        const float ex = tx - pTx[pB], ey = ty - pTy[pB], ez = tz - pTz[pB];
+        const float g2 = distSq3F(ex, ey, ez);
+        if (g2 < 225.0f) {
+          const float dg = std::sqrt(g2);
+          if (dg < 15.0f) {
+            const float fx = px - pPx[pB], fy = py - pPy[pB], fz = pz - pPz[pB];
+            const float p2 = distSq3F(fx, fy, fz);
+            const float del = std::fabs(dg - std::sqrt(p2));
+            const int h = (del < 4.0f) + (del < 2.0f) + (del < 1.0f) + (del < 0.5f);
+            q4A += h;
+            ++cntA;
+            q4W[pB] += h;
+            ++cntW[pB];
+          }
+        }
+      }
+      q4W[pA] += q4A;
+      cntW[pA] += cntA;
+    }
+  }
+}
+
+static inline void dispatchPlddtGridWorker(
+    int simdMode, int fmaMode,
+    const PlddtVox* __restrict__ buckets, const PlddtPairTask* __restrict__ tasks, size_t ti0, size_t ti1,
+    const float* __restrict__ pTx, const float* __restrict__ pTy, const float* __restrict__ pTz,
+    const float* __restrict__ pPx, const float* __restrict__ pPy, const float* __restrict__ pPz,
+    const int* __restrict__ pTok, int* __restrict__ q4W, int* __restrict__ cntW) noexcept {
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64)) && (RF3_X86_RUNTIME_AVX512 || defined(__AVX512F__))
+  if (simdMode == 2) {
+    if (fmaMode == 2) {
+      plddtGridWorkerAvx512<2>(buckets, tasks, ti0, ti1, pTx, pTy, pTz, pPx, pPy, pPz, pTok, q4W, cntW);
+    } else if (fmaMode == 1) {
+      plddtGridWorkerAvx512<1>(buckets, tasks, ti0, ti1, pTx, pTy, pTz, pPx, pPy, pPz, pTok, q4W, cntW);
+    } else {
+      plddtGridWorkerAvx512<0>(buckets, tasks, ti0, ti1, pTx, pTy, pTz, pPx, pPy, pPz, pTok, q4W, cntW);
+    }
+    return;
+  }
+#endif
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64)) && (RF3_X86_RUNTIME_AVX2 || defined(__AVX2__))
+  if (simdMode == 1) {
+    if (fmaMode == 0) {
+      plddtGridWorkerAvx2NoFma(buckets, tasks, ti0, ti1, pTx, pTy, pTz, pPx, pPy, pPz, pTok, q4W, cntW);
+      return;
+    }
+#if RF3_X86_RUNTIME_AVX2 || (defined(__AVX2__) && defined(__FMA__))
+    if (hwSimdHasFma()) {
+      if (fmaMode == 2) {
+        plddtGridWorkerAvx2Fma<2>(buckets, tasks, ti0, ti1, pTx, pTy, pTz, pPx, pPy, pPz, pTok, q4W, cntW);
+      } else {
+        plddtGridWorkerAvx2Fma<1>(buckets, tasks, ti0, ti1, pTx, pTy, pTz, pPx, pPy, pPz, pTok, q4W, cntW);
+      }
+      return;
+    }
+#endif
+  }
+#endif
+  (void)simdMode;
+  (void)fmaMode;
+  plddtGridWorkerScalar(buckets, tasks, ti0, ti1, pTx, pTy, pTz, pPx, pPy, pPz, pTok, q4W, cntW);
+}
+#endif  // !RF3_PLDDT_HOST_DECL_ONLY
+
 static inline int hwSimdExpMode() noexcept {
 #if RF3_ZIV_EXP_OK && !defined(__CUDACC__)
 #if defined(__AVX512F__)
@@ -556,8 +1226,9 @@ static inline int hwSimdExpMode() noexcept {
 }
 
 // 0-ULP bit-identical crossEntropy using Ziv-guarded SIMD exp(double) and branchless auto-vectorized grad updates.
+// Internal linkage avoids mixed nvcc/host-C++ ODR conflicts when __CUDACC__ and host TUs both instantiate <R, 0>.
 template <class R, int K_FIXED = 0>
-inline double crossEntropyFast(const R* __restrict__ lg, int K_arg, int bin, double scale, double* __restrict__ g) {
+static inline double crossEntropyFast(const R* __restrict__ lg, int K_arg, int bin, double scale, double* __restrict__ g) {
   const int K = K_FIXED > 0 ? K_FIXED : K_arg;
   if (K <= 0 || bin < 0 || bin >= K) return 0;
   if (K == 2) {
@@ -1303,8 +1974,14 @@ inline Frames frames(const of3::Layout& L, const int* names, const std::vector<s
 
 // pLDDT: logits [atoms * 50] (by headRow); per atom l, its lDDT over the resolved atoms m of other tokens within 15 A
 // in the truth (every type: no 30 A case), thresholds 0.5 / 1 / 2 / 4 as hard steps; over the resolved atoms
-template <class R> inline double plddtLoss(const of3::Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
-                                           const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
+#if RF3_PLDDT_HOST_DECL_ONLY
+// Single host-C++ definitions for float and double live in grad/rf3loss_host.cpp.
+template <class R>
+double plddtLoss(const of3::Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
+                 const std::vector<double>& gm, const R* logits, int K, double scale, double* g);
+#else
+template <class R> RF3_PLDDT_API double plddtLoss(const of3::Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
+                                                  const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
   if (K <= 0) return 0.0;
   const size_t A = std::min({L.atoms(), L.exists.size(), gm.size(), x.size() / 3, xt.size() / 3});
   std::vector<size_t> live;
@@ -1368,16 +2045,11 @@ template <class R> inline double plddtLoss(const of3::Layout& L, const std::vect
   }
 
   constexpr double INV_CELL = 16.0 / 241.0;  // CELL = 15.0625 A > 15.0 A
-  struct Vox {
-    int64_t cx, cy, cz;
-    int start, count;
-    float minX, maxX, minY, maxY, minZ, maxZ;
-  };
   size_t hcap = 64;
   while (hcap < M * 2u + 16u) hcap <<= 1;
   const size_t hmask = hcap - 1;
   std::vector<uint32_t> htab(hcap, 0u);
-  std::vector<Vox> buckets;
+  std::vector<detail::PlddtVox> buckets;
   buckets.reserve(M / 4 + 16);
   std::vector<int> atomBid(M, -1);
 
@@ -1412,10 +2084,11 @@ template <class R> inline double plddtLoss(const of3::Layout& L, const std::vect
   int totalFin = 0;
   for (auto& bk : buckets) { bk.start = totalFin; totalFin += bk.count; bk.count = 0; }
 
-  // Permute finite truth atoms into contiguous SoA arrays in CSR cell order for unit-stride SIMD loads.
-  std::vector<float> cTx((size_t)totalFin), cTy((size_t)totalFin), cTz((size_t)totalFin);
-  std::vector<float> cPx((size_t)totalFin), cPy((size_t)totalFin), cPz((size_t)totalFin);
-  std::vector<int> cTok((size_t)totalFin);
+  // Permute finite truth atoms into contiguous SoA arrays in CSR cell order (+16 zeroed tail for masked AVX-512 loads).
+  const size_t padFin = (size_t)totalFin + 16u;
+  std::vector<float> cTx(padFin, 0.0f), cTy(padFin, 0.0f), cTz(padFin, 0.0f);
+  std::vector<float> cPx(padFin, 0.0f), cPy(padFin, 0.0f), cPz(padFin, 0.0f);
+  std::vector<int> cTok(padFin, 0);
   std::vector<uint32_t> cIdx((size_t)totalFin);
   for (size_t b = 0; b < M; ++b) {
     const int bid = atomBid[b];
@@ -1435,8 +2108,7 @@ template <class R> inline double plddtLoss(const of3::Layout& L, const std::vect
       {1, -1, -1}, {1, -1, 0}, {1, -1, 1}, {1, 0, -1}, {1, 0, 0}, {1, 0, 1}, {1, 1, -1}, {1, 1, 0}, {1, 1, 1}
   };
   const size_t nB = buckets.size();
-  struct PairTask { int bA, bB; uint64_t cost; };
-  std::vector<PairTask> tasks;
+  std::vector<detail::PlddtPairTask> tasks;
   tasks.reserve(nB * 8);
   for (size_t bid = 0; bid < nB; ++bid) {
     const auto& bkA = buckets[bid];
@@ -1463,14 +2135,25 @@ template <class R> inline double plddtLoss(const of3::Layout& L, const std::vect
     }
   }
 
+  const int gridSimd = detail::plddtGridActiveMode();
   std::vector<int> q4Atom(M, 0), cntAtom(M, 0);
   if (!tasks.empty()) {
+    const int fmaMode = detail::distSq3FFmaMode();
+
     uint64_t totalCost = 0;
     for (const auto& t : tasks) totalCost += t.cost;
     const size_t hw = (size_t)std::max(1u, std::thread::hardware_concurrency());
-    const int W = totalCost < 20000 ? 1 : (int)std::min<size_t>(of3::LOSS_THREADS, std::min(hw, tasks.size()));
-    std::vector<int> q4All((size_t)W * (size_t)totalFin, 0);
-    std::vector<int> cntAll((size_t)W * (size_t)totalFin, 0);
+    int W = 1;
+    if (gridSimd == 0) {
+      // Preserve the baseline scalar worker-count rule when running scalar (including single-file nvcc builds).
+      W = totalCost < 20000ull ? 1 : (int)std::min<size_t>(of3::LOSS_THREADS, std::min(hw, tasks.size()));
+    } else {
+      const uint64_t costPerThread = (gridSimd == 2) ? 1500000ull : 800000ull;
+      const size_t wantW = (totalCost < costPerThread) ? 1u : (size_t)((totalCost + costPerThread - 1u) / costPerThread);
+      W = (int)std::min<size_t>(of3::LOSS_THREADS, std::min(hw, std::min(tasks.size(), wantW)));
+    }
+    std::vector<int> q4All((size_t)W * padFin, 0);
+    std::vector<int> cntAll((size_t)W * padFin, 0);
 
     std::vector<size_t> tSplit((size_t)W + 1, 0);
     {
@@ -1484,6 +2167,8 @@ template <class R> inline double plddtLoss(const of3::Layout& L, const std::vect
       tSplit[(size_t)W] = tasks.size();
     }
 
+    const detail::PlddtVox* __restrict__ pBuckets = buckets.data();
+    const detail::PlddtPairTask* __restrict__ pTasks = tasks.data();
     const float* __restrict__ pTx = cTx.data();
     const float* __restrict__ pTy = cTy.data();
     const float* __restrict__ pTz = cTz.data();
@@ -1491,100 +2176,33 @@ template <class R> inline double plddtLoss(const of3::Layout& L, const std::vect
     const float* __restrict__ pPy = cPy.data();
     const float* __restrict__ pPz = cPz.data();
     const int* __restrict__ pTok = cTok.data();
-#if defined(__AVX512F__) && !defined(__CUDACC__)
-    constexpr int W_CHUNK = 16;
-#else
-    constexpr int W_CHUNK = 8;
-#endif
+    const int callerRound = (W > 1) ? std::fegetround() : FE_TONEAREST;
 
     of3::runLossParts(W, [&](int w) {
-      int* __restrict__ q4W = q4All.data() + (size_t)w * (size_t)totalFin;
-      int* __restrict__ cntW = cntAll.data() + (size_t)w * (size_t)totalFin;
-
-      for (size_t ti = tSplit[(size_t)w]; ti < tSplit[(size_t)w + 1]; ++ti) {
-        const auto& bkA = buckets[(size_t)tasks[ti].bA];
-        const auto& bkB = buckets[(size_t)tasks[ti].bB];
-        const bool self = (tasks[ti].bA == tasks[ti].bB);
-        const int sA = bkA.start, eA = sA + bkA.count;
-        const int sB = bkB.start, eB = sB + bkB.count;
-
-        for (int pA = sA; pA < eA; ++pA) {
-          const float tx = pTx[pA], ty = pTy[pA], tz = pTz[pA];
-          if (!self) {
-            const float dxB = tx < bkB.minX ? bkB.minX - tx : (tx > bkB.maxX ? tx - bkB.maxX : 0.f);
-            const float dyB = ty < bkB.minY ? bkB.minY - ty : (ty > bkB.maxY ? ty - bkB.maxY : 0.f);
-            const float dzB = tz < bkB.minZ ? bkB.minZ - tz : (tz > bkB.maxZ ? tz - bkB.maxZ : 0.f);
-            if (dxB * dxB + dyB * dyB + dzB * dzB > 225.5f) continue;
-          }
-          const int ta = pTok[pA];
-          const float px = pPx[pA], py = pPy[pA], pz = pPz[pA];
-          int q4A = 0, cntA = 0;
-
-          int pB = self ? (pA + 1) : sB;
-          for (; pB + W_CHUNK - 1 < eB; pB += W_CHUNK) {
-            float g2[W_CHUNK];
-            int m[W_CHUNK];
-            int any = 0;
-            // Coarse filter d2 < 225.0f is exact superset of sqrtf(d2) < 15.0f under all IEEE-754 rounding modes
-            // (225.0f is an exact square); refine with dg < 15.0f after sqrtf(d2) to handle FE_UPWARD at prev(225.0f).
-            for (int u = 0; u < W_CHUNK; ++u) {
-              const float ex = tx - pTx[pB + u], ey = ty - pTy[pB + u], ez = tz - pTz[pB + u];
-              const float d2 = ex * ex + ey * ey + ez * ez;
-              g2[u] = d2;
-              const int ok = (pTok[pB + u] != ta) & (d2 < 225.0f);
-              m[u] = ok;
-              any |= ok;
-            }
-            if (!any) continue;
-            int hArr[W_CHUNK];
-            for (int u = 0; u < W_CHUNK; ++u) {
-              const float dg = std::sqrt(g2[u]);
-              const int ok = m[u] & (dg < 15.0f);
-              m[u] = ok;
-              const float fx = px - pPx[pB + u], fy = py - pPy[pB + u], fz = pz - pPz[pB + u];
-              const float p2 = fx * fx + fy * fy + fz * fz;
-              const float del = std::fabs(dg - std::sqrt(p2));
-              const int h = (del < 4.0f) + (del < 2.0f) + (del < 1.0f) + (del < 0.5f);
-              hArr[u] = ok ? h : 0;
-            }
-            for (int u = 0; u < W_CHUNK; ++u) {
-              q4A += hArr[u];
-              cntA += m[u];
-              q4W[pB + u] += hArr[u];
-              cntW[pB + u] += m[u];
-            }
-          }
-          for (; pB < eB; ++pB) {
-            if (ta == pTok[pB]) continue;
-            const float ex = tx - pTx[pB], ey = ty - pTy[pB], ez = tz - pTz[pB];
-            const float g2 = ex * ex + ey * ey + ez * ez;
-            if (g2 < 225.0f) {
-              const float dg = std::sqrt(g2);
-              if (dg < 15.0f) {
-                const float fx = px - pPx[pB], fy = py - pPy[pB], fz = pz - pPz[pB];
-                const float p2 = fx * fx + fy * fy + fz * fz;
-                const float del = std::fabs(dg - std::sqrt(p2));
-                const int h = (del < 4.0f) + (del < 2.0f) + (del < 1.0f) + (del < 0.5f);
-                q4A += h; ++cntA;
-                q4W[pB] += h; ++cntW[pB];
-              }
-            }
-          }
-          q4W[pA] += q4A;
-          cntW[pA] += cntA;
-        }
-      }
+      if (W > 1 && callerRound != FE_TONEAREST) std::fesetround(callerRound);
+      int* __restrict__ q4W = q4All.data() + (size_t)w * padFin;
+      int* __restrict__ cntW = cntAll.data() + (size_t)w * padFin;
+      detail::dispatchPlddtGridWorker(gridSimd, fmaMode, pBuckets, pTasks, tSplit[(size_t)w], tSplit[(size_t)w + 1],
+                                      pTx, pTy, pTz, pPx, pPy, pPz, pTok, q4W, cntW);
     });
 
-    for (int p = 0; p < totalFin; ++p) {
-      int qSum = 0, cSum = 0;
-      for (int w = 0; w < W; ++w) {
-        qSum += q4All[(size_t)w * (size_t)totalFin + (size_t)p];
-        cSum += cntAll[(size_t)w * (size_t)totalFin + (size_t)p];
+    if (W == 1) {
+      for (int p = 0; p < totalFin; ++p) {
+        const uint32_t a = cIdx[(size_t)p];
+        q4Atom[a] = q4All[(size_t)p];
+        cntAtom[a] = cntAll[(size_t)p];
       }
-      const uint32_t a = cIdx[(size_t)p];
-      q4Atom[a] = qSum;
-      cntAtom[a] = cSum;
+    } else {
+      for (int p = 0; p < totalFin; ++p) {
+        int qSum = 0, cSum = 0;
+        for (int w = 0; w < W; ++w) {
+          qSum += q4All[(size_t)w * padFin + (size_t)p];
+          cSum += cntAll[(size_t)w * padFin + (size_t)p];
+        }
+        const uint32_t a = cIdx[(size_t)p];
+        q4Atom[a] = qSum;
+        cntAtom[a] = cSum;
+      }
     }
   }
 
@@ -1600,7 +2218,8 @@ template <class R> inline double plddtLoss(const of3::Layout& L, const std::vect
     }
     return part;
   };
-  if (M < 1024) {
+  // Preserve the baseline M < 1024 serial-tail cutoff on the scalar path; SIMD paths amortize wider chunks.
+  if (M < (gridSimd == 0 ? size_t(1024) : size_t(16384))) {
     // Preserve exact rowsInParallel(M, ...) chunk reduction order on 1 thread to avoid a second thread spawn.
     const int T = (int)std::min<size_t>(of3::LOSS_THREADS, std::max<size_t>(M, 1));
     double sum = 0;
@@ -1609,6 +2228,7 @@ template <class R> inline double plddtLoss(const of3::Layout& L, const std::vect
   }
   return of3::rowsInParallel(M, evalChunk) / den;
 }
+#endif  // RF3_PLDDT_HOST_DECL_ONLY
 
 // experimentally resolved: logits [atoms * 2] over every real atom
 template <class R> inline double resolvedLoss(const of3::Layout& L, const std::vector<double>& gm, const R* logits, double scale, double* g) {
@@ -1875,3 +2495,6 @@ template <class R> inline double paeLoss(const Frames& F, int n, const std::vect
 }
 
 }  // namespace rf3
+
+#undef RF3_PLDDT_HOST_DECL_ONLY
+#undef RF3_PLDDT_API
