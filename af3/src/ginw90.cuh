@@ -26,6 +26,18 @@
 #ifndef LF_GINW90_KEEP_F16_NOHACC
 #define LF_GINW90_KEEP_F16_NOHACC 0 // 1 for standalone af3/test_ginw90pp.cu; af3 sends !hacc to launchF16TurnTU/RS128
 #endif
+#ifndef LF_P2_GIN256_HACC
+#define LF_P2_GIN256_HACC 0        // Protenix-2 16-bit C=256 RS-WGMMA FP16-accum + pvOvf + Q16_BYTES_256 (ginw90pp.cuh)
+#endif
+#if LF_P2_GIN256_HACC != 0 && LF_P2_GIN256_HACC != 1
+#error "LF_P2_GIN256_HACC must be 0 or 1"
+#endif
+#ifndef LF_P2_GIN256_QBYTES
+#define LF_P2_GIN256_QBYTES 1      // 1: 1-byte E4M3 Q/G when LF_P2_GIN256_HACC=1; 0: HACC-only ablation
+#endif
+#if LF_P2_GIN256_QBYTES != 0 && LF_P2_GIN256_QBYTES != 1
+#error "LF_P2_GIN256_QBYTES must be 0 or 1"
+#endif
 #ifndef LF_GOUT16_GIN_WIDE
 #define LF_GOUT16_GIN_WIDE 0       // 16-bit Row-Out -> Col-In ginw90F16RS128K bridge (C=320/384, credit Allen Goodman 0x00b1)
 #endif
@@ -209,6 +221,9 @@ struct Params {
 #if LF_GINW90_COL_WRES && LF_GOUTW_LN90
   CUtensorMap rowX64;
   const uint8_t* colWres = nullptr;
+#endif
+#if LF_P2_GIN256_HACC
+  unsigned* pvOvf = nullptr;
 #endif
 };
 #if LF_TOUTW90_GIN8 && LF_GINW90_W40K
@@ -2527,11 +2542,29 @@ inline int mode16() {
 #if LF_GINW90_BIAS_RES
 inline LF_TLS bool BIAS_RES_MODEL = false;
 #endif
+#if LF_P2_GIN256_HACC
+inline LF_TLS bool P2_HACC256_MODEL = false;
+inline bool p2Hacc256Ok(int C, int NQ, int heads) {
+#if defined(LF_AF3_MAIN_TU)
+  return C == 256 && NQ == 4 * C && heads == 8 && !fp8TriHopper() && mode16() == 2 &&
+         P2_HACC256_MODEL && approxAllowed(2) && lfmath::allowApprox() &&
+         fl90::trunkHacc16() && (fl90::pvOvfSlot() != nullptr || !capturingNow());
+#else
+  (void)C; (void)NQ; (void)heads;
+  return false;
+#endif
+}
+#endif
 inline bool use(int C, int NQ, size_t rows, int heads) {
   const bool on8 = fp8TriHopper();        // (asked each call: Chai-1's confidence head is in 16-bit under --fp8, and run() takes no 16-bit C = 256)
   const int m16 = mode16();
   const bool ok8 = on8 && (C == 256 || C == 320 || C == 384 || C == 448 || C == 512);
+#if LF_P2_GIN256_HACC
+  const bool ok16 = (!on8 && m16 == 2 && (C == 320 || C == 384 || C == 448 || C == 512)) ||
+                    p2Hacc256Ok(C, NQ, heads);
+#else
   const bool ok16 = !on8 && m16 == 2 && (C == 320 || C == 384 || C == 448 || C == 512);
+#endif
   return (ok8 || ok16) && PAIR16 && (NQ == 4 * C || (LF_BILINEAR_QK_D16 && !on8 && m16 >= 2 && (C == 320 || C == 384) && NQ == 3 * C)) &&
          rows >= (size_t)h90Min() * h90Min() && heads > 0 && heads <= MAX_HEADS && !(rows >> 32);
 }
@@ -2595,7 +2628,13 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
 #endif
     flushTout16();
   };
+#if LF_P2_GIN256_HACC
+  if ((C != 320 && C != 384 && C != 448 && C != 512 && !(C == 256 && (fp8TriHopper() || p2Hacc256Ok(C, NQ, heads)))) ||
+      (NQ != 4 * C && !(LF_BILINEAR_QK_D16 && !fp8TriHopper() && mode16() >= 2 && (C == 320 || C == 384) && NQ == 3 * C)) ||
+      heads <= 0 || heads > MAX_HEADS || ((q0 + rows) >> 32)) { flushTout(); return false; }
+#else
   if ((C != 320 && C != 384 && C != 448 && C != 512 && !(C == 256 && fp8TriHopper())) || (NQ != 4 * C && !(LF_BILINEAR_QK_D16 && !fp8TriHopper() && mode16() >= 2 && (C == 320 || C == 384) && NQ == 3 * C)) || heads <= 0 || heads > MAX_HEADS || ((q0 + rows) >> 32)) { flushTout(); return false; }
+#endif
   const size_t wRows = whi < rows ? whi : rows;
   if (vs != 1.f && (fp8TriHopper() ? !(qScaleLog2e > 0.f) : mode16() < 2)) { fprintf(stderr, "ginw90: scaled V asked of a writer without it\n"); lfExit(1); }
   if (!fp8TriHopper()) {
@@ -2725,6 +2764,16 @@ inline bool run(const float* pair, const float* lnScale, const float* lnOffset, 
         p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)nqPack, 1},
                             {(uint64_t)C * 2, (uint64_t)nqPack * C * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
         CK(launchF16RS128TU_QK16(C, hacc, tri90::smCount(), p, STREAM));
+        return true;
+      }
+#endif
+#if LF_P2_GIN256_HACC && defined(LF_AF3_MAIN_TU)
+      if (C == 256) {
+        p.pvOvf = tr90::wideHaccFlag();
+        if (!hacc || !p.pvOvf) { flushTout(); return false; }
+        p.tm_w = tc5a::map3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, w16, {(uint64_t)C, (uint64_t)NQ, 1},
+                            {(uint64_t)C * 2, (uint64_t)NQ * C * 2}, {64, 128, 1}, CU_TENSOR_MAP_SWIZZLE_128B);
+        CK(launchF16RS128TU(C, true, tri90::smCount(), p, STREAM));
         return true;
       }
 #endif
