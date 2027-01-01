@@ -1360,7 +1360,7 @@ inline int ofoldMainImpl(int argc, char** argv) {
       OFOLD_W6_ATTN = w6Attn0;
       OFOLD_TRUNK_ONLY_I8 = trunkI80;
 #endif
-      job.recyclesGiven = job.samplesGiven = job.stepsGiven = false;
+      // Keep explicit server counts. Job flags override them and presets fill only unset fields.
       bool jobSeed = false, jd = false, ja = false;
       for (auto& f : flags) {
 #if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
