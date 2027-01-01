@@ -44,14 +44,34 @@ def fold(exe, bundle, inputs, dest, flags, trace):
     return files
 
 
+EXPECTED_DISPATCH = {
+    "off": set(),
+    "triangle": {0, 1},
+    "graph": {0, 1},
+    "both": {0, 1, 2, 3},
+    "tail": {0, 1, 2, 3},
+}
+
+
 def check_dispatch(path, mode):
+    if mode not in EXPECTED_DISPATCH:
+        raise ValueError(f"unknown dispatch mode {mode!r}; expected one of {sorted(EXPECTED_DISPATCH)}")
     with path.open() as f:
-        next(f)
-        rows = list(csv.DictReader(f, delimiter="\t"))
+        if next(f, None) is None:
+            raise RuntimeError(f"empty trace file: {path}")
+        reader = csv.DictReader(f, delimiter="\t")
+        fields = reader.fieldnames or []
+        required = {"kernel"} | ({"graph"} if mode == "graph" else set())
+        missing = sorted(required - set(fields))
+        if missing:
+            raise RuntimeError(f"trace {path} missing required columns: {missing}")
+        rows = list(reader)
+    for idx, r in enumerate(rows, start=1):
+        if r.get("kernel") is None or (mode == "graph" and r.get("graph") is None):
+            raise RuntimeError(f"truncated trace row {idx} in {path}")
     proj = [r for r in rows if "ddeproj89::project" in r["kernel"]]
     seen = {int(m[1]) for r in proj if (m := re.search(r"Kind\)(\d+)", r["kernel"]))}
-    expected = {"off": set(), "triangle": {0, 1}, "graph": {0, 1},
-                "both": {0, 1, 2, 3}, "tail": {0, 1, 2, 3}}[mode]
+    expected = EXPECTED_DISPATCH[mode]
     if seen != expected or (mode == "off" and proj):
         raise RuntimeError(f"expected {expected}, got {seen}, {len(proj)} projection launches")
     if mode == "graph" and not any(r["graph"] != "0" for r in proj):
@@ -59,10 +79,22 @@ def check_dispatch(path, mode):
     return rows
 
 
+def _parse_grid_x(row):
+    raw = row.get("grid_x")
+    if raw is None:
+        raise RuntimeError("missing grid_x column in trace row")
+    try:
+        return int(raw)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"invalid grid_x value {raw!r}") from exc
+
+
 def check_tail(rows, parent):
     # 1,030 tokens, 256-row cap. The fourth chunk borrows 16 rows for the
     # fifth, so both orientations must leave 22 x 1030 pairs to LN and GEMM.
-    stop = next(i for i, r in enumerate(rows) if r["kernel"] == "contactBinsK")
+    stop = next((i for i, r in enumerate(rows) if r.get("kernel") == "contactBinsK"), None)
+    if stop is None:
+        raise RuntimeError("missing contactBinsK marker in trace")
     rows = rows[:stop]
     chunks = [256, 256, 256, 240]
     signatures = []
@@ -70,25 +102,36 @@ def check_tail(rows, parent):
         count = 0
         panels = []
         for i, r in enumerate(rows):
-            key = r["kernel"]
+            key = r.get("kernel")
+            if key is None:
+                raise RuntimeError("missing kernel column in trace row")
             if f"ddeproj89::Kind){kind}>" in key:
-                panels.append(int(r["grid_x"]))
-            if name + "<__nv_bfloat16, __half, 384>" not in key or int(r["grid_x"]) != (22 * 1030 + 7) // 8:
+                panels.append(_parse_grid_x(r))
+            if name + "<__nv_bfloat16, __half, 384>" not in key or _parse_grid_x(r) != (22 * 1030 + 7) // 8:
                 continue
             if not parent and panels != [(n * 1030 + 127) // 128 for n in chunks]:
                 raise RuntimeError(f"unexpected projected chunks for {name} {panels}")
             panels = []
-            gemm = next(k for k in rows[i + 1:] if k["stream"] == r["stream"])
-            if "gemm" not in gemm["kernel"].lower():
+            stream = r.get("stream")
+            if stream is None:
+                raise RuntimeError(f"missing stream column for {name}")
+            gemm = next((k for k in rows[i + 1:] if k.get("stream") == stream), None)
+            if gemm is None:
+                raise RuntimeError(f"missing subsequent kernel on stream {stream!r} after {name}")
+            gemm_kernel = gemm.get("kernel")
+            if gemm_kernel is None or "gemm" not in gemm_kernel.lower():
                 raise RuntimeError(f"missing fallback GEMM for {name}")
-            signatures.append((name, gemm["kernel"], gemm["grid_x"], gemm["grid_y"], gemm["grid_z"]))
+            for col in ("grid_x", "grid_y", "grid_z"):
+                if gemm.get(col) is None:
+                    raise RuntimeError(f"missing {col} column on fallback GEMM for {name}")
+            signatures.append((name, gemm_kernel, gemm["grid_x"], gemm["grid_y"], gemm["grid_z"]))
             count += 1
         if count != 104 or panels:
             raise RuntimeError(f"expected 52 layers x two passes for {name}, got {count}")
     return signatures
 
 
-def main():
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     for key in ("parent", "candidate", "bundle"):
         p.add_argument("--" + key, type=Path, required=True)
@@ -96,7 +139,17 @@ def main():
                    help="Expected dispatch off, triangle, graph, both or tail (1030 tokens) and pre-featurised input")
     p.add_argument("--full", action="store_true", help="Also compare a full default batch and repeat its first job")
     p.add_argument("--memory", help="Set the same --memory cap on both executables")
-    args = p.parse_args()
+    args = p.parse_args(argv)
+    cases = []
+    for case in args.case:
+        if "=" not in case:
+            p.error(f"invalid --case {case!r}: expected MODE=DIR")
+        mode, name = case.split("=", 1)
+        if mode not in EXPECTED_DISPATCH:
+            p.error(f"invalid --case mode {mode!r}: expected one of {', '.join(sorted(EXPECTED_DISPATCH))}")
+        if not name:
+            p.error(f"invalid --case {case!r}: missing input directory")
+        cases.append((mode, Path(name).resolve()))
     common = ["--fp8"] + ([f"--memory={args.memory}"] if args.memory else [])
     short = [*common, "--recycles=1", "--steps=2", "--samples=1"]
 
@@ -116,9 +169,8 @@ def main():
             print(f"{mode or 'full batch'} {inputs} matched {len(left)} files")
 
     inputs = []
-    for case in args.case:
-        mode, name = case.split("=", 1)
-        inputs.append(Path(name).resolve())
+    for mode, path in cases:
+        inputs.append(path)
         compare(inputs[-1:], short, mode)
     if args.full:
         compare(inputs + inputs[:1], [*common, "--defaults"])
