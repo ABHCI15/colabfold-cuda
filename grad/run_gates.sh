@@ -91,9 +91,10 @@ build grad/test-af2model-f64 -O2 -DGRAD_F64 grad/test_af2model.cu
 build grad/train-af2-smoke -O2 grad/train_af2_smoke.cu
 build grad/train-of3 -O2 --default-stream per-thread grad/train_of3.cu -lnccl
 build grad/train-of3-gemm80 -O2 -ULF_GRAD_GEMM80 -DLF_GRAD_GEMM80=1 --default-stream per-thread grad/train_of3.cu -lnccl
-# Build the CPU linear passes as C++. nvcc's CUDA frontend deliberately
-# sees no x86 intrinsics. One-file commands still use the scalar path.
+# Build the CPU linear passes and Boltz-2 diffusion loss as C++. nvcc's CUDA
+# frontend deliberately sees no x86 intrinsics. One-file commands still use the scalar path.
 bfactor_host=(-DLF_GRAD_B2_BFACTOR_HOST=1 grad/boltz2_bfactor_host.cpp)
+b2diff_host=(-DLF_GRAD_B2_DIFF_HOST=1 grad/boltz2loss_host.cpp)
 # LF_GRAD_CROP_HOST=1 links the same host crop code in drivers and replay.
 # Mol-1 includes the Protenix recipe. Other gates keep the default build.
 b2crop_host=()
@@ -102,16 +103,16 @@ if [[ ${LF_GRAD_CROP_HOST:-0} == 1 ]]; then
   b2crop_host=(-DLF_GRAD_B2_CROP_HOST=1 grad/boltz2crop_host.cpp)
   pxcrop_host=(-DLF_GRAD_PX_CROP_HOST=1 grad/protenixcrop_host.cpp)
 fi
-build grad/train-boltz2 -O2 --default-stream per-thread grad/train_boltz2.cu "${bfactor_host[@]}" ${b2crop_host[@]+"${b2crop_host[@]}"} -lnccl
+build grad/train-boltz2 -O2 --default-stream per-thread grad/train_boltz2.cu "${bfactor_host[@]}" "${b2diff_host[@]}" ${b2crop_host[@]+"${b2crop_host[@]}"} -lnccl
 build grad/train-protenix -O2 --default-stream per-thread grad/train_protenix.cu ${pxcrop_host[@]+"${pxcrop_host[@]}"} -lnccl
 build grad/train-mol1 -O2 --default-stream per-thread grad/train_mol1.cu ${pxcrop_host[@]+"${pxcrop_host[@]}"} -lnccl
 build grad/train-rf3 -O2 --default-stream per-thread grad/train_rf3.cu -lnccl
 build grad/train-rf3-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_rf3.cu -lnccl
 build grad/train-of3-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_of3.cu -lnccl
-build grad/train-boltz2-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_boltz2.cu "${bfactor_host[@]}" ${b2crop_host[@]+"${b2crop_host[@]}"} -lnccl
+build grad/train-boltz2-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_boltz2.cu "${bfactor_host[@]}" "${b2diff_host[@]}" ${b2crop_host[@]+"${b2crop_host[@]}"} -lnccl
 build grad/train-protenix-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/train_protenix.cu ${pxcrop_host[@]+"${pxcrop_host[@]}"} -lnccl
 build grad/test-of3loss -O2 grad/test_of3loss.cu
-build grad/test-boltz2loss -O2 grad/test_boltz2loss.cu
+build grad/test-boltz2loss -O2 grad/test_boltz2loss.cu "${b2diff_host[@]}"
 build grad/test-boltz2sym -O2 grad/test_boltz2sym.cu
 build grad/test-boltz2crop -O2 grad/test_boltz2crop.cu ${b2crop_host[@]+"${b2crop_host[@]}"}
 build grad/test-boltz2contact -O2 grad/test_boltz2contact.cu
