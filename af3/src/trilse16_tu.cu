@@ -167,6 +167,9 @@ __global__ void __launch_bounds__(256, 4) prepBiasLse16K(
     half* __restrict__ bCent,
     float cBlse, float cBmean, float cBstd, float cBmax, float cLogk, float cBias, float invCTau,
 #endif
+#if LF_TRICENT16_CAP
+    float wLse2, float wQmax, float wKmax,
+#endif
     int n, int heads, int nk,
     float wLse, float wMean, float wStd) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
@@ -180,11 +183,25 @@ __global__ void __launch_bounds__(256, 4) prepBiasLse16K(
   // Treat NaN and +Inf as non-finite poison (while -Inf is a valid attention mask value).
   const bool bad = ok && (isnan(v) || (isinf(v) && v > 0.f));
   const bool fin = ok && isfinite(v);
+#if LF_TRICENT16_CAP
+  const float vc = fin ? fminf(fmaxf(v, -60.f), 60.f) : 0.f;
+#else
+  const float vc = fin ? v : 0.f;
+#endif
 
   float mx = v;
-  float bs = fin ? v : 0.f;
-  float bq = fin ? (v * v) : 0.f;
+  float bs = vc;
+  float bq = vc * vc;
   int bc = fin ? 1 : 0;
+#if LF_TRICENT16_CAP
+  float rSum = vc;
+#pragma unroll
+  for (int off = 8; off > 0; off >>= 1) rSum += __shfl_xor_sync(0xffffffffu, rSum, off);
+  __shared__ float sRowSum[16];
+  __shared__ float sColSum[16];
+  if (kc == 0) sRowSum[qr] = rSum;
+  if (tid < 16) sColSum[tid] = 0.f;
+#endif
 #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
     mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off));
@@ -202,6 +219,9 @@ __global__ void __launch_bounds__(256, 4) prepBiasLse16K(
   __shared__ int sBad;
   if (tid == 0) sBad = 0;
   __syncthreads();
+#if LF_TRICENT16_CAP
+  if (fin) atomicAdd(&sColSum[kc], vc);
+#endif
   if ((tid & 31) == 0) {
     const int w = tid >> 5;
     sMax[w] = mx;
@@ -242,11 +262,25 @@ __global__ void __launch_bounds__(256, 4) prepBiasLse16K(
       const float bMean = (tBc > 0) ? (tBs / fcnt) : -1e9f;
       const float bVar = (tBc > 0) ? fmaxf(tBq / fcnt - bMean * bMean, 0.f) : 0.f;
       const float bStd = sqrtf(bVar);
+#if LF_TRICENT16_CAP
+      if (sum > 0.f) {
+        const float lse2Val = bMax + 2.f * log2f(sum / cnt);
+        float qMaxB = -1e9f, kMaxB = -1e9f;
+        const float invK = 1.f / (float)max(1, kCnt);
+        const float invQ = 1.f / (float)max(1, qCnt);
+        for (int i = 0; i < qCnt; ++i) qMaxB = fmaxf(qMaxB, sRowSum[i] * invK);
+        for (int i = 0; i < kCnt; ++i) kMaxB = fmaxf(kMaxB, sColSum[i] * invQ);
+        outVal = wLse * lseVal + wLse2 * lse2Val + wMean * bMean + wStd * bStd + wQmax * qMaxB + wKmax * kMaxB;
+      } else {
+        outVal = -1e9f;
+      }
+#else
       if (wMean == 0.f && wStd == 0.f) {
         outVal = wLse * lseVal;
       } else {
         outVal = (sum > 0.f) ? (wLse * lseVal + wMean * bMean + wStd * bStd) : -1e9f;
       }
+#endif
 #if LF_TRICENT16
       if (sum > 0.f) {
         const float bc = (cBlse * lseVal + cBmean * bMean + cBstd * bStd +
@@ -272,7 +306,9 @@ __global__ void __launch_bounds__(256, 4) prepBiasLse16K(
 
 // Kernel 2: Vectorized single-pass Q_mean16, K_mid16, K_half16 + full Q/K/V non-finite check.
 // 4 threads per (row, head, tile), 8 dims per thread via uint4 loads.
-#if LF_TRICENT16
+#if LF_TRICENT16_CAP
+__global__ void __launch_bounds__(256, 2) prepQKBox16K(
+#elif LF_TRICENT16
 __global__ void __launch_bounds__(256, 3) prepQKBox16K(
 #else
 __global__ void __launch_bounds__(256, 4) prepQKBox16K(
@@ -282,6 +318,10 @@ __global__ void __launch_bounds__(256, 4) prepQKBox16K(
 #if LF_TRICENT16
     half* __restrict__ kCent, half* __restrict__ vMean,
     float cKmScaled, float cKmidScaled,
+#endif
+#if LF_TRICENT16_CAP
+    half* __restrict__ qAbs,
+    float wKmSel, float wKmidSel, float wKhalfSel, float wQmaxhSel,
 #endif
     unsigned* __restrict__ rowBad,
     int n, int heads, int rows, int nk, float scale2, float alpha) {
@@ -312,6 +352,9 @@ __global__ void __launch_bounds__(256, 4) prepQKBox16K(
   float kSum[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
   float vSum[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #endif
+#if LF_TRICENT16_CAP
+  float qAbsMx[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#endif
   float kMn[8]  = {INFINITY, INFINITY, INFINITY, INFINITY, INFINITY, INFINITY, INFINITY, INFINITY};
   float kMx[8]  = {-INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY, -INFINITY};
   bool bad = false;
@@ -333,6 +376,9 @@ __global__ void __launch_bounds__(256, 4) prepQKBox16K(
       float fv = __half2float(vh[i]);
       if (!isfinite(fq) || !isfinite(fk) || !isfinite(fv)) bad = true;
       qSum[i] += fq;
+#if LF_TRICENT16_CAP
+      qAbsMx[i] = fmaxf(qAbsMx[i], fabsf(fq));
+#endif
 #if LF_TRICENT16
       kSum[i] += fk;
       vSum[i] += fv;
@@ -346,10 +392,25 @@ __global__ void __launch_bounds__(256, 4) prepQKBox16K(
 #if LF_TRICENT16
   alignas(16) half oKC[8], oVM[8];
 #endif
+#if LF_TRICENT16_CAP
+  alignas(16) half oQA[8];
+#endif
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
     const float qm = qSum[i] * invCnt;
     const float km = 0.5f * (kMx[i] + kMn[i]);
+#if LF_TRICENT16_CAP
+    const float kMeanF = kSum[i] * invN;
+    const float kh = 0.5f * (kMx[i] - kMn[i]);
+    oQ[i]  = __float2half_rn(qm);
+    oM[i]  = __float2half_rn(kMeanF * wKmSel + km * wKmidSel);
+    oH[i]  = __float2half_rn(kh);
+    oQA[i] = __float2half_rn(fabsf(qm) * wKhalfSel + qAbsMx[i] * scale2 * wQmaxhSel);
+    if (!isfinite(__half2float(oQ[i])) || !isfinite(__half2float(oM[i])) ||
+        !isfinite(__half2float(oH[i])) || !isfinite(__half2float(oQA[i]))) {
+      bad = true;
+    }
+#else
     const float kh = 0.5f * (kMx[i] - kMn[i]) * alpha;
     oQ[i] = __float2half_rn(qm);
     oM[i] = __float2half_rn(km);
@@ -357,6 +418,7 @@ __global__ void __launch_bounds__(256, 4) prepQKBox16K(
     if (!isfinite(__half2float(oQ[i])) || !isfinite(__half2float(oM[i])) || !isfinite(__half2float(oH[i]))) {
       bad = true;
     }
+#endif
 #if LF_TRICENT16
     const float kc = (kSum[i] * invN) * cKmScaled + km * cKmidScaled;
     const float vm = vSum[i] * invN;
@@ -376,14 +438,26 @@ __global__ void __launch_bounds__(256, 4) prepQKBox16K(
   *reinterpret_cast<uint4*>(kCent + outOff) = *reinterpret_cast<const uint4*>(oKC);
   *reinterpret_cast<uint4*>(vMean + outOff) = *reinterpret_cast<const uint4*>(oVM);
 #endif
+#if LF_TRICENT16_CAP
+  *reinterpret_cast<uint4*>(qAbs  + outOff) = *reinterpret_cast<const uint4*>(oQA);
+#endif
 #endif
 }
 
 // Kernel 3: Volta m8n8k4 Tensor-Core Zero-Sort 4-Warp LSE Selector.
 // Grid: dim3(rows * heads, (nk + 63) / 64), Block: 128 (4 warps x 16 qw-tiles = 16 QB64 tiles).
 // SMEM: 4,096 B (double-buffered sKm + sKh) -> 0 B spills, ~0.75 ms @ N=1384.
+#if LF_TRICENT16_CAP
+__global__ void __launch_bounds__(128, 4) selectTriLse16TCK(
+#else
 __global__ void __launch_bounds__(128, 6) selectTriLse16TCK(
+#endif
     const half* __restrict__ qMean, const half* __restrict__ kMid, const half* __restrict__ kHalf,
+#if LF_TRICENT16_CAP
+    const half* __restrict__ qAbs,
+    uint64_t* __restrict__ centMask,
+    float capGap,
+#endif
     const float* __restrict__ bLse, const unsigned* __restrict__ rowBad,
     uint64_t* __restrict__ tileMask,
     int n, int heads, int rows, int nk, int nq64, int r0Global,
@@ -430,6 +504,9 @@ __global__ void __launch_bounds__(128, 6) selectTriLse16TCK(
   }
 
   const half* qmSrc = qMean + (size_t)rh * (size_t)nk * (size_t)D_HEAD;
+#if LF_TRICENT16_CAP
+  const half* qaSrc = qAbs  + (size_t)rh * (size_t)nk * (size_t)D_HEAD;
+#endif
   const half* kmSrc = kMid  + (size_t)rh * (size_t)nk * (size_t)D_HEAD;
   const half* khSrc = kHalf + (size_t)rh * (size_t)nk * (size_t)D_HEAD;
   const float* bHead = bLse + (size_t)h * (size_t)nk * (size_t)nk;
@@ -441,6 +518,9 @@ __global__ void __launch_bounds__(128, 6) selectTriLse16TCK(
   const int c0   = 8 * ((lane >> 3) & 1) + (lane & 2);
 
   uint32_t qma[8][2];
+#if LF_TRICENT16_CAP
+  uint32_t qmaAbs[8][2];
+#endif
   {
     const int qw = qwBase + arow;
     if (qw < nk) {
@@ -451,9 +531,23 @@ __global__ void __launch_bounds__(128, 6) selectTriLse16TCK(
         qma[2 * k8 + 0][0] = qv.x; qma[2 * k8 + 0][1] = qv.y;
         qma[2 * k8 + 1][0] = qv.z; qma[2 * k8 + 1][1] = qv.w;
       }
+#if LF_TRICENT16_CAP
+      const half* qap = qaSrc + (size_t)qw * (size_t)D_HEAD;
+#pragma unroll
+      for (int k8 = 0; k8 < 4; ++k8) {
+        uint4 qv = *reinterpret_cast<const uint4*>(qap + 8 * k8);
+        qmaAbs[2 * k8 + 0][0] = qv.x; qmaAbs[2 * k8 + 0][1] = qv.y;
+        qmaAbs[2 * k8 + 1][0] = qv.z; qmaAbs[2 * k8 + 1][1] = qv.w;
+      }
+#endif
     } else {
 #pragma unroll
-      for (int k4 = 0; k4 < 8; ++k4) { qma[k4][0] = 0u; qma[k4][1] = 0u; }
+      for (int k4 = 0; k4 < 8; ++k4) {
+        qma[k4][0] = 0u; qma[k4][1] = 0u;
+#if LF_TRICENT16_CAP
+        qmaAbs[k4][0] = 0u; qmaAbs[k4][1] = 0u;
+#endif
+      }
     }
   }
 
@@ -511,7 +605,11 @@ __global__ void __launch_bounds__(128, 6) selectTriLse16TCK(
       const uint2 bm = *reinterpret_cast<const uint2*>(sKm[cur] + off);
       const uint2 bh = *reinterpret_cast<const uint2*>(sKh[cur] + off);
       mmaM8N8K4(d8, qma[k4i][0], qma[k4i][1], bm.x, bm.y);
+#if LF_TRICENT16_CAP
+      mmaM8N8K4(d8, qmaAbs[k4i][0], qmaAbs[k4i][1], bh.x, bh.y);
+#else
       mmaM8N8K4(d8, qma[k4i][0] & 0x7FFF7FFFu, qma[k4i][1] & 0x7FFF7FFFu, bh.x, bh.y);
+#endif
     }
     if (k0 >= nk) { d8[0] = -INFINITY; d8[2] = -INFINITY; }
     if (k1 >= nk) { d8[1] = -INFINITY; d8[3] = -INFINITY; }
@@ -580,7 +678,11 @@ __global__ void __launch_bounds__(128, 6) selectTriLse16TCK(
       const uint2 bm = *reinterpret_cast<const uint2*>(sKm[cur] + off);
       const uint2 bh = *reinterpret_cast<const uint2*>(sKh[cur] + off);
       mmaM8N8K4(d8, qma[k4i][0], qma[k4i][1], bm.x, bm.y);
+#if LF_TRICENT16_CAP
+      mmaM8N8K4(d8, qmaAbs[k4i][0], qmaAbs[k4i][1], bh.x, bh.y);
+#else
       mmaM8N8K4(d8, qma[k4i][0] & 0x7FFF7FFFu, qma[k4i][1] & 0x7FFF7FFFu, bh.x, bh.y);
+#endif
     }
 
 #if LF_TRILSE16_SUB && !LF_TRICENT16
@@ -623,12 +725,20 @@ __global__ void __launch_bounds__(128, 6) selectTriLse16TCK(
     }
 #else
     uint32_t m16 = 0u;
+#if LF_TRICENT16_CAP
+    uint32_t c16 = 0u;
+    const float thrC0 = forceDense ? -INFINITY : (thr0 - capGap);
+    const float thrC2 = forceDense ? -INFINITY : (thr2 - capGap);
+#endif
     auto chk = [&](int k, float v0, float v2, int bit) {
       if (k >= nk) return;
       const bool keep = forceDense || (k == ownKb) || (k == tailKb) ||
                         (q0Ok && (v0 >= thr0 || k == qw0)) ||
                         (q2Ok && (v2 >= thr2 || k == qw2));
       if (keep) m16 |= (1u << bit);
+#if LF_TRICENT16_CAP
+      else if ((q0Ok && v0 >= thrC0) || (q2Ok && v2 >= thrC2)) c16 |= (1u << bit);
+#endif
     };
     chk(k0, d8[0], d8[2], c0);
     chk(k1, d8[1], d8[3], c0 + 1);
@@ -638,6 +748,11 @@ __global__ void __launch_bounds__(128, 6) selectTriLse16TCK(
     m16 |= __shfl_xor_sync(0xffffffffu, m16, 1);
     m16 |= __shfl_xor_sync(0xffffffffu, m16, 2);
     m16 |= __shfl_xor_sync(0xffffffffu, m16, 8);
+#if LF_TRICENT16_CAP
+    c16 |= __shfl_xor_sync(0xffffffffu, c16, 1);
+    c16 |= __shfl_xor_sync(0xffffffffu, c16, 2);
+    c16 |= __shfl_xor_sync(0xffffffffu, c16, 8);
+#endif
 
     if (qbOk && (lane & 0xB) == 0) {
       const int word  = kb0 >> 6;
@@ -647,10 +762,18 @@ __global__ void __launch_bounds__(128, 6) selectTriLse16TCK(
       const uint32_t nkRem = (uint32_t)min(16, max(0, nk - kb0));
       const uint32_t valid16 = (nkRem >= 16u) ? 0xFFFFu : ((1u << nkRem) - 1u);
       const uint32_t out16 = (m16 | cf16) & valid16;
+      const size_t mOff = (((size_t)(rp * heads + h) * (size_t)nq64 + (size_t)myQb) * (size_t)MASK_WORDS);
       if (out16) {
-        uint64_t* dst = tileMask + (((size_t)(rp * heads + h) * (size_t)nq64 + (size_t)myQb) * (size_t)MASK_WORDS);
+        uint64_t* dst = tileMask + mOff;
         atomicOr(reinterpret_cast<unsigned long long*>(&dst[word]), ((unsigned long long)out16) << shift);
       }
+#if LF_TRICENT16_CAP
+      const uint32_t outC16 = c16 & (~out16) & valid16;
+      if (outC16) {
+        uint64_t* cdst = centMask + mOff;
+        atomicOr(reinterpret_cast<unsigned long long*>(&cdst[word]), ((unsigned long long)outC16) << shift);
+      }
+#endif
     }
 #endif
     __syncthreads();
@@ -670,6 +793,9 @@ __global__ void __launch_bounds__(128, 4) triLse16AttnK(
     const half* __restrict__ vMean,
     const half* __restrict__ bCent,
 #endif
+#if LF_TRICENT16_CAP
+    const uint64_t* __restrict__ centMask,
+#endif
     half* __restrict__ out,
     int n, int heads, int chunkRows, float scale) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
@@ -677,8 +803,7 @@ __global__ void __launch_bounds__(128, 4) triLse16AttnK(
   const int rp = rh / heads, h = rh - rp * heads, rBase = rp * RR;
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   const int rg = warp >> 1, wq = warp & 1;
-  const int myRow = rBase + rg;
-  const bool rowOk = (myRow < chunkRows);
+  const bool rowOk = (rBase + rg < chunkRows);
   const int q0 = qb * QB, wq0 = q0 + wq * QW;
 
   const size_t WD = (size_t)heads * (size_t)D_HEAD;
@@ -686,7 +811,9 @@ __global__ void __launch_bounds__(128, 4) triLse16AttnK(
   const half* rowPtr0 = qkvg + (size_t)rBase * (size_t)n * W4 + (size_t)h * (size_t)D_HEAD;
   const half* rowPtr1 = (rBase + 1 < chunkRows) ? (rowPtr0 + (size_t)n * W4) : rowPtr0;
   const half* myRowPtr = rg ? rowPtr1 : rowPtr0;
+#if !LF_TRICENT16_CAP
   const half* biasHead = bias + (size_t)h * (size_t)n * (size_t)biasStride;
+#endif
   const float* qbHead = qBias ? (qBias + (size_t)h * (size_t)D_HEAD) : nullptr;
 
   const float scale2 = scale * LOG2E;
@@ -726,7 +853,9 @@ __global__ void __launch_bounds__(128, 4) triLse16AttnK(
   __shared__ __align__(16) half sVT[2][RR][D_HEAD * BK];
   __shared__ __align__(16) half sB[2][QB * BK];
   __shared__ uint16_t sKb[MAX_NK16 + 1];
-#if LF_TRICENT16
+#if LF_TRICENT16_CAP
+  __shared__ uint16_t sCent[MAX_NK16 + 1];
+#elif LF_TRICENT16
   __shared__ uint64_t sMask[MASK_WORDS];
 #endif
 
@@ -767,12 +896,25 @@ __global__ void __launch_bounds__(128, 4) triLse16AttnK(
 #else
   const int nk16 = (n + BK - 1) / BK;
   if (tid == 0) {
-    const uint64_t* mPtr = tileMask + (((size_t)rh * (size_t)gridDim.x + (size_t)qb) * (size_t)MASK_WORDS);
+    const size_t mBaseOff = ((size_t)rh * (size_t)gridDim.x + (size_t)qb) * (size_t)MASK_WORDS;
+    const uint64_t* mPtr = tileMask + mBaseOff;
+#if LF_TRICENT16_CAP
+    const uint64_t* cPtr = centMask + mBaseOff;
+    int cntC = 0;
+#endif
     int cnt = 0;
 #pragma unroll
     for (int w = 0; w < MASK_WORDS; ++w) {
       uint64_t bits = mPtr[w];
-#if LF_TRICENT16
+#if LF_TRICENT16_CAP
+      uint64_t cbits = cPtr[w] & ~bits;
+      while (cbits) {
+        const int cb = __ffsll((long long)cbits) - 1;
+        cbits &= (cbits - 1);
+        const int ckb = (w << 6) + cb;
+        if (ckb < nk16) sCent[cntC++] = (uint16_t)ckb;
+      }
+#elif LF_TRICENT16
       sMask[w] = bits;
 #endif
       while (bits) {
@@ -784,16 +926,29 @@ __global__ void __launch_bounds__(128, 4) triLse16AttnK(
     }
     if (cnt == 0 && nk16 > 0) {
       sKb[cnt++] = (uint16_t)(nk16 - 1);
-#if LF_TRICENT16
+#if LF_TRICENT16_CAP
+      // Filter tail key out if it landed in sCent before cnt==0 fallback.
+      int wIdx = 0;
+      for (int i = 0; i < cntC; ++i) {
+        if (sCent[i] != (uint16_t)(nk16 - 1)) sCent[wIdx++] = sCent[i];
+      }
+      cntC = wIdx;
+#elif LF_TRICENT16
       sMask[(nk16 - 1) >> 6] |= (1ull << ((nk16 - 1) & 63));
 #endif
     }
     sKb[MAX_NK16] = (uint16_t)cnt;
+#if LF_TRICENT16_CAP
+    sCent[MAX_NK16] = (uint16_t)cntC;
+#endif
   }
 #endif
   __syncthreads();
+#if !LF_TRICENT16_CAP
   const int nTiles = (int)sKb[MAX_NK16];
+#endif
 
+#if !LF_TRICENT16_CAP
   const int kvRow = tid >> 6;
   const int kvIdx = tid & 63;
   const int kvKey = kvIdx >> 2;
@@ -802,27 +957,103 @@ __global__ void __launch_bounds__(128, 4) triLse16AttnK(
   const int bc    = (tid & 1) << 3;
   const bool bRowOk = (q0 + bq < n);
   const half* kvBasePtr = kvRow ? rowPtr1 : rowPtr0;
+#endif
 
+#if LF_TRICENT16_CAP
   uint4 regK, regV, regB;
   int nextVk = 0;
   auto prefetchAny = [&](int it) {
-#if LF_TRICENT16
+    const int nTiles = (int)sKb[MAX_NK16];
+    const int nk16L  = (n + BK - 1) / BK;
+    const int rBaseL = (blockIdx.y / heads) * RR;
+    const int hL     = blockIdx.y - (blockIdx.y / heads) * heads;
+    const int kvRow  = threadIdx.x >> 6;
+    const int kvKey  = (threadIdx.x & 63) >> 2;
+    const int kvCol  = (threadIdx.x & 3) << 3;
+    const int bq     = threadIdx.x >> 1;
+    const int bc     = (threadIdx.x & 1) << 3;
+    const int q0L    = blockIdx.x * QB;
+    const bool bRowOk = (q0L + bq < n);
+    const size_t WDL = (size_t)heads * (size_t)D_HEAD;
+    const size_t W4L = 4u * WDL;
+    const half* kvBasePtr = qkvg + (size_t)min(chunkRows - 1, rBaseL + kvRow) * (size_t)n * W4L + (size_t)hL * (size_t)D_HEAD;
+    const half* biasHeadL = bias + (size_t)hL * (size_t)n * (size_t)biasStride;
     if (it < nTiles) {
       const int kBase = (int)sKb[it] * BK;
       nextVk = min(BK, n - kBase);
       if (kvKey < nextVk) {
-        const half* kp = kvBasePtr + (size_t)(kBase + kvKey) * W4 + WD + kvCol;
+        const half* kp = kvBasePtr + (size_t)(kBase + kvKey) * W4L + WDL + kvCol;
         regK = *reinterpret_cast<const uint4*>(kp);
-        regV = *reinterpret_cast<const uint4*>(kp + WD);
+        regV = *reinterpret_cast<const uint4*>(kp + WDL);
       } else {
         regK = make_uint4(0u, 0u, 0u, 0u);
         regV = make_uint4(0u, 0u, 0u, 0u);
       }
       if (bRowOk && bc + 8 <= nextVk) {
-        regB = *reinterpret_cast<const uint4*>(biasHead + (size_t)(q0 + bq) * (size_t)biasStride + kBase + bc);
+        regB = *reinterpret_cast<const uint4*>(biasHeadL + (size_t)(q0L + bq) * (size_t)biasStride + kBase + bc);
       } else if (bRowOk && bc < nextVk) {
         alignas(16) half tmp[8];
-        const half* bp = biasHead + (size_t)(q0 + bq) * (size_t)biasStride + kBase + bc;
+        const half* bp = biasHeadL + (size_t)(q0L + bq) * (size_t)biasStride + kBase + bc;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) tmp[i] = (bc + i < nextVk) ? bp[i] : __float2half(-INFINITY);
+        memcpy(&regB, tmp, sizeof(regB));
+      } else {
+        constexpr uint32_t negInf2 = 0xfc00fc00u;
+        regB = make_uint4(negInf2, negInf2, negInf2, negInf2);
+      }
+    } else {
+      const int c0 = (it - nTiles) * BK;
+      const int nCent = (int)sCent[MAX_NK16];
+      nextVk = min(BK, nCent - c0);
+      if (kvKey < nextVk) {
+        const int ci = (int)sCent[c0 + kvKey];
+        const size_t cOff = (((size_t)min(chunkRows - 1, rBaseL + kvRow) * (size_t)heads + (size_t)hL) * (size_t)nk16L + (size_t)ci) * (size_t)D_HEAD + (size_t)kvCol;
+        regK = *reinterpret_cast<const uint4*>(kCent + cOff);
+        regV = *reinterpret_cast<const uint4*>(vMean + cOff);
+      } else {
+        regK = make_uint4(0u, 0u, 0u, 0u);
+        regV = make_uint4(0u, 0u, 0u, 0u);
+      }
+      if (bRowOk && bc < nextVk) {
+        const half* bcRow = bCent + ((size_t)hL * (size_t)nk16L + (size_t)((q0L + bq) >> 4)) * (size_t)nk16L;
+        alignas(16) half tmp[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          tmp[i] = (bc + i < nextVk) ? bcRow[(int)sCent[c0 + bc + i]] : __float2half(-INFINITY);
+        }
+        memcpy(&regB, tmp, sizeof(regB));
+      } else {
+        constexpr uint32_t negInf2 = 0xfc00fc00u;
+        regB = make_uint4(negInf2, negInf2, negInf2, negInf2);
+      }
+    }
+  };
+#else
+  uint4 regK, regV, regB;
+  int nextVk = 0;
+  auto prefetchAny = [&](int it) {
+#if LF_TRICENT16
+    const int nTiles = (int)sKb[MAX_NK16];
+    const int q0L    = q0;
+    const size_t WDL = WD;
+    const size_t W4L = W4;
+    const half* biasHeadL = biasHead;
+    if (it < nTiles) {
+      const int kBase = (int)sKb[it] * BK;
+      nextVk = min(BK, n - kBase);
+      if (kvKey < nextVk) {
+        const half* kp = kvBasePtr + (size_t)(kBase + kvKey) * W4L + WDL + kvCol;
+        regK = *reinterpret_cast<const uint4*>(kp);
+        regV = *reinterpret_cast<const uint4*>(kp + WDL);
+      } else {
+        regK = make_uint4(0u, 0u, 0u, 0u);
+        regV = make_uint4(0u, 0u, 0u, 0u);
+      }
+      if (bRowOk && bc + 8 <= nextVk) {
+        regB = *reinterpret_cast<const uint4*>(biasHeadL + (size_t)(q0L + bq) * (size_t)biasStride + kBase + bc);
+      } else if (bRowOk && bc < nextVk) {
+        alignas(16) half tmp[8];
+        const half* bp = biasHeadL + (size_t)(q0L + bq) * (size_t)biasStride + kBase + bc;
 #pragma unroll
         for (int i = 0; i < 8; ++i) tmp[i] = (bc + i < nextVk) ? bp[i] : __float2half(-INFINITY);
         memcpy(&regB, tmp, sizeof(regB));
@@ -889,7 +1120,15 @@ __global__ void __launch_bounds__(128, 4) triLse16AttnK(
     }
 #endif
   };
+#endif
   auto storeBuf = [&](int buf) {
+#if LF_TRICENT16_CAP
+    const int kvRow = threadIdx.x >> 6;
+    const int kvKey = (threadIdx.x & 63) >> 2;
+    const int kvCol = (threadIdx.x & 3) << 3;
+    const int bq    = threadIdx.x >> 1;
+    const int bc    = (threadIdx.x & 1) << 3;
+#endif
     *reinterpret_cast<uint4*>(&sK[buf][kvRow][kOff32(kvKey, kvCol)]) = regK;
     alignas(16) half vh[8];
     memcpy(vh, &regV, sizeof(vh));
@@ -898,7 +1137,11 @@ __global__ void __launch_bounds__(128, 4) triLse16AttnK(
     *reinterpret_cast<uint4*>(&sB[buf][bq * BK + bc]) = regB;
   };
 
-#if LF_TRICENT16
+#if LF_TRICENT16_CAP
+  const int nTotal = (int)sKb[MAX_NK16] < nk16
+      ? (int)sKb[MAX_NK16] + ((int)sCent[MAX_NK16] + BK - 1) / BK
+      : (int)sKb[MAX_NK16];
+#elif LF_TRICENT16
   // A dense fallback can have nonfinite centroid data. A -inf bias
   // alone cannot mask those values in the key or value products.
   const int nTotal = nTiles < nk16 ? nTiles + (nk16 + BK - 1) / BK : nTiles;
@@ -961,7 +1204,7 @@ __global__ void __launch_bounds__(128, 4) triLse16AttnK(
   }
 
   if (!rowOk) return;
-  half* outRow = out + (size_t)myRow * (size_t)n * WD + (size_t)h * (size_t)D_HEAD;
+  half* outRow = out + (size_t)(rBase + rg) * (size_t)n * WD + (size_t)h * (size_t)D_HEAD;
   auto emitTile = [&](int tileQ0, float s0, float s2, const float o8[2][8]) {
     if (tileQ0 >= n) return;
     s0 += __shfl_xor_sync(0xffffffffu, s0, 2); s0 += __shfl_xor_sync(0xffffffffu, s0, 8);
@@ -1062,9 +1305,16 @@ bool launch(const half* qkvg, const half* bias, int stride, half* out,
   half*     kCent    = reinterpret_cast<half*>(base + wl.offKCent);
   half*     vMean    = reinterpret_cast<half*>(base + wl.offVMean);
 #endif
+#if LF_TRICENT16_CAP
+  half*     qAbs     = reinterpret_cast<half*>(base + wl.offQAbs);
+  uint64_t* centMask = reinterpret_cast<uint64_t*>(base + wl.offCentMask);
+#endif
 
   cudaError_t err = cudaMemsetAsync(rowBad, 0, rows * sizeof(unsigned), stream);
   if (err == cudaSuccess) err = cudaMemsetAsync(tileMask, 0, maskBytes(n, heads, rows), stream);
+#if LF_TRICENT16_CAP
+  if (err == cudaSuccess) err = cudaMemsetAsync(centMask, 0, maskBytes(n, heads, rows), stream);
+#endif
   if (err != cudaSuccess) {
     if (outErr) *outErr = err;
     return false;
@@ -1101,9 +1351,18 @@ bool launch(const half* qkvg, const half* bias, int stride, half* out,
   const float cBias   = (float)LF_TRICENT16_CBIAS_MILLI * 1e-3f;
   const float cKm     = (float)LF_TRICENT16_CKM_MILLI * 1e-3f * invCTau;
   const float cKmid   = (float)LF_TRICENT16_CKMID_MILLI * 1e-3f * invCTau;
+#if LF_TRICENT16_CAP
+  const float wLse2   = (float)LF_TRILSE16_BLSE2_MILLI * 1e-3f;
+  const float wQmax   = (float)LF_TRILSE16_BQMAX_MILLI * 1e-3f;
+  const float wKmax   = (float)LF_TRILSE16_BKMAX_MILLI * 1e-3f;
+  prepBiasLse16K<<<gBias, 256, 0, stream>>>(
+      bias, stride, bLse, bCent, cBlse, cBmean, cBstd, cBmax, cLogk, cBias, invCTau,
+      wLse2, wQmax, wKmax, n, heads, nk, wLse, wMean, wStd);
+#else
   prepBiasLse16K<<<gBias, 256, 0, stream>>>(
       bias, stride, bLse, bCent, cBlse, cBmean, cBstd, cBmax, cLogk, cBias, invCTau,
       n, heads, nk, wLse, wMean, wStd);
+#endif
 #else
   prepBiasLse16K<<<gBias, 256, 0, stream>>>(bias, stride, bLse, n, heads, nk, wLse, wMean, wStd);
 #endif
@@ -1111,7 +1370,15 @@ bool launch(const half* qkvg, const half* bias, int stride, half* out,
   // Stage 2: Vectorized Q_mean16 + K_mid16 + K_half16 [+ kCent, vMean] + Q/K/V NaN detect
   const size_t totalTiles = rows * (size_t)heads * (size_t)nk;
   const unsigned gQK = (unsigned)((totalTiles + 63u) / 64u);
-#if LF_TRICENT16
+#if LF_TRICENT16_CAP
+  const float wKmSel   = (float)LF_TRICENT16_KM_SEL_MILLI * 1e-3f;
+  const float wKmidSel = (float)LF_TRICENT16_KMID_SEL_MILLI * 1e-3f;
+  const float wQmaxh   = (float)LF_TRICENT16_QMAXH_MILLI * 1e-3f;
+  prepQKBox16K<<<gQK, 256, 0, stream>>>(
+      qkvg, qBias, qMean, kMid, kHalf, kCent, vMean, cKm, cKmid,
+      qAbs, wKmSel, wKmidSel, alpha, wQmaxh,
+      rowBad, n, heads, iRows, nk, scale2 * wQkm, 1.f);
+#elif LF_TRICENT16
   prepQKBox16K<<<gQK, 256, 0, stream>>>(
       qkvg, qBias, qMean, kMid, kHalf, kCent, vMean, cKm, cKmid,
       rowBad, n, heads, iRows, nk, scale2 * wQkm, alpha / (wQkm > 0.f ? wQkm : 1.f));
@@ -1121,13 +1388,22 @@ bool launch(const half* qkvg, const half* bias, int stride, half* out,
 
   // Stage 3: Tensor-Core Zero-Sort 4-Warp Entropy-Adaptive LSE Selector
   dim3 gSel((unsigned)(iRows * heads), (unsigned)((nk + 63) / 64));
+#if LF_TRICENT16_CAP
+  const float capGap = (float)LF_TRICENT16_CAPGAP_MILLI * 1e-3f;
+  selectTriLse16TCK<<<gSel, 128, 0, stream>>>(
+      qMean, kMid, kHalf, qAbs, centMask, capGap, bLse, rowBad, tileMask,
+      n, heads, iRows, nk, nq64, (int)r0, invTau, tau, delta, cEnt, cf0, cf1, cf2, cf3);
+#else
   selectTriLse16TCK<<<gSel, 128, 0, stream>>>(
       qMean, kMid, kHalf, bLse, rowBad, tileMask,
       n, heads, iRows, nk, nq64, (int)r0, invTau, tau, delta, cEnt, cf0, cf1, cf2, cf3);
+#endif
 
   // Stage 4: Decoupled Zero-Spill Bitmask Volta m8n8k4 Attention [+ fused true-Q centroid pass]
   dim3 gAttn((unsigned)nq64, (unsigned)(rp * heads));
-#if LF_TRICENT16
+#if LF_TRICENT16_CAP
+  triLse16AttnK<<<gAttn, 128, 0, stream>>>(qkvg, bias, stride, qBias, tileMask, kCent, vMean, bCent, centMask, out, n, heads, iRows, scale);
+#elif LF_TRICENT16
   triLse16AttnK<<<gAttn, 128, 0, stream>>>(qkvg, bias, stride, qBias, tileMask, kCent, vMean, bCent, out, n, heads, iRows, scale);
 #else
   triLse16AttnK<<<gAttn, 128, 0, stream>>>(qkvg, bias, stride, qBias, tileMask, out, n, heads, iRows, scale);
