@@ -662,7 +662,15 @@ inline void denoise(const Denoiser& d, const float* x, float sigma, float* den, 
         a, nullptr, nullptr, nullptr, RT, T, N, cIn);
   }
   // the layers
+#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+  const bool useDense90 = GEMM_HALF && !d.tbias && (d.tbias16 != nullptr || useDense90Token(T, 16, Dt));
+  const int tbias16Stride = useDense90 ? (d.tbias16 ? d.tbias16Stride : be2_tok90::bias16Stride(T)) : 0;
+  const size_t tbn16 = useDense90 ? ((size_t)16 * (size_t)T * (size_t)tbias16Stride) : 0;
+  float* tbias = (useDense90 || d.tbias) ? nullptr : scratch<float>("be2.dn.tbias", tbn);
+  half* tbias16 = (useDense90 && !d.tbias16) ? scratch<half>("be2.dn.tbias16", tbn16) : nullptr;
+#else
   float* tbias = d.tbias ? nullptr : scratch<float>("be2.dn.tbias", tbn);
+#endif
   float* dq = scratch<float>("be2.dn.dq", RN * Ca);
   float* da = scratch<float>("be2.dn.da", RT * Dt);
   float* tAtom = scratch<float>("be2.dn.tAtom", RN * Ca);
@@ -684,12 +692,26 @@ inline void denoise(const Denoiser& d, const float* x, float sigma, float* den, 
     condLayer(atomL, q, (int)RN, Ca, condA, maps.atomTok, d.wbias + wb * l, N, tAtom,
               l > 0 ? dq : nullptr, preGateQ, 2 * Dc + Ca, l == 0 ? hh0 : nullptr,
               stepP, condAStride, l > 0 ? cqcStride : 0);
+#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+    const float* bias = useDense90 ? nullptr : (d.tbias ? d.tbias + tbn * l : tbias);
+    const half* bias16 = useDense90 ? (d.tbias16 ? d.tbias16 + tbn16 * l : tbias16) : nullptr;
+    if (useDense90) {
+      if (!d.tbias16) tokenBias16(d.z, PL(tp + tb + "norm_z/weight", l), PL(tp + tb + "proj_z/weight", l), tbias16, T, 256, 16, tbias16Stride);
+    } else if (!d.tbias) {
+      tokenBias(d.z, PL(tp + tb + "norm_z/weight", l), PL(tp + tb + "proj_z/weight", l), tbias, T, 256, 16);
+    }
+    const CondLayer tokL{tp, tb, l, false, 16};
+    condLayer(tokL, a, (int)RT, Dt, condT, maps.tok, bias, T, tTok,
+              l > 0 ? da : nullptr, preGateA, 2 * Dc + Dt, l == 0 ? thh0 : nullptr,
+              stepP, condTStride, l > 0 ? cscStride : 0, bias16, tbias16Stride);
+#else
     const float* bias = d.tbias ? d.tbias + tbn * l : tbias;
     if (!d.tbias) tokenBias(d.z, PL(tp + tb + "norm_z/weight", l), PL(tp + tb + "proj_z/weight", l), tbias, T, 256, 16);
     const CondLayer tokL{tp, tb, l, false, 16};
     condLayer(tokL, a, (int)RT, Dt, condT, maps.tok, bias, T, tTok,
               l > 0 ? da : nullptr, preGateA, 2 * Dc + Dt, l == 0 ? thh0 : nullptr,
               stepP, condTStride, l > 0 ? cscStride : 0);
+#endif
     if (GEMM_HALF) {
       // s_to_q = [a broadcast | q]; q_to_s = [q centre | a], fused with post-transition gatedAdd directly into adaLN
       const size_t Rtok = RT + 2 * ((size_t)T + 1);
