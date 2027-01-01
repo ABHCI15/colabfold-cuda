@@ -747,9 +747,10 @@ struct Ef2PdbTemplate {
 
 inline bool ef2PdbIndexField(const std::string& field, int64_t& out) {
   if (field.find('\0') != std::string::npos) return false;
+  errno = 0;
   char* end = nullptr;
   const double v = std::strtod(field.c_str(), &end);
-  if (end == field.c_str()) return false;
+  if (errno == ERANGE || end == field.c_str()) return false;
   while (*end && std::isspace((unsigned char)*end)) ++end;
   if (end != field.c_str() + field.size()) return false;
   if (!std::isfinite(v) || std::fabs(v) > 1e9 || std::floor(v) != v) return false;
@@ -764,9 +765,11 @@ inline bool tryLoadEf2PdbTemplate(const std::string& templatePath, Ef2PdbTemplat
   std::string line;
   while (std::getline(in, line)) {
     if (line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) {
-      if (line.size() < 66) { err = "pdb.template has truncated ATOM/HETATM record"; return false; }
+      const size_t len = (!line.empty() && line.back() == '\r') ? line.size() - 1 : line.size();
+      if (len < 66) { err = "pdb.template has truncated ATOM/HETATM record"; return false; }
       int64_t hi = 0, lo = 0;
-      if (!ef2PdbIndexField(line.substr(30, 8), hi) || !ef2PdbIndexField(line.substr(38, 8), lo)) {
+      if (!ef2PdbIndexField(line.substr(30, 8), hi) || !ef2PdbIndexField(line.substr(38, 8), lo) ||
+          hi < 0 || lo < 0 || lo >= 1000) {
         err = "pdb.template has non-finite or out-of-range atom index";
         return false;
       }
