@@ -5,23 +5,32 @@
 //
 // Compile-time default-OFF: -DLF_OFOLD_FLASH90=0 (or undefined) compiles out
 // completely with zero preprocessed diff across all modified OFold headers.
-// Runtime controls (when LF_OFOLD_FLASH90=1):
-//   OFOLD_FLASH90=0|1|tri|tok    (default 1 / both)
-//   OFOLD_FLASH90_TRACE=0|1      (default 0; emits one stderr summary line per fold)
+// With LF_OFOLD_FLASH90=1, choose Tri32 (bit 0) and Tok48 (bit 1) at build time.
 #pragma once
 
 #include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
-#include <cstring>
 
 #ifndef LF_OFOLD_FLASH90
 #define LF_OFOLD_FLASH90 0
 #endif
 #if LF_OFOLD_FLASH90 < 0 || LF_OFOLD_FLASH90 > 1
 #error "LF_OFOLD_FLASH90 must be 0 or 1"
+#endif
+
+#ifndef LF_OFOLD_FLASH90_MODE
+#define LF_OFOLD_FLASH90_MODE 3
+#endif
+#if LF_OFOLD_FLASH90_MODE < 0 || LF_OFOLD_FLASH90_MODE > 3
+#error "LF_OFOLD_FLASH90_MODE takes bit 0 for Tri32 and bit 1 for Tok48"
+#endif
+#ifndef LF_OFOLD_FLASH90_TRACE
+#define LF_OFOLD_FLASH90_TRACE 0
+#endif
+#if LF_OFOLD_FLASH90_TRACE != 0 && LF_OFOLD_FLASH90_TRACE != 1
+#error "LF_OFOLD_FLASH90_TRACE must be 0 or 1"
 #endif
 
 namespace ofo {
@@ -43,37 +52,6 @@ enum ModeMask : int {
   MODE_TOK = 2,
   MODE_BOTH = 3,
 };
-
-inline bool eqIgnoreCase(const char* a, const char* b) {
-  if (!a || !b) return false;
-  while (*a && *b) {
-    unsigned char ca = static_cast<unsigned char>(*a++);
-    unsigned char cb = static_cast<unsigned char>(*b++);
-    if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
-    if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
-    if (ca != cb) return false;
-  }
-  return *a == '\0' && *b == '\0';
-}
-
-inline int parseModeEnv(const char* val) {
-  if (!val || val[0] == '\0') return MODE_BOTH;
-  if (eqIgnoreCase(val, "0") || eqIgnoreCase(val, "off") || eqIgnoreCase(val, "false") || eqIgnoreCase(val, "no")) {
-    return MODE_OFF;
-  }
-  if (eqIgnoreCase(val, "1") || eqIgnoreCase(val, "on") || eqIgnoreCase(val, "true") || eqIgnoreCase(val, "yes") ||
-      eqIgnoreCase(val, "both") || eqIgnoreCase(val, "3")) {
-    return MODE_BOTH;
-  }
-  if (eqIgnoreCase(val, "tri") || eqIgnoreCase(val, "tri32")) return MODE_TRI;
-  if (eqIgnoreCase(val, "tok") || eqIgnoreCase(val, "tok48") || eqIgnoreCase(val, "2")) return MODE_TOK;
-  return MODE_OFF;
-}
-
-inline bool parseTraceEnv(const char* val) {
-  if (!val || val[0] == '\0') return false;
-  return eqIgnoreCase(val, "1") || eqIgnoreCase(val, "true") || eqIgnoreCase(val, "on") || eqIgnoreCase(val, "yes");
-}
 
 inline bool computeAllTokLive(const int* tokMask, int T) {
   if (T <= 0 || !tokMask) return false;
@@ -209,15 +187,8 @@ inline TraceStats& traceStats() {
   return st;
 }
 
-inline int modeMask() {
-  static const int mode = flash90_policy::parseModeEnv(std::getenv("OFOLD_FLASH90"));
-  return mode;
-}
-
-inline bool traceEnabled() {
-  static const bool on = flash90_policy::parseTraceEnv(std::getenv("OFOLD_FLASH90_TRACE"));
-  return on;
-}
+inline constexpr int modeMask() { return LF_OFOLD_FLASH90_MODE; }
+inline constexpr bool traceEnabled() { return LF_OFOLD_FLASH90_TRACE != 0; }
 
 inline bool hardwareReady() {
 #if !defined(LF_BUILD_NO_H90_ATTN) && defined(LF_FLASH90_LINKED)
@@ -238,8 +209,6 @@ inline bool tokEnabled() {
 
 inline void prime() {
   if (capturingNow()) return;
-  (void)modeMask();
-  (void)traceEnabled();
   (void)hardwareReady();
 #if !defined(LF_BUILD_NO_H90_ATTN) && defined(LF_FLASH90_LINKED)
   (void)pdlUse();
@@ -266,7 +235,7 @@ struct TraceScope {
   int T = 0;
   bool allTokLive = false;
   bool active = false;
-  TraceScope() { resetTrace(); }
+  TraceScope() { if (traceEnabled()) resetTrace(); }
   void arm(int t, bool live) { T = t; allTokLive = live; active = true; }
   ~TraceScope() { if (active) emitTrace(T, allTokLive); }
 };
@@ -302,7 +271,7 @@ inline bool wantTriAttn32Shape(const half* biasH, int bP, long long bB, long lon
   if (!triEnabled()) return false;
   const auto q = makeQuery(nullptr, biasH, bP, bB, bH, bQ, nullptr, B, Lq, Lk, H, D, qBias, hasMask, allTokLive);
   if (flash90_policy::canDispatchTri32Shape(q)) return true;
-  if (D == flash90_policy::kTriHeadDim && Lq == Lk) ++traceStats().tri32Fb;
+  if (traceEnabled() && D == flash90_policy::kTriHeadDim && Lq == Lk) ++traceStats().tri32Fb;
   return false;
 }
 
@@ -312,7 +281,7 @@ inline bool wantTokAttn48Shape(const half* biasH, int bP, long long bB, long lon
   if (!tokEnabled()) return false;
   const auto q = makeQuery(nullptr, biasH, bP, bB, bH, bQ, nullptr, B, Lq, Lk, H, D, qBias, hasMask, allTokLive);
   if (flash90_policy::canDispatchTok48Shape(q)) return true;
-  if (D == flash90_policy::kTokHeadDim && Lq == Lk) ++traceStats().tok48Fb;
+  if (traceEnabled() && D == flash90_policy::kTokHeadDim && Lq == Lk) ++traceStats().tok48Fb;
   return false;
 }
 
@@ -322,7 +291,7 @@ inline bool tryTriAttn32(const half* qkvg, const half* biasH, int bP, long long 
   if (!triEnabled()) return false;
   const auto q = makeQuery(qkvg, biasH, bP, bB, bH, bQ, out, B, Lq, Lk, H, D, qBias, hasMask, allTokLive);
   if (!flash90_policy::canDispatchTri32(q)) {
-    if (D == flash90_policy::kTriHeadDim && Lq == Lk) ++traceStats().tri32Fb;
+    if (traceEnabled() && D == flash90_policy::kTriHeadDim && Lq == Lk) ++traceStats().tri32Fb;
     return false;
   }
 #if !defined(LF_BUILD_NO_H90_ATTN) && defined(LF_FLASH90_LINKED)
@@ -331,9 +300,11 @@ inline bool tryTriAttn32(const half* qkvg, const half* biasH, int bP, long long 
   fl90::tu_run32(/*bf16Out=*/false, qkvg, biasH, static_cast<int>(bQ), out, Lq, H, static_cast<size_t>(B),
                  flash90_policy::attnScale(D), qBias, static_cast<size_t>(Lq) * W, W,
                  STREAM, usePdl3, /*approx=*/false, /*irs=*/0, /*ips=*/0, /*pvOvf=*/nullptr);
-  auto& st = traceStats();
-  ++st.tri32;
-  if (capturingNow()) ++st.tri32Cap;
+  if constexpr (traceEnabled()) {
+    auto& st = traceStats();
+    ++st.tri32;
+    if (capturingNow()) ++st.tri32Cap;
+  }
   return true;
 #else
   return false;
@@ -346,7 +317,7 @@ inline bool tryTokAttn48(const half* qkvg, const half* biasH, int bP, long long 
   if (!tokEnabled()) return false;
   const auto q = makeQuery(qkvg, biasH, bP, bB, bH, bQ, out, B, Lq, Lk, H, D, qBias, hasMask, allTokLive);
   if (!flash90_policy::canDispatchTok48(q)) {
-    if (D == flash90_policy::kTokHeadDim && Lq == Lk) ++traceStats().tok48Fb;
+    if (traceEnabled() && D == flash90_policy::kTokHeadDim && Lq == Lk) ++traceStats().tok48Fb;
     return false;
   }
 #if !defined(LF_BUILD_NO_H90_ATTN) && defined(LF_FLASH90_LINKED)
@@ -357,9 +328,11 @@ inline bool tryTokAttn48(const half* qkvg, const half* biasH, int bP, long long 
                /*approx=*/false, /*v512=*/false, /*vt8=*/nullptr, /*vt8Scale=*/0.f,
                /*vt8RanOut=*/nullptr, /*qk8=*/nullptr, /*biasE8=*/false);
   (void)ran;
-  auto& st = traceStats();
-  ++st.tok48;
-  if (capturingNow()) ++st.tok48Cap;
+  if constexpr (traceEnabled()) {
+    auto& st = traceStats();
+    ++st.tok48;
+    if (capturingNow()) ++st.tok48Cap;
+  }
   return true;
 #else
   (void)biasPre;

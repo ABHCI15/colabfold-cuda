@@ -546,8 +546,10 @@ inline bool mhaHalf80(const L& a, const half* qinH, const half* kvinH, int B, in
         fr(oH);
         return ok;
       }
-      if (wantTri) ++ofo::flash90::traceStats().tri32Fb;
-      else ++ofo::flash90::traceStats().tok48Fb;
+      if constexpr (ofo::flash90::traceEnabled()) {
+        if (wantTri) ++ofo::flash90::traceStats().tri32Fb;
+        else ++ofo::flash90::traceStats().tok48Fb;
+      }
     }
   }
 #elif LF_OFOLD_FLASH90

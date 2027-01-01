@@ -64,47 +64,7 @@ static fp::AttnQuery makeValidTok48(int T, int B, bool hasQBias = true) {
   return q;
 }
 
-static void testEnvParsing() {
-  assert(fp::parseModeEnv(nullptr) == fp::MODE_BOTH);
-  assert(fp::parseModeEnv("") == fp::MODE_BOTH);
-  assert(fp::parseModeEnv("1") == fp::MODE_BOTH);
-  assert(fp::parseModeEnv("on") == fp::MODE_BOTH);
-  assert(fp::parseModeEnv("ON") == fp::MODE_BOTH);
-  assert(fp::parseModeEnv("true") == fp::MODE_BOTH);
-  assert(fp::parseModeEnv("yes") == fp::MODE_BOTH);
-  assert(fp::parseModeEnv("both") == fp::MODE_BOTH);
-  assert(fp::parseModeEnv("BOTH") == fp::MODE_BOTH);
-  assert(fp::parseModeEnv("3") == fp::MODE_BOTH);
-
-  assert(fp::parseModeEnv("0") == fp::MODE_OFF);
-  assert(fp::parseModeEnv("off") == fp::MODE_OFF);
-  assert(fp::parseModeEnv("OFF") == fp::MODE_OFF);
-  assert(fp::parseModeEnv("false") == fp::MODE_OFF);
-  assert(fp::parseModeEnv("FALSE") == fp::MODE_OFF);
-  assert(fp::parseModeEnv("no") == fp::MODE_OFF);
-  assert(fp::parseModeEnv("invalid") == fp::MODE_OFF);
-
-  assert(fp::parseModeEnv("tri") == fp::MODE_TRI);
-  assert(fp::parseModeEnv("TRI") == fp::MODE_TRI);
-  assert(fp::parseModeEnv("tri32") == fp::MODE_TRI);
-
-  assert(fp::parseModeEnv("tok") == fp::MODE_TOK);
-  assert(fp::parseModeEnv("TOK") == fp::MODE_TOK);
-  assert(fp::parseModeEnv("tok48") == fp::MODE_TOK);
-  assert(fp::parseModeEnv("2") == fp::MODE_TOK);
-
-  assert(!fp::parseTraceEnv(nullptr));
-  assert(!fp::parseTraceEnv(""));
-  assert(!fp::parseTraceEnv("0"));
-  assert(!fp::parseTraceEnv("false"));
-  assert(!fp::parseTraceEnv("off"));
-  assert(!fp::parseTraceEnv("no"));
-  assert(fp::parseTraceEnv("1"));
-  assert(fp::parseTraceEnv("true"));
-  assert(fp::parseTraceEnv("TRUE"));
-  assert(fp::parseTraceEnv("on"));
-  assert(fp::parseTraceEnv("yes"));
-}
+static_assert(fp::MODE_TRI == 1 && fp::MODE_TOK == 2 && fp::MODE_BOTH == 3);
 
 static void testAllTokLive() {
   assert(!fp::computeAllTokLive(nullptr, 10));
@@ -378,12 +338,11 @@ static void testLog2eBiasAndScaleMathContract() {
 }
 
 int main() {
-  testEnvParsing();
   testAllTokLive();
   testTri32Policy();
   testTok48PolicyAndDynamicBatching();
   testPairUpdateSliceCoverage();
   testLog2eBiasAndScaleMathContract();
-  std::printf("PASS: test_ofold_flash90 (env, allTokLive, Tri32, Tok48, dynamic-S, slice-coverage, log2e-math)\n");
+  std::printf("PASS: test_ofold_flash90 (allTokLive, Tri32, Tok48, dynamic-S, slice-coverage, log2e-math)\n");
   return 0;
 }
