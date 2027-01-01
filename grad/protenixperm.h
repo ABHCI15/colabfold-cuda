@@ -32,6 +32,7 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -46,6 +47,7 @@
 #include <tuple>
 #include <memory>
 #include <vector>
+#if !(defined(LF_GRAD_PX_PERM_HOST) && LF_GRAD_PX_PERM_HOST && !defined(LF_GRAD_PX_PERM_HOST_IMPL))
 #if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64))
 #include <immintrin.h>
 #if defined(__GNUC__) || defined(__clang__)
@@ -53,6 +55,7 @@
 #endif
 #elif defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
 #include <arm_neon.h>
+#endif
 #endif
 #include "of3perm.h"
 
@@ -66,72 +69,31 @@ namespace pxperm {
 
 using V3 = std::array<double, 3>;
 
+// R, t minimising sum w |R a_i + t - b_i|^2, a proper rotation (align_pred_to_true without reflection: a, the pose
+// moved; b, the target) - Horn's quaternion, no epsilon in the centroids
+struct Rigid { double R[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, t[3] = {0, 0, 0}; };
+
+inline V3 applyRigid(const Rigid& r, const V3& p) {
+  V3 o;
+  for (int q = 0; q < 3; ++q) {
+    double v = r.t[q];
+    v += r.R[q][0] * p[0];
+    v += r.R[q][1] * p[1];
+    v += r.R[q][2] * p[2];
+    o[q] = v;
+  }
+  return o;
+}
+inline double d2(const V3& a, const V3& b) {
+  const double d0 = a[0] - b[0], d1 = a[1] - b[1], d2v = a[2] - b[2];
+  double s = 0;
+  s += d0 * d0;
+  s += d1 * d1;
+  s += d2v * d2v;
+  return s;
+}
+
 namespace detail {
-
-#if defined(PXPERM_X86_RUNTIME_SIMD)
-inline bool hasAvx512F() {
-#if defined(PXPERM_FORCE_SIMD_LEVEL)
-  return (PXPERM_FORCE_SIMD_LEVEL) >= 2;
-#else
-  static const bool ok = __builtin_cpu_supports("avx512f") != 0;
-  return ok;
-#endif
-}
-inline bool hasAvx2() {
-#if defined(PXPERM_FORCE_SIMD_LEVEL)
-  return (PXPERM_FORCE_SIMD_LEVEL) >= 1;
-#else
-  static const bool ok = __builtin_cpu_supports("avx2") != 0;
-  return ok;
-#endif
-}
-inline bool hasFma() {
-#if defined(PXPERM_FORCE_SIMD_LEVEL)
-  return (PXPERM_FORCE_SIMD_LEVEL) >= 1 && (__builtin_cpu_supports("fma") != 0);
-#else
-  static const bool ok = __builtin_cpu_supports("fma") != 0;
-  return ok;
-#endif
-}
-inline int simdLevel() {
-#if defined(PXPERM_FORCE_SIMD_LEVEL)
-  return (PXPERM_FORCE_SIMD_LEVEL);
-#else
-  static const int lvl = hasAvx512F() ? 2 : (hasAvx2() ? 1 : 0);
-  return lvl;
-#endif
-}
-
-// Detect whether the enclosing translation unit contracts `a * b + c` into FMA.
-// Exact result of (1 + 2^-27)^2 - (1 + 2^-26) is 2^-54:
-//   contracted FMA returns exactly 2^-54 in ALL 4 IEEE rounding modes;
-//   non-contracted mul+add returns 0.0 (RN/RD/RZ) or 2^-52 (RU), never 2^-54.
-__attribute__((noinline))
-inline double evalFpContractProbe(double a, double b, double c) {
-  return a * b + c;
-}
-inline bool tuUsesFpContract() {
-  static const bool contracted = []() {
-    volatile double va = 1.0 + 0x1p-27;
-    volatile double vb = 1.0 + 0x1p-27;
-    volatile double vc = -(1.0 + 0x1p-26);
-    const double a = va, b = vb, c = vc;
-    return evalFpContractProbe(a, b, c) == 0x1p-54;
-  }();
-  return contracted;
-}
-#endif
-
-// Exact IEEE-754 hardware sqrt (bit-identical to std::sqrt in all 4 IEEE rounding modes for x >= 0 / +Inf / NaN).
-inline double fastSqrt(double x) {
-#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__))
-  return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(x)));
-#elif defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
-  return vgetq_lane_f64(vsqrtq_f64(vdupq_n_f64(x)), 0);
-#else
-  return std::sqrt(x);
-#endif
-}
 
 inline uint64_t packPairKey(int a, int b) {
   return (uint64_t(uint32_t(a)) << 32) | uint64_t(uint32_t(b));
@@ -207,6 +169,416 @@ struct FlatKeyTable {
     return find(key, out) ? out : -1;
   }
 };
+
+}  // namespace detail
+
+// Chain matching copies slot s at position molTok. Both ends must agree at those exact slots, including the
+// residue and atom names, even for masked atoms or positions outside the crop. Chain ids themselves can change.
+struct BondGraph {
+  using Site = std::tuple<int, int, int, int, std::string>;  // entity, position, residue, slot, name
+  using Links = std::set<std::pair<Site, Site>>;            // all directed links to one partner
+  std::vector<int> pinnedVec;
+  detail::FlatKeyTable asymToNode;
+  std::vector<int> sigId;
+  std::vector<int> selfLink;
+  std::vector<std::vector<std::pair<int, int>>> nbrs;       // per bonded node: sorted (partnerNode, linkId)
+  int numNodes = 0;
+
+  explicit BondGraph(const of3::PermInput& P) {
+    if (P.bonds.empty()) return;
+    auto site = [&](int i) {
+      const int t = i / P.dense;
+      return Site{P.ent[t], P.molTok[t], P.ri[t], i % P.dense, P.name[i]};
+    };
+    std::map<int, std::map<int, Links>> adj;
+    pinnedVec.reserve(P.bonds.size() * 2);
+    for (auto [i, j] : P.bonds) {
+      if (P.n <= 0 || P.dense <= 0 || i < 0 || j < 0 || (size_t)i >= P.name.size() || (size_t)j >= P.name.size() ||
+          P.name[i].empty() || P.name[j].empty()) throw std::invalid_argument("invalid covalent bond endpoint");
+      const int ti = i / P.dense, tj = j / P.dense;
+      if (ti >= P.n || tj >= P.n ||
+          (size_t)ti >= P.asym.size() || (size_t)tj >= P.asym.size() ||
+          (size_t)ti >= P.ent.size() || (size_t)tj >= P.ent.size() ||
+          (size_t)ti >= P.molTok.size() || (size_t)tj >= P.molTok.size() ||
+          (size_t)ti >= P.ri.size() || (size_t)tj >= P.ri.size()) {
+        throw std::invalid_argument("invalid covalent bond token index");
+      }
+      pinnedVec.push_back(i);
+      pinnedVec.push_back(j);
+      const int a = P.asym[ti], b = P.asym[tj];
+      adj[a][b].insert({site(i), site(j)});
+      adj[b][a].insert({site(j), site(i)});
+    }
+    std::sort(pinnedVec.begin(), pinnedVec.end());
+    pinnedVec.erase(std::unique(pinnedVec.begin(), pinnedVec.end()), pinnedVec.end());
+
+    numNodes = (int)adj.size();
+    asymToNode.init((size_t)numNodes);
+    int idx = 0;
+    for (const auto& [a, _] : adj) asymToNode.putOverwrite(detail::packPairKey(a, 0), idx++);
+
+    std::map<Links, int> linkIntern;
+    std::map<std::vector<int>, int> sigIntern;
+    sigId.resize((size_t)numNodes, 0);
+    selfLink.resize((size_t)numNodes, 0);
+    nbrs.resize((size_t)numNodes);
+
+    std::vector<int> sigTmp;
+    int u = 0;
+    for (const auto& [a, neighbours] : adj) {
+      nbrs[u].reserve(neighbours.size());
+      sigTmp.clear();
+      sigTmp.reserve(neighbours.size());
+      for (const auto& [b, links] : neighbours) {
+        auto [it, inserted] = linkIntern.emplace(links, (int)linkIntern.size() + 1);
+        const int lid = it->second;
+        const int v = asymToNode.get(detail::packPairKey(b, 0));
+        nbrs[u].push_back({v, lid});
+        if (v == u) selfLink[u] = lid;
+        sigTmp.push_back(lid);
+      }
+      std::sort(sigTmp.begin(), sigTmp.end());
+      auto [sit, sinserted] = sigIntern.emplace(sigTmp, (int)sigIntern.size() + 1);
+      sigId[u] = sit->second;
+      ++u;
+    }
+  }
+
+  bool empty() const { return numNodes == 0; }
+
+  int nodeOf(int asym) const {
+    return numNodes == 0 ? -1 : asymToNode.get(detail::packPairKey(asym, 0));
+  }
+
+  int linkBetween(int u, int v) const {
+    const auto& nb = nbrs[u];
+    const size_t sz = nb.size();
+    if (sz <= 8) {
+      for (size_t i = 0; i < sz; ++i) {
+        if (nb[i].first == v) return nb[i].second;
+      }
+      return 0;
+    }
+    auto it = std::lower_bound(nb.begin(), nb.end(), v,
+                               [](const std::pair<int, int>& e, int target) { return e.first < target; });
+    return (it != nb.end() && it->first == v) ? it->second : 0;
+  }
+
+  bool isPinned(int slot) const {
+    return !pinnedVec.empty() && std::binary_search(pinnedVec.begin(), pinnedVec.end(), slot);
+  }
+
+  // O(deg) compatibility check using pre-resolved bonded node indices.
+  bool compatibleNodes(int na, int ng, const int* mTo, const int* mFrom) const {
+    if (numNodes == 0) return true;
+    if (na < 0) return ng < 0;
+    if (ng < 0 || sigId[na] != sigId[ng] || selfLink[na] != selfLink[ng]) return false;
+    if (!mTo) return true;
+    for (const auto& [nb, lid] : nbrs[na]) {
+      const int h = mTo[nb];
+      if (h == -1) continue;
+      if (h < 0 || linkBetween(ng, h) != lid) return false;
+    }
+    for (const auto& [nh, lid] : nbrs[ng]) {
+      const int b = mFrom[nh];
+      if (b == -1) continue;
+      if (b < 0 || linkBetween(na, b) != lid) return false;
+    }
+    return true;
+  }
+
+  bool compatibleFast(int a, int g, const int* mTo, const int* mFrom) const {
+    if (numNodes == 0) return true;
+    return compatibleNodes(nodeOf(a), nodeOf(g), mTo, mFrom);
+  }
+
+  // Cap DFS backtracking work in preservesFast() so adversarial or highly symmetric bond graphs
+  // always terminate quickly; exceeding the budget conservatively rejects the non-identity candidate.
+  static constexpr int kDefaultMaxDfsNodes = 4096;
+  static constexpr int64_t kMaxEdgeWorkPerDfsNode = 256;
+
+  // Complete only the touched components, including chains missing from the crop.
+  bool preservesFast(const std::vector<int>& predAsyms, const std::vector<int>& matchedTruth,
+                     std::vector<int>& mTo, std::vector<int>& mFrom, std::vector<int>& todo,
+                     int maxDfsNodes = kDefaultMaxDfsNodes) const {
+    if (numNodes == 0) return true;
+    if (predAsyms.size() != matchedTruth.size()) return false;
+    mTo.assign((size_t)numNodes, -1);
+    mFrom.assign((size_t)numNodes, -1);
+    todo.clear();
+    const size_t np = predAsyms.size();
+    bool allIdentity = true;
+    for (size_t i = 0; i < np; ++i) {
+      const int na = nodeOf(predAsyms[i]);
+      const int ng = nodeOf(matchedTruth[i]);
+      if (na >= 0) {
+        if (ng < 0) return false;
+        if (mTo[na] != -1 || mFrom[ng] != -1) return false;
+        if (na != ng) allIdentity = false;
+        mTo[na] = ng;
+        mFrom[ng] = na;
+        todo.push_back(na);
+      } else if (ng >= 0) {
+        return false;
+      }
+    }
+    // Every touched bonded chain maps to itself, so the global identity extends mTo trivially.
+    if (allIdentity) return true;
+    for (int na : todo) {
+      const int ng = mTo[na];
+      if (sigId[na] != sigId[ng] || selfLink[na] != selfLink[ng]) return false;
+      for (const auto& [nb, lid] : nbrs[na]) {
+        const int h = mTo[nb];
+        if (h != -1 && (h < 0 || linkBetween(ng, h) != lid)) return false;
+      }
+      for (const auto& [nh, lid] : nbrs[ng]) {
+        const int b = mFrom[nh];
+        if (b != -1 && (b < 0 || linkBetween(na, b) != lid)) return false;
+      }
+    }
+    if (maxDfsNodes <= 0) return false;
+    int dfsNodes = 0;
+    int64_t edgeWork = 0;
+    const int64_t maxEdgeWork = (int64_t)maxDfsNodes * kMaxEdgeWorkPerDfsNode;
+    bool exhausted = false;
+    auto dfs = [&](auto& self, size_t pos) -> bool {
+      if (dfsNodes >= maxDfsNodes) {
+        exhausted = true;
+        return false;
+      }
+      ++dfsNodes;
+      const size_t baseTodo = todo.size();
+      auto rollback = [&]() {
+        while (todo.size() > baseTodo) {
+          const int u = todo.back();
+          todo.pop_back();
+          const int v = mTo[u];
+          mTo[u] = -1;
+          mFrom[v] = -1;
+        }
+      };
+      while (pos < todo.size()) {
+        const int na = todo[pos], ng = mTo[na];
+        edgeWork += (int64_t)nbrs[na].size() + 1;
+        if (edgeWork > maxEdgeWork) {
+          exhausted = true;
+          rollback();
+          return false;
+        }
+        int bestNb = -1, bestLid = 0, bestFirstCand = -1;
+        int bestCount = std::numeric_limits<int>::max();
+        for (const auto& [nb, lid] : nbrs[na]) {
+          if (mTo[nb] != -1) continue;
+          edgeWork += (int64_t)nbrs[nb].size() + (int64_t)nbrs[ng].size() + 1;
+          if (edgeWork > maxEdgeWork) {
+            exhausted = true;
+            rollback();
+            return false;
+          }
+          bool hasUnmappedNbr = false;
+          for (const auto& [nb2, _] : nbrs[nb]) {
+            if (nb2 != nb && mTo[nb2] == -1) { hasUnmappedNbr = true; break; }
+          }
+          int firstCand = -1, candCount = 0;
+          for (const auto& [nh, otherLid] : nbrs[ng]) {
+            if (mFrom[nh] != -1 || lid != otherLid) continue;
+            edgeWork += (int64_t)nbrs[nb].size() + (int64_t)nbrs[nh].size() + 1;
+            if (edgeWork > maxEdgeWork) {
+              exhausted = true;
+              rollback();
+              return false;
+            }
+            if (!compatibleNodes(nb, nh, mTo.data(), mFrom.data())) continue;
+            if (candCount == 0) firstCand = nh;
+            ++candCount;
+            // All non-self neighbors of nb (and hence of every compatible nh) are already mapped,
+            // so any compatible candidates are strict graph automorphisms (interchangeable twins).
+            if (!hasUnmappedNbr) break;
+            if (candCount >= bestCount) break;
+          }
+          if (candCount == 0) {
+            rollback();
+            return false;
+          }
+          if (candCount < bestCount) {
+            bestNb = nb;
+            bestLid = lid;
+            bestFirstCand = firstCand;
+            bestCount = candCount;
+            if (bestCount == 1) break;
+          }
+        }
+        if (bestNb < 0) {
+          ++pos;
+          continue;
+        }
+        if (bestCount == 1) {
+          mTo[bestNb] = bestFirstCand;
+          mFrom[bestFirstCand] = bestNb;
+          todo.push_back(bestNb);
+          continue;
+        }
+        edgeWork += (int64_t)nbrs[ng].size() + 1;
+        if (edgeWork > maxEdgeWork) {
+          exhausted = true;
+          rollback();
+          return false;
+        }
+        for (const auto& [nh, otherLid] : nbrs[ng]) {
+          if (mFrom[nh] != -1 || bestLid != otherLid) continue;
+          edgeWork += (int64_t)nbrs[bestNb].size() + (int64_t)nbrs[nh].size() + 1;
+          if (edgeWork > maxEdgeWork) {
+            exhausted = true;
+            rollback();
+            return false;
+          }
+          if (!compatibleNodes(bestNb, nh, mTo.data(), mFrom.data())) continue;
+          mTo[bestNb] = nh;
+          mFrom[nh] = bestNb;
+          todo.push_back(bestNb);
+          if (self(self, pos)) return true;
+          todo.pop_back();
+          mTo[bestNb] = -1;
+          mFrom[nh] = -1;
+          if (exhausted) {
+            rollback();
+            return false;
+          }
+        }
+        rollback();
+        return false;
+      }
+      return true;
+    };
+    return dfs(dfs, 0);
+  }
+};
+
+struct Report {
+  bool symmetric = false, failed = false, permuted = false, reverted = false;
+  int anchorPred = -1;                 // the predicted anchor molecule (asym)
+  std::vector<int> anchorCandidates;   // the molecules random.choice chose among, in Protenix's order
+  std::map<int, int> match;            // predicted asym -> truth asym (as applied)
+  double permutedRmsd = NAN, unpermutedRmsd = NAN;
+  int residuesWithSymmetry = 0, residuesPermuted = 0;
+  std::string text;
+};
+
+// With a host object, only that translation unit sees the ISA-specific
+// implementation. Keep the header-only path for standalone callers.
+#define PXPERM_HAS_DISPATCH_API 1
+#if defined(LF_GRAD_PX_PERM_HOST) && LF_GRAD_PX_PERM_HOST && !defined(LF_GRAD_PX_PERM_HOST_IMPL)
+void setSimdTierCap(int cap) noexcept;
+int simdTierCap() noexcept;
+const char* activeDispatchTier() noexcept;
+Rigid kabschPtr(const V3* __restrict__ ap, const V3* __restrict__ bp, const double* __restrict__ wp, size_t n);
+Rigid kabsch(const std::vector<V3>& a, const std::vector<V3>& b, const std::vector<double>& w);
+double alignedRmsdPtr(const V3* __restrict__ ap, const V3* __restrict__ bp, const double* __restrict__ mp,
+                      size_t n, double eps, Rigid& outRigid);
+double alignedRmsd(const std::vector<V3>& pd, const std::vector<V3>& gt, const std::vector<double>& mask,
+                   double eps);
+Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep, const std::vector<double>& xp,
+                    std::vector<double>& xtOut, std::vector<double>& gmOut, const std::function<int(int)>& choice,
+                    bool spatial, std::string* reportText = nullptr);
+Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep, const std::vector<double>& xp,
+                    std::vector<double>& xtOut, std::vector<double>& gmOut, std::mt19937_64& gen, bool spatial,
+                    std::string* reportText = nullptr);
+#else
+#ifdef LF_GRAD_PX_PERM_HOST_IMPL
+#define PXPERM_API
+#else
+#define PXPERM_API inline
+#endif
+
+namespace detail {
+
+// Runtime tier cap:
+//   < 0 : uncapped (auto hardware dispatch)
+//     0 : scalar
+//     1 : AVX2 (with FMA if CPU supports FMA)
+//     2 : AVX-512F (up to AVX-512F if CPU supports AVX-512F)
+//     3 : AVX2 without FMA
+// Hardware CPUID checks always remain enforced (caps can only lower the tier).
+inline std::atomic<int>& simdTierCapRef() noexcept {
+  static std::atomic<int> cap{-1};
+  return cap;
+}
+#if defined(PXPERM_X86_RUNTIME_SIMD)
+inline int effectiveTierCap() noexcept {
+  int cap = simdTierCapRef().load(std::memory_order_relaxed);
+#if defined(PXPERM_FORCE_SIMD_LEVEL)
+  const int compileCap = (PXPERM_FORCE_SIMD_LEVEL);
+  if (cap < 0) {
+    cap = compileCap;
+  } else if (compileCap == 0) {
+    cap = 0;
+  } else if (compileCap == 1 && cap == 2) {
+    cap = 1;
+  }
+#endif
+  return cap;
+}
+inline bool hwAvx512F() noexcept {
+  static const bool ok = __builtin_cpu_supports("avx512f") != 0;
+  return ok;
+}
+inline bool hwAvx2() noexcept {
+  static const bool ok = __builtin_cpu_supports("avx2") != 0;
+  return ok;
+}
+inline bool hwFma() noexcept {
+  static const bool ok = __builtin_cpu_supports("fma") != 0;
+  return ok;
+}
+inline bool hasAvx512F() noexcept {
+  const int cap = effectiveTierCap();
+  return hwAvx512F() && (cap < 0 || cap == 2);
+}
+inline bool hasAvx2() noexcept {
+  const int cap = effectiveTierCap();
+  return hwAvx2() && (cap != 0);
+}
+inline bool hasFma() noexcept {
+  const int cap = effectiveTierCap();
+  return hwFma() && (cap != 0) && (cap != 3);
+}
+inline int simdLevel() noexcept {
+  if (hasAvx512F()) return 2;
+  if (hasAvx2()) return 1;
+  return 0;
+}
+
+// Detect whether the enclosing translation unit contracts `a * b + c` into FMA.
+// Exact result of (1 + 2^-27)^2 - (1 + 2^-26) is 2^-54:
+//   contracted FMA returns exactly 2^-54 in ALL 4 IEEE rounding modes;
+//   non-contracted mul+add returns 0.0 (RN/RD/RZ) or 2^-52 (RU), never 2^-54.
+__attribute__((noinline))
+inline double evalFpContractProbe(double a, double b, double c) {
+  return a * b + c;
+}
+inline bool tuUsesFpContract() {
+  static const bool contracted = []() {
+    volatile double va = 1.0 + 0x1p-27;
+    volatile double vb = 1.0 + 0x1p-27;
+    volatile double vc = -(1.0 + 0x1p-26);
+    const double a = va, b = vb, c = vc;
+    return evalFpContractProbe(a, b, c) == 0x1p-54;
+  }();
+  return contracted;
+}
+#endif
+
+// Exact IEEE-754 hardware sqrt (bit-identical to std::sqrt in all 4 IEEE rounding modes for x >= 0 / +Inf / NaN).
+inline double fastSqrt(double x) {
+#if !defined(__CUDACC__) && (defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__))
+  return _mm_cvtsd_f64(_mm_sqrt_sd(_mm_setzero_pd(), _mm_set_sd(x)));
+#elif defined(__ARM_NEON) && (defined(__aarch64__) || defined(_M_ARM64)) && !defined(__CUDACC__)
+  return vgetq_lane_f64(vsqrtq_f64(vdupq_n_f64(x)), 0);
+#else
+  return std::sqrt(x);
+#endif
+}
+
 
 inline uint64_t hashStr64(std::string_view sv) {
   const size_t len = sv.size();
@@ -1825,9 +2197,6 @@ inline void transformPointsAvx2Fma(const double* __restrict__ px, const double* 
 
 }  // namespace detail
 
-// R, t minimising sum w |R a_i + t - b_i|^2, a proper rotation (align_pred_to_true without reflection: a, the pose
-// moved; b, the target) - Horn's quaternion, no epsilon in the centroids
-struct Rigid { double R[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}, t[3] = {0, 0, 0}; };
 
 namespace detail {
 
@@ -2082,7 +2451,24 @@ inline double alignedRmsdSoa(const double* __restrict__ ax, const double* __rest
 
 }  // namespace detail
 
-inline Rigid kabschPtr(const V3* __restrict__ ap, const V3* __restrict__ bp, const double* __restrict__ wp, size_t n) {
+PXPERM_API void setSimdTierCap(int cap) noexcept {
+  detail::simdTierCapRef().store(cap, std::memory_order_relaxed);
+}
+PXPERM_API int simdTierCap() noexcept {
+  return detail::simdTierCapRef().load(std::memory_order_relaxed);
+}
+PXPERM_API const char* activeDispatchTier() noexcept {
+#if defined(PXPERM_X86_RUNTIME_SIMD)
+  const int sl = detail::simdLevel();
+  if (sl >= 2) return "AVX-512F";
+  if (sl == 1) return detail::hasFma() ? "AVX2+FMA" : "AVX2";
+  return "scalar";
+#else
+  return "scalar";
+#endif
+}
+
+PXPERM_API Rigid kabschPtr(const V3* __restrict__ ap, const V3* __restrict__ bp, const double* __restrict__ wp, size_t n) {
   Rigid r;
   double ca0 = 0, ca1 = 0, ca2 = 0, cb0 = 0, cb1 = 0, cb2 = 0, sw = 0;
   for (size_t i = 0; i < n; ++i) {
@@ -2121,34 +2507,15 @@ inline Rigid kabschPtr(const V3* __restrict__ ap, const V3* __restrict__ bp, con
   detail::kabschFromCov(s00, s01, s02, s10, s11, s12, s20, s21, s22, ca0, ca1, ca2, cb0, cb1, cb2, r);
   return r;
 }
-inline Rigid kabsch(const std::vector<V3>& a, const std::vector<V3>& b, const std::vector<double>& w) {
+PXPERM_API Rigid kabsch(const std::vector<V3>& a, const std::vector<V3>& b, const std::vector<double>& w) {
   if (a.size() != b.size() || a.size() != w.size()) {
     throw std::invalid_argument("pxperm::kabsch: mismatched input vector sizes");
   }
   return kabschPtr(a.data(), b.data(), w.data(), a.size());
 }
-inline V3 applyRigid(const Rigid& r, const V3& p) {
-  V3 o;
-  for (int q = 0; q < 3; ++q) {
-    double v = r.t[q];
-    v += r.R[q][0] * p[0];
-    v += r.R[q][1] * p[1];
-    v += r.R[q][2] * p[2];
-    o[q] = v;
-  }
-  return o;
-}
-inline double d2(const V3& a, const V3& b) {
-  const double d0 = a[0] - b[0], d1 = a[1] - b[1], d2v = a[2] - b[2];
-  double s = 0;
-  s += d0 * d0;
-  s += d1 * d1;
-  s += d2v * d2v;
-  return s;
-}
 
 // self_aligned_rmsd: the prediction aligned onto the truth over the mask, sqrt(sum mask |.|^2 / sum mask + eps)
-inline double alignedRmsdPtr(const V3* __restrict__ ap, const V3* __restrict__ bp, const double* __restrict__ mp,
+PXPERM_API double alignedRmsdPtr(const V3* __restrict__ ap, const V3* __restrict__ bp, const double* __restrict__ mp,
                              size_t n, double eps, Rigid& outRigid) {
   double sw = 0, swPos = 0, ca0 = 0, ca1 = 0, ca2 = 0, cb0 = 0, cb1 = 0, cb2 = 0;
   for (size_t i = 0; i < n; ++i) {
@@ -2237,7 +2604,7 @@ inline double alignedRmsdPtr(const V3* __restrict__ ap, const V3* __restrict__ b
   }
   return std::hypot(std::ldexp(std::sqrt(ss / sumW), -ed), std::sqrt(eps));
 }
-inline double alignedRmsd(const std::vector<V3>& pd, const std::vector<V3>& gt, const std::vector<double>& mask, double eps) {
+PXPERM_API double alignedRmsd(const std::vector<V3>& pd, const std::vector<V3>& gt, const std::vector<double>& mask, double eps) {
   if (pd.size() != gt.size() || pd.size() != mask.size()) {
     throw std::invalid_argument("pxperm::alignedRmsd: mismatched input vector sizes");
   }
@@ -2245,303 +2612,12 @@ inline double alignedRmsd(const std::vector<V3>& pd, const std::vector<V3>& gt, 
   return alignedRmsdPtr(pd.data(), gt.data(), mask.data(), pd.size(), eps, r);
 }
 
-// Chain matching copies slot s at position molTok. Both ends must agree at those exact slots, including the
-// residue and atom names, even for masked atoms or positions outside the crop. Chain ids themselves can change.
-struct BondGraph {
-  using Site = std::tuple<int, int, int, int, std::string>;  // entity, position, residue, slot, name
-  using Links = std::set<std::pair<Site, Site>>;            // all directed links to one partner
-  std::vector<int> pinnedVec;
-  detail::FlatKeyTable asymToNode;
-  std::vector<int> sigId;
-  std::vector<int> selfLink;
-  std::vector<std::vector<std::pair<int, int>>> nbrs;       // per bonded node: sorted (partnerNode, linkId)
-  int numNodes = 0;
-
-  explicit BondGraph(const of3::PermInput& P) {
-    if (P.bonds.empty()) return;
-    auto site = [&](int i) {
-      const int t = i / P.dense;
-      return Site{P.ent[t], P.molTok[t], P.ri[t], i % P.dense, P.name[i]};
-    };
-    std::map<int, std::map<int, Links>> adj;
-    pinnedVec.reserve(P.bonds.size() * 2);
-    for (auto [i, j] : P.bonds) {
-      if (P.n <= 0 || P.dense <= 0 || i < 0 || j < 0 || (size_t)i >= P.name.size() || (size_t)j >= P.name.size() ||
-          P.name[i].empty() || P.name[j].empty()) throw std::invalid_argument("invalid covalent bond endpoint");
-      const int ti = i / P.dense, tj = j / P.dense;
-      if (ti >= P.n || tj >= P.n ||
-          (size_t)ti >= P.asym.size() || (size_t)tj >= P.asym.size() ||
-          (size_t)ti >= P.ent.size() || (size_t)tj >= P.ent.size() ||
-          (size_t)ti >= P.molTok.size() || (size_t)tj >= P.molTok.size() ||
-          (size_t)ti >= P.ri.size() || (size_t)tj >= P.ri.size()) {
-        throw std::invalid_argument("invalid covalent bond token index");
-      }
-      pinnedVec.push_back(i);
-      pinnedVec.push_back(j);
-      const int a = P.asym[ti], b = P.asym[tj];
-      adj[a][b].insert({site(i), site(j)});
-      adj[b][a].insert({site(j), site(i)});
-    }
-    std::sort(pinnedVec.begin(), pinnedVec.end());
-    pinnedVec.erase(std::unique(pinnedVec.begin(), pinnedVec.end()), pinnedVec.end());
-
-    numNodes = (int)adj.size();
-    asymToNode.init((size_t)numNodes);
-    int idx = 0;
-    for (const auto& [a, _] : adj) asymToNode.putOverwrite(detail::packPairKey(a, 0), idx++);
-
-    std::map<Links, int> linkIntern;
-    std::map<std::vector<int>, int> sigIntern;
-    sigId.resize((size_t)numNodes, 0);
-    selfLink.resize((size_t)numNodes, 0);
-    nbrs.resize((size_t)numNodes);
-
-    std::vector<int> sigTmp;
-    int u = 0;
-    for (const auto& [a, neighbours] : adj) {
-      nbrs[u].reserve(neighbours.size());
-      sigTmp.clear();
-      sigTmp.reserve(neighbours.size());
-      for (const auto& [b, links] : neighbours) {
-        auto [it, inserted] = linkIntern.emplace(links, (int)linkIntern.size() + 1);
-        const int lid = it->second;
-        const int v = asymToNode.get(detail::packPairKey(b, 0));
-        nbrs[u].push_back({v, lid});
-        if (v == u) selfLink[u] = lid;
-        sigTmp.push_back(lid);
-      }
-      std::sort(sigTmp.begin(), sigTmp.end());
-      auto [sit, sinserted] = sigIntern.emplace(sigTmp, (int)sigIntern.size() + 1);
-      sigId[u] = sit->second;
-      ++u;
-    }
-  }
-
-  bool empty() const { return numNodes == 0; }
-
-  int nodeOf(int asym) const {
-    return numNodes == 0 ? -1 : asymToNode.get(detail::packPairKey(asym, 0));
-  }
-
-  int linkBetween(int u, int v) const {
-    const auto& nb = nbrs[u];
-    const size_t sz = nb.size();
-    if (sz <= 8) {
-      for (size_t i = 0; i < sz; ++i) {
-        if (nb[i].first == v) return nb[i].second;
-      }
-      return 0;
-    }
-    auto it = std::lower_bound(nb.begin(), nb.end(), v,
-                               [](const std::pair<int, int>& e, int target) { return e.first < target; });
-    return (it != nb.end() && it->first == v) ? it->second : 0;
-  }
-
-  bool isPinned(int slot) const {
-    return !pinnedVec.empty() && std::binary_search(pinnedVec.begin(), pinnedVec.end(), slot);
-  }
-
-  // O(deg) compatibility check using pre-resolved bonded node indices.
-  bool compatibleNodes(int na, int ng, const int* mTo, const int* mFrom) const {
-    if (numNodes == 0) return true;
-    if (na < 0) return ng < 0;
-    if (ng < 0 || sigId[na] != sigId[ng] || selfLink[na] != selfLink[ng]) return false;
-    if (!mTo) return true;
-    for (const auto& [nb, lid] : nbrs[na]) {
-      const int h = mTo[nb];
-      if (h == -1) continue;
-      if (h < 0 || linkBetween(ng, h) != lid) return false;
-    }
-    for (const auto& [nh, lid] : nbrs[ng]) {
-      const int b = mFrom[nh];
-      if (b == -1) continue;
-      if (b < 0 || linkBetween(na, b) != lid) return false;
-    }
-    return true;
-  }
-
-  bool compatibleFast(int a, int g, const int* mTo, const int* mFrom) const {
-    if (numNodes == 0) return true;
-    return compatibleNodes(nodeOf(a), nodeOf(g), mTo, mFrom);
-  }
-
-  // Cap DFS backtracking work in preservesFast() so adversarial or highly symmetric bond graphs
-  // always terminate quickly; exceeding the budget conservatively rejects the non-identity candidate.
-  static constexpr int kDefaultMaxDfsNodes = 4096;
-  static constexpr int64_t kMaxEdgeWorkPerDfsNode = 256;
-
-  // Complete only the touched components, including chains missing from the crop.
-  bool preservesFast(const std::vector<int>& predAsyms, const std::vector<int>& matchedTruth,
-                     std::vector<int>& mTo, std::vector<int>& mFrom, std::vector<int>& todo,
-                     int maxDfsNodes = kDefaultMaxDfsNodes) const {
-    if (numNodes == 0) return true;
-    if (predAsyms.size() != matchedTruth.size()) return false;
-    mTo.assign((size_t)numNodes, -1);
-    mFrom.assign((size_t)numNodes, -1);
-    todo.clear();
-    const size_t np = predAsyms.size();
-    bool allIdentity = true;
-    for (size_t i = 0; i < np; ++i) {
-      const int na = nodeOf(predAsyms[i]);
-      const int ng = nodeOf(matchedTruth[i]);
-      if (na >= 0) {
-        if (ng < 0) return false;
-        if (mTo[na] != -1 || mFrom[ng] != -1) return false;
-        if (na != ng) allIdentity = false;
-        mTo[na] = ng;
-        mFrom[ng] = na;
-        todo.push_back(na);
-      } else if (ng >= 0) {
-        return false;
-      }
-    }
-    // Every touched bonded chain maps to itself, so the global identity extends mTo trivially.
-    if (allIdentity) return true;
-    for (int na : todo) {
-      const int ng = mTo[na];
-      if (sigId[na] != sigId[ng] || selfLink[na] != selfLink[ng]) return false;
-      for (const auto& [nb, lid] : nbrs[na]) {
-        const int h = mTo[nb];
-        if (h != -1 && (h < 0 || linkBetween(ng, h) != lid)) return false;
-      }
-      for (const auto& [nh, lid] : nbrs[ng]) {
-        const int b = mFrom[nh];
-        if (b != -1 && (b < 0 || linkBetween(na, b) != lid)) return false;
-      }
-    }
-    if (maxDfsNodes <= 0) return false;
-    int dfsNodes = 0;
-    int64_t edgeWork = 0;
-    const int64_t maxEdgeWork = (int64_t)maxDfsNodes * kMaxEdgeWorkPerDfsNode;
-    bool exhausted = false;
-    auto dfs = [&](auto& self, size_t pos) -> bool {
-      if (dfsNodes >= maxDfsNodes) {
-        exhausted = true;
-        return false;
-      }
-      ++dfsNodes;
-      const size_t baseTodo = todo.size();
-      auto rollback = [&]() {
-        while (todo.size() > baseTodo) {
-          const int u = todo.back();
-          todo.pop_back();
-          const int v = mTo[u];
-          mTo[u] = -1;
-          mFrom[v] = -1;
-        }
-      };
-      while (pos < todo.size()) {
-        const int na = todo[pos], ng = mTo[na];
-        edgeWork += (int64_t)nbrs[na].size() + 1;
-        if (edgeWork > maxEdgeWork) {
-          exhausted = true;
-          rollback();
-          return false;
-        }
-        int bestNb = -1, bestLid = 0, bestFirstCand = -1;
-        int bestCount = std::numeric_limits<int>::max();
-        for (const auto& [nb, lid] : nbrs[na]) {
-          if (mTo[nb] != -1) continue;
-          edgeWork += (int64_t)nbrs[nb].size() + (int64_t)nbrs[ng].size() + 1;
-          if (edgeWork > maxEdgeWork) {
-            exhausted = true;
-            rollback();
-            return false;
-          }
-          bool hasUnmappedNbr = false;
-          for (const auto& [nb2, _] : nbrs[nb]) {
-            if (nb2 != nb && mTo[nb2] == -1) { hasUnmappedNbr = true; break; }
-          }
-          int firstCand = -1, candCount = 0;
-          for (const auto& [nh, otherLid] : nbrs[ng]) {
-            if (mFrom[nh] != -1 || lid != otherLid) continue;
-            edgeWork += (int64_t)nbrs[nb].size() + (int64_t)nbrs[nh].size() + 1;
-            if (edgeWork > maxEdgeWork) {
-              exhausted = true;
-              rollback();
-              return false;
-            }
-            if (!compatibleNodes(nb, nh, mTo.data(), mFrom.data())) continue;
-            if (candCount == 0) firstCand = nh;
-            ++candCount;
-            // All non-self neighbors of nb (and hence of every compatible nh) are already mapped,
-            // so any compatible candidates are strict graph automorphisms (interchangeable twins).
-            if (!hasUnmappedNbr) break;
-            if (candCount >= bestCount) break;
-          }
-          if (candCount == 0) {
-            rollback();
-            return false;
-          }
-          if (candCount < bestCount) {
-            bestNb = nb;
-            bestLid = lid;
-            bestFirstCand = firstCand;
-            bestCount = candCount;
-            if (bestCount == 1) break;
-          }
-        }
-        if (bestNb < 0) {
-          ++pos;
-          continue;
-        }
-        if (bestCount == 1) {
-          mTo[bestNb] = bestFirstCand;
-          mFrom[bestFirstCand] = bestNb;
-          todo.push_back(bestNb);
-          continue;
-        }
-        edgeWork += (int64_t)nbrs[ng].size() + 1;
-        if (edgeWork > maxEdgeWork) {
-          exhausted = true;
-          rollback();
-          return false;
-        }
-        for (const auto& [nh, otherLid] : nbrs[ng]) {
-          if (mFrom[nh] != -1 || bestLid != otherLid) continue;
-          edgeWork += (int64_t)nbrs[bestNb].size() + (int64_t)nbrs[nh].size() + 1;
-          if (edgeWork > maxEdgeWork) {
-            exhausted = true;
-            rollback();
-            return false;
-          }
-          if (!compatibleNodes(bestNb, nh, mTo.data(), mFrom.data())) continue;
-          mTo[bestNb] = nh;
-          mFrom[nh] = bestNb;
-          todo.push_back(bestNb);
-          if (self(self, pos)) return true;
-          todo.pop_back();
-          mTo[bestNb] = -1;
-          mFrom[nh] = -1;
-          if (exhausted) {
-            rollback();
-            return false;
-          }
-        }
-        rollback();
-        return false;
-      }
-      return true;
-    };
-    return dfs(dfs, 0);
-  }
-};
-
-struct Report {
-  bool symmetric = false, failed = false, permuted = false, reverted = false;
-  int anchorPred = -1;                 // the predicted anchor molecule (asym)
-  std::vector<int> anchorCandidates;   // the molecules random.choice chose among, in Protenix's order
-  std::map<int, int> match;            // predicted asym -> truth asym (as applied)
-  double permutedRmsd = NAN, unpermutedRmsd = NAN;
-  int residuesWithSymmetry = 0, residuesPermuted = 0;
-  std::string text;
-};
 
 // The permuted truth for a prediction over tokens `keep` (indices into the whole entry P, ascending) at positions xp
 // (the crop's dense layout, [keep.size() * dense * 3]): xtOut/gmOut in that layout. `spatial`: the crop was spatial
 // (Protenix's "spatial" in crop_method - SpatialCropping or SpatialInterfaceCropping), so the truth holds only the
 // crop's molecules. `choice(n)` is random.choice's index in [0, n).
-inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep, const std::vector<double>& xp,
+PXPERM_API Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep, const std::vector<double>& xp,
                            std::vector<double>& xtOut, std::vector<double>& gmOut, const std::function<int(int)>& choice,
                            bool spatial, std::string* reportText = nullptr) {
   Report R;
@@ -2605,6 +2681,8 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
     std::vector<double> soaBuf;
     std::vector<double> transCentBuf;
     std::vector<Atom> atoms;
+    std::vector<V3> pdAos, xtAos, xuAos;
+    std::vector<double> gmAos, guAos;
     std::vector<int> ent;
     std::vector<int> copyToks;
     std::vector<int> copyLblToks;
@@ -3309,9 +3387,16 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
 
       // SoA lazy memoized (predMolIdx, entityCopyIdx) -> raw GT centroid (L1-resident contiguous arrays).
       std::vector<uint32_t> pairOff((size_t)numPredMols + 1, 0);
+      int maxLabelEntCopies = 0;
       for (int pi = 0; pi < numPredMols; ++pi) {
-        pairOff[pi + 1] = pairOff[pi] + (uint32_t)labelEntAsyms[predMols[pi].ent].size();
+        const int nC = (int)labelEntAsyms[predMols[pi].ent].size();
+        if (nC > maxLabelEntCopies) maxLabelEntCopies = nC;
+        pairOff[pi + 1] = pairOff[pi] + (uint32_t)nC;
       }
+      bool useF32Prefilter = false;
+#if defined(PXPERM_X86_RUNTIME_SIMD)
+      useF32Prefilter = (detail::simdLevel() >= 1 && maxLabelEntCopies >= 8);
+#endif
       const size_t totPairs = pairOff[numPredMols];
       // state: 0=uninit, 1=all-resolved & finite (uses predAllMean[pi]), 2=missing labelTok, 3=partial or exactOnly
       const bool usePairTls = (totPairs <= 65536);
@@ -3333,9 +3418,11 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
       pairGx.resize(totPairs);
       pairGy.resize(totPairs);
       pairGz.resize(totPairs);
-      pairGxF.resize(totPairs);
-      pairGyF.resize(totPairs);
-      pairGzF.resize(totPairs);
+      if (useF32Prefilter) {
+        pairGxF.resize(totPairs);
+        pairGyF.resize(totPairs);
+        pairGzF.resize(totPairs);
+      }
       pairMeta.resize(totPairs);
       // Fast per-pi summary once every copy of predMols[pi].ent is initialized in state 1.
       std::vector<uint8_t> piFastReady((size_t)numPredMols, 0);  // 0=unknown, 1=all copies state==1, 2=mixed
@@ -3357,7 +3444,7 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
           const double invC = 1.0 / (double)cnt;
           const double gxm = rawGc0 * invC, gym = rawGc1 * invC, gzm = rawGc2 * invC;
           pairGx[idx] = gxm; pairGy[idx] = gym; pairGz[idx] = gzm;
-          pairGxF[idx] = (float)gxm; pairGyF[idx] = (float)gym; pairGzF[idx] = (float)gzm;
+          if (useF32Prefilter) { pairGxF[idx] = (float)gxm; pairGyF[idx] = (float)gym; pairGzF[idx] = (float)gzm; }
           double maxPc = 0.0;
           if (allRes) {
             pm.pcMean = predAllMean[pi];
@@ -3511,7 +3598,11 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
             // unpacks cent[d * rowStride + c] once (L2-resident), then loops pj OUTER / c INNER with
             // unit-stride AVX-512F/AVX2 loads+stores and skips 48B/pair pairMeta writes completely.
             const LabelDense& ld0 = lblDense[entGis[0]];
-            bool uniformDense = ld0.dense && ld0.span > 0 && ld0.span <= 8192;
+            bool wantTransposed = false;
+#if defined(PXPERM_X86_RUNTIME_SIMD)
+            wantTransposed = (detail::simdLevel() >= 1 && nEntC >= 8);
+#endif
+            bool uniformDense = wantTransposed && ld0.dense && ld0.span > 0 && ld0.span <= 8192;
             const int uMinMt = ld0.minMt, uSpan = ld0.span;
             const size_t rowStride = ((size_t)nEntC + 7) & ~(size_t)7;
             const size_t planeSz = (size_t)uSpan * rowStride;
@@ -3681,7 +3772,7 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
                         const double invC = promInvCnt[k];
                         const double gxm = rawGc0 * invC, gym = rawGc1 * invC, gzm = rawGc2 * invC;
                         pairGx[idx] = gxm; pairGy[idx] = gym; pairGz[idx] = gzm;
-                        pairGxF[idx] = (float)gxm; pairGyF[idx] = (float)gym; pairGzF[idx] = (float)gzm;
+                        if (useF32Prefilter) { pairGxF[idx] = (float)gxm; pairGyF[idx] = (float)gym; pairGzF[idx] = (float)gzm; }
                         PairMeta& pm = pairMeta[idx];
                         pm.pcMean = predAllMean[pj];
                         pm.resolvedCount = (int32_t)nMts;
@@ -3799,7 +3890,7 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
       std::vector<uint8_t> isFree((size_t)numLabelMols, 1);
       std::vector<double> copyUsedInf((size_t)numLabelMols, 0.0);
       std::vector<double> copyUsedBuf;
-      std::vector<float> copyUsedInfF((size_t)numLabelMols, 0.0f);
+      std::vector<float> copyUsedInfF(useF32Prefilter ? (size_t)numLabelMols : 0, 0.0f);
       std::vector<float> copyUsedBufF;
       std::vector<int> matchedTruth((size_t)numPredMols);
       std::vector<int> matchedCopy((size_t)numPredMols);
@@ -3889,9 +3980,9 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
         const int probeEnt = predMols[probePi].ent;
         const int probeN = (int)labelEntAsyms[probeEnt].size();
         const uint32_t probeOff = pairOff[probePi];
-        const float* probeGxF = pairGxF.data() + probeOff;
-        const float* probeGyF = pairGyF.data() + probeOff;
-        const float* probeGzF = pairGzF.data() + probeOff;
+        const float* probeGxF = useF32Prefilter ? (pairGxF.data() + probeOff) : nullptr;
+        const float* probeGyF = useF32Prefilter ? (pairGyF.data() + probeOff) : nullptr;
+        const float* probeGzF = useF32Prefilter ? (pairGzF.data() + probeOff) : nullptr;
         const double* probeGx = pairGx.data() + probeOff;
         const double* probeGy = pairGy.data() + probeOff;
         const double* probeGz = pairGz.data() + probeOff;
@@ -3916,9 +4007,9 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
           const int skipIdx = probeSameEnt ? gc : -1;
           double pd2 = kInf;
 #if defined(PXPERM_X86_RUNTIME_SIMD)
-          if (psl >= 2 && probeN >= 8 && std::fabs(qx) <= 1e6 && std::fabs(qy) <= 1e6 && std::fabs(qz) <= 1e6) {
+          if (useF32Prefilter && psl >= 2 && probeN >= 8 && std::fabs(qx) <= 1e6 && std::fabs(qy) <= 1e6 && std::fabs(qz) <= 1e6) {
             pd2 = (double)detail::minD2F32Avx512(probeGxF, probeGyF, probeGzF, probeN, skipIdx, (float)qx, (float)qy, (float)qz);
-          } else if (psl >= 1 && probeN >= 8 && std::fabs(qx) <= 1e6 && std::fabs(qy) <= 1e6 && std::fabs(qz) <= 1e6) {
+          } else if (useF32Prefilter && psl >= 1 && probeN >= 8 && std::fabs(qx) <= 1e6 && std::fabs(qy) <= 1e6 && std::fabs(qz) <= 1e6) {
             pd2 = (double)detail::minD2F32Avx2(probeGxF, probeGyF, probeGzF, probeN, skipIdx, (float)qx, (float)qy, (float)qz);
           } else
 #endif
@@ -3968,10 +4059,12 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
 
         std::fill(isFree.begin(), isFree.end(), (uint8_t)1);
         std::fill(copyUsedInf.begin(), copyUsedInf.end(), 0.0);
-        std::fill(copyUsedInfF.begin(), copyUsedInfF.end(), 0.0f);
         isFree[gaGi] = 0;
         copyUsedInf[gaGi] = kInf;
-        copyUsedInfF[gaGi] = kInfF;
+        if (useF32Prefilter) {
+          std::fill(copyUsedInfF.begin(), copyUsedInfF.end(), 0.0f);
+          copyUsedInfF[gaGi] = kInfF;
+        }
         matchedTruth[paPi] = ga;
         matchedCopy[paPi] = gaCopy;
         matchedCentLb[paPi] = 0.0;
@@ -3996,7 +4089,7 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
                 const int nhGi = bondNodeToLabelGi[nh];
                 if (nhGi >= 0) {
                   copyUsedInf[nhGi] = kInf;
-                  copyUsedInfF[nhGi] = kInfF;
+                  if (useF32Prefilter) copyUsedInfF[nhGi] = kInfF;
                 }
               }
             }
@@ -4057,7 +4150,7 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
               }
               isFree[bgi] = 0;
               copyUsedInf[bgi] = kInf;
-              copyUsedInfF[bgi] = kInfF;
+              if (useF32Prefilter) copyUsedInfF[bgi] = kInfF;
               ++matchedCount;
               if (hasB) {
                 const int nbg = labelBondNode[bgi];
@@ -4075,7 +4168,7 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
                       const int nhGi = bondNodeToLabelGi[nh];
                       if (nhGi >= 0) {
                         copyUsedInf[nhGi] = kInf;
-                        copyUsedInfF[nhGi] = kInfF;
+                        if (useF32Prefilter) copyUsedInfF[nhGi] = kInfF;
                       }
                     }
                   }
@@ -4086,7 +4179,7 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
 #if defined(PXPERM_X86_RUNTIME_SIMD)
             const int sl = detail::simdLevel();
             // Certified 16-wide AVX-512F / 8-wide AVX2 float32 prefilter for >= 8 copies with moderate coordinates.
-            if (sl >= 1 && nEntC >= 8 && tAbsMax <= 1e6 && predAllMaxAbs[pi2] <= 1e6 &&
+            if (useF32Prefilter && sl >= 1 && nEntC >= 8 && tAbsMax <= 1e6 && predAllMaxAbs[pi2] <= 1e6 &&
                 (double)piMaxGt[pi2] <= 1e6 &&
                 std::fabs(qx) <= 1e6 && std::fabs(qy) <= 1e6 && std::fabs(qz) <= 1e6) {
               const float* __restrict__ usedFP;
@@ -4432,7 +4525,7 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
           }
           isFree[bgi] = 0;
           copyUsedInf[bgi] = kInf;
-          copyUsedInfF[bgi] = kInfF;
+          if (useF32Prefilter) copyUsedInfF[bgi] = kInfF;
           ++matchedCount;
           if (hasB) {
             const int nbg = labelBondNode[bgi];
@@ -4450,7 +4543,7 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
                   const int nhGi = bondNodeToLabelGi[nh];
                   if (nhGi >= 0) {
                     copyUsedInf[nhGi] = kInf;
-                    copyUsedInfF[nhGi] = kInfF;
+                    if (useF32Prefilter) copyUsedInfF[nhGi] = kInfF;
                   }
                 }
               }
@@ -4594,33 +4687,71 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
     }
   }
 
-  // ---- the crop's atoms in the matched copies (anti-aliased SoA layout; hoisted bounds checks)
+  // ---- the crop's atoms in the matched copies
+  // Use anti-aliased SoA layout only when SIMD is active and atom count amortizes the split;
+  // scalar / __CUDACC__ / tiny fixtures take the direct AoS path with zero multi-stream overhead.
   const auto& chainKey = P.keyAsym.size() == (size_t)P.n ? P.keyAsym : P.asym;
   auto component = [&](int t) { return std::make_pair(chainKey[t], P.ri[t]); };
 
   const size_t maxA = D > 0 ? (size_t)m * (size_t)D : 0;
-  // Odd multiple of 8 doubles (64 bytes mod 128) prevents 4 KB L1D set-aliasing across the 7..11 SoA planes.
-  const size_t stride = maxA ? (((maxA + 7) & ~(size_t)7) | (size_t)8) : 0;
-  const size_t nPlanes = bestIsIdentity ? 7 : 11;
-  const size_t totalSoa = nPlanes * stride;
+  bool useAtomSoa = false;
+#if defined(PXPERM_X86_RUNTIME_SIMD)
+  useAtomSoa = (detail::simdLevel() >= 1 && maxA >= 2048);
+#endif
   std::vector<Atom> atomsLocal;
-  std::vector<double> soaLocal;
   std::vector<Atom>& atomsVec = (maxA <= 131072) ? scratch.atoms : atomsLocal;
-  std::vector<double>& soaVec = (totalSoa <= kMaxScratchCap) ? scratch.soaBuf : soaLocal;
   atomsVec.resize(maxA);
-  soaVec.resize(totalSoa);
-  double* soaBase = totalSoa ? soaVec.data() : nullptr;
-  double* pdX = soaBase ? soaBase + 0 * stride : nullptr;
-  double* pdY = soaBase ? soaBase + 1 * stride : nullptr;
-  double* pdZ = soaBase ? soaBase + 2 * stride : nullptr;
-  double* xtX = soaBase ? soaBase + 3 * stride : nullptr;
-  double* xtY = soaBase ? soaBase + 4 * stride : nullptr;
-  double* xtZ = soaBase ? soaBase + 5 * stride : nullptr;
-  double* gmW = soaBase ? soaBase + 6 * stride : nullptr;
-  double* xuX = (!bestIsIdentity && soaBase) ? soaBase + 7 * stride : nullptr;
-  double* xuY = (!bestIsIdentity && soaBase) ? soaBase + 8 * stride : nullptr;
-  double* xuZ = (!bestIsIdentity && soaBase) ? soaBase + 9 * stride : nullptr;
-  double* guW = (!bestIsIdentity && soaBase) ? soaBase + 10 * stride : nullptr;
+  Atom* atomW = maxA ? atomsVec.data() : nullptr;
+
+  std::vector<double> soaLocal;
+  double* pdX = nullptr; double* pdY = nullptr; double* pdZ = nullptr;
+  double* xtX = nullptr; double* xtY = nullptr; double* xtZ = nullptr;
+  double* xuX = nullptr; double* xuY = nullptr; double* xuZ = nullptr;
+  std::vector<V3> pdAosLocal, xtAosLocal, xuAosLocal;
+  std::vector<double> gmAosLocal, guAosLocal;
+  V3* pdW = nullptr; V3* xtW = nullptr; V3* xuW = nullptr;
+  double* gmW = nullptr; double* guW = nullptr;
+
+  if (useAtomSoa) {
+    // Odd multiple of 8 doubles (64 bytes mod 128) prevents 4 KB L1D set-aliasing across the 7..11 SoA planes.
+    const size_t stride = maxA ? (((maxA + 7) & ~(size_t)7) | (size_t)8) : 0;
+    const size_t nPlanes = bestIsIdentity ? 7 : 11;
+    const size_t totalSoa = nPlanes * stride;
+    std::vector<double>& soaVec = (totalSoa <= kMaxScratchCap) ? scratch.soaBuf : soaLocal;
+    soaVec.resize(totalSoa);
+    double* soaBase = totalSoa ? soaVec.data() : nullptr;
+    pdX = soaBase ? soaBase + 0 * stride : nullptr;
+    pdY = soaBase ? soaBase + 1 * stride : nullptr;
+    pdZ = soaBase ? soaBase + 2 * stride : nullptr;
+    xtX = soaBase ? soaBase + 3 * stride : nullptr;
+    xtY = soaBase ? soaBase + 4 * stride : nullptr;
+    xtZ = soaBase ? soaBase + 5 * stride : nullptr;
+    gmW = soaBase ? soaBase + 6 * stride : nullptr;
+    xuX = (!bestIsIdentity && soaBase) ? soaBase + 7 * stride : nullptr;
+    xuY = (!bestIsIdentity && soaBase) ? soaBase + 8 * stride : nullptr;
+    xuZ = (!bestIsIdentity && soaBase) ? soaBase + 9 * stride : nullptr;
+    guW = (!bestIsIdentity && soaBase) ? soaBase + 10 * stride : nullptr;
+  } else {
+    const bool useAosTls = (maxA <= 131072);
+    std::vector<V3>& pdAos = useAosTls ? scratch.pdAos : pdAosLocal;
+    std::vector<V3>& xtAos = useAosTls ? scratch.xtAos : xtAosLocal;
+    std::vector<double>& gmAos = useAosTls ? scratch.gmAos : gmAosLocal;
+    pdAos.resize(maxA);
+    xtAos.resize(maxA);
+    gmAos.resize(maxA);
+    pdW = maxA ? pdAos.data() : nullptr;
+    xtW = maxA ? xtAos.data() : nullptr;
+    gmW = maxA ? gmAos.data() : nullptr;
+    if (!bestIsIdentity) {
+      std::vector<V3>& xuAos = useAosTls ? scratch.xuAos : xuAosLocal;
+      std::vector<double>& guAos = useAosTls ? scratch.guAos : guAosLocal;
+      xuAos.resize(maxA);
+      guAos.resize(maxA);
+      xuW = maxA ? xuAos.data() : nullptr;
+      guW = maxA ? guAos.data() : nullptr;
+    }
+  }
+
   std::vector<std::pair<size_t, size_t>> res;
   if (!P.perms.empty() && maxA > 0) res.reserve((size_t)m);
 
@@ -4629,122 +4760,210 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
   const double* pxtPtr = P.xt.data();
   const double* pgmPtr = P.gm.data();
   const double* xpPtr = xp.data();
-  Atom* atomW = maxA ? atomsVec.data() : nullptr;
   size_t A = 0;
   std::pair<int, int> prevComp = {0, 0};
   const bool trackRes = !P.perms.empty();
   const size_t pxtAtoms = P.xt.size() / 3;
   const size_t pgmAtoms = P.gm.size();
-  for (int k = 0; k < m; ++k) {
+  if (useAtomSoa) {
+    for (int k = 0; k < m; ++k) {
 #if defined(__GNUC__) || defined(__clang__)
-    if (k + 2 < m) {
-      const size_t ntPref = (size_t)keep[k + 2] * D;
-      const size_t nuPref = (size_t)tokMatched[k + 2] * D;
-      if (ntPref < nameSz) __builtin_prefetch(namePtr + ntPref, 0, 1);
-      if (nuPref < pxtAtoms) __builtin_prefetch(pxtPtr + nuPref * 3, 0, 1);
-      if (!bestIsIdentity && ntPref < pxtAtoms) __builtin_prefetch(pxtPtr + ntPref * 3, 0, 1);
-    }
+      if (k + 2 < m) {
+        const size_t ntPref = (size_t)keep[k + 2] * D;
+        const size_t nuPref = (size_t)tokMatched[k + 2] * D;
+        if (ntPref < nameSz) __builtin_prefetch(namePtr + ntPref, 0, 1);
+        if (nuPref < pxtAtoms) __builtin_prefetch(pxtPtr + nuPref * 3, 0, 1);
+        if (!bestIsIdentity && ntPref < pxtAtoms) __builtin_prefetch(pxtPtr + ntPref * 3, 0, 1);
+      }
 #endif
-    const int t = keep[k];
-    const int u = tokMatched[k];
-    const size_t tBase = (size_t)t * D;
-    const size_t uBase = (size_t)u * D;
-    const size_t kBase = (size_t)k * D;
-    const size_t aStart = A;
-    if (bestIsIdentity) {
-      if (tBase + (size_t)D <= nameSz && kBase + (size_t)D <= xpAtoms &&
-          uBase + (size_t)D <= pxtAtoms && uBase + (size_t)D <= pgmAtoms) {
-        const std::string* nt = namePtr + tBase;
-        const double* xpK = xpPtr + kBase * 3;
-        const double* xtU = pxtPtr + uBase * 3;
-        const double* gmU = pgmPtr + uBase;
-        for (int s = 0; s < D; ++s) {
-          if (nt[s].empty()) continue;
-          atomW[A] = {k, s};
-          pdX[A] = xpK[(size_t)s * 3 + 0];
-          pdY[A] = xpK[(size_t)s * 3 + 1];
-          pdZ[A] = xpK[(size_t)s * 3 + 2];
-          xtX[A] = xtU[(size_t)s * 3 + 0];
-          xtY[A] = xtU[(size_t)s * 3 + 1];
-          xtZ[A] = xtU[(size_t)s * 3 + 2];
-          gmW[A] = gmU[s];
-          ++A;
+      const int t = keep[k];
+      const int u = tokMatched[k];
+      const size_t tBase = (size_t)t * D;
+      const size_t uBase = (size_t)u * D;
+      const size_t kBase = (size_t)k * D;
+      const size_t aStart = A;
+      if (bestIsIdentity) {
+        if (tBase + (size_t)D <= nameSz && kBase + (size_t)D <= xpAtoms &&
+            uBase + (size_t)D <= pxtAtoms && uBase + (size_t)D <= pgmAtoms) {
+          const std::string* nt = namePtr + tBase;
+          const double* xpK = xpPtr + kBase * 3;
+          const double* xtU = pxtPtr + uBase * 3;
+          const double* gmU = pgmPtr + uBase;
+          for (int s = 0; s < D; ++s) {
+            if (nt[s].empty()) continue;
+            atomW[A] = {k, s};
+            pdX[A] = xpK[(size_t)s * 3 + 0];
+            pdY[A] = xpK[(size_t)s * 3 + 1];
+            pdZ[A] = xpK[(size_t)s * 3 + 2];
+            xtX[A] = xtU[(size_t)s * 3 + 0];
+            xtY[A] = xtU[(size_t)s * 3 + 1];
+            xtZ[A] = xtU[(size_t)s * 3 + 2];
+            gmW[A] = gmU[s];
+            ++A;
+          }
+        } else {
+          for (int s = 0; s < D; ++s) {
+            const size_t tSlot = tBase + (size_t)s;
+            const size_t uSlot = uBase + (size_t)s;
+            const size_t kSlot = kBase + (size_t)s;
+            if (tSlot >= nameSz || namePtr[tSlot].empty()) continue;
+            if (kSlot >= xpAtoms || uSlot >= pxtAtoms || uSlot >= pgmAtoms) continue;
+            atomW[A] = {k, s};
+            pdX[A] = xpPtr[kSlot * 3 + 0];
+            pdY[A] = xpPtr[kSlot * 3 + 1];
+            pdZ[A] = xpPtr[kSlot * 3 + 2];
+            xtX[A] = pxtPtr[uSlot * 3 + 0];
+            xtY[A] = pxtPtr[uSlot * 3 + 1];
+            xtZ[A] = pxtPtr[uSlot * 3 + 2];
+            gmW[A] = pgmPtr[uSlot];
+            ++A;
+          }
         }
       } else {
-        for (int s = 0; s < D; ++s) {
-          const size_t tSlot = tBase + (size_t)s;
-          const size_t uSlot = uBase + (size_t)s;
-          const size_t kSlot = kBase + (size_t)s;
-          if (tSlot >= nameSz || namePtr[tSlot].empty()) continue;
-          if (kSlot >= xpAtoms || uSlot >= pxtAtoms || uSlot >= pgmAtoms) continue;
-          atomW[A] = {k, s};
-          pdX[A] = xpPtr[kSlot * 3 + 0];
-          pdY[A] = xpPtr[kSlot * 3 + 1];
-          pdZ[A] = xpPtr[kSlot * 3 + 2];
-          xtX[A] = pxtPtr[uSlot * 3 + 0];
-          xtY[A] = pxtPtr[uSlot * 3 + 1];
-          xtZ[A] = pxtPtr[uSlot * 3 + 2];
-          gmW[A] = pgmPtr[uSlot];
-          ++A;
+        if (tBase + (size_t)D <= nameSz && kBase + (size_t)D <= xpAtoms &&
+            uBase + (size_t)D <= pxtAtoms && uBase + (size_t)D <= pgmAtoms &&
+            tBase + (size_t)D <= pxtAtoms && tBase + (size_t)D <= pgmAtoms) {
+          const std::string* nt = namePtr + tBase;
+          const double* xpK = xpPtr + kBase * 3;
+          const double* xtU = pxtPtr + uBase * 3;
+          const double* gmU = pgmPtr + uBase;
+          const double* xtT = pxtPtr + tBase * 3;
+          const double* gmT = pgmPtr + tBase;
+          for (int s = 0; s < D; ++s) {
+            if (nt[s].empty()) continue;
+            atomW[A] = {k, s};
+            pdX[A] = xpK[(size_t)s * 3 + 0];
+            pdY[A] = xpK[(size_t)s * 3 + 1];
+            pdZ[A] = xpK[(size_t)s * 3 + 2];
+            xtX[A] = xtU[(size_t)s * 3 + 0];
+            xtY[A] = xtU[(size_t)s * 3 + 1];
+            xtZ[A] = xtU[(size_t)s * 3 + 2];
+            gmW[A] = gmU[s];
+            xuX[A] = xtT[(size_t)s * 3 + 0];
+            xuY[A] = xtT[(size_t)s * 3 + 1];
+            xuZ[A] = xtT[(size_t)s * 3 + 2];
+            guW[A] = gmT[s];
+            ++A;
+          }
+        } else {
+          for (int s = 0; s < D; ++s) {
+            const size_t tSlot = tBase + (size_t)s;
+            const size_t uSlot = uBase + (size_t)s;
+            const size_t kSlot = kBase + (size_t)s;
+            if (tSlot >= nameSz || namePtr[tSlot].empty()) continue;
+            if (kSlot >= xpAtoms || uSlot >= pxtAtoms || uSlot >= pgmAtoms ||
+                tSlot >= pxtAtoms || tSlot >= pgmAtoms) continue;
+            atomW[A] = {k, s};
+            pdX[A] = xpPtr[kSlot * 3 + 0];
+            pdY[A] = xpPtr[kSlot * 3 + 1];
+            pdZ[A] = xpPtr[kSlot * 3 + 2];
+            xtX[A] = pxtPtr[uSlot * 3 + 0];
+            xtY[A] = pxtPtr[uSlot * 3 + 1];
+            xtZ[A] = pxtPtr[uSlot * 3 + 2];
+            gmW[A] = pgmPtr[uSlot];
+            xuX[A] = pxtPtr[tSlot * 3 + 0];
+            xuY[A] = pxtPtr[tSlot * 3 + 1];
+            xuZ[A] = pxtPtr[tSlot * 3 + 2];
+            guW[A] = pgmPtr[tSlot];
+            ++A;
+          }
         }
       }
-    } else {
-      if (tBase + (size_t)D <= nameSz && kBase + (size_t)D <= xpAtoms &&
-          uBase + (size_t)D <= pxtAtoms && uBase + (size_t)D <= pgmAtoms &&
-          tBase + (size_t)D <= pxtAtoms && tBase + (size_t)D <= pgmAtoms) {
-        const std::string* nt = namePtr + tBase;
-        const double* xpK = xpPtr + kBase * 3;
-        const double* xtU = pxtPtr + uBase * 3;
-        const double* gmU = pgmPtr + uBase;
-        const double* xtT = pxtPtr + tBase * 3;
-        const double* gmT = pgmPtr + tBase;
-        for (int s = 0; s < D; ++s) {
-          if (nt[s].empty()) continue;
-          atomW[A] = {k, s};
-          pdX[A] = xpK[(size_t)s * 3 + 0];
-          pdY[A] = xpK[(size_t)s * 3 + 1];
-          pdZ[A] = xpK[(size_t)s * 3 + 2];
-          xtX[A] = xtU[(size_t)s * 3 + 0];
-          xtY[A] = xtU[(size_t)s * 3 + 1];
-          xtZ[A] = xtU[(size_t)s * 3 + 2];
-          gmW[A] = gmU[s];
-          xuX[A] = xtT[(size_t)s * 3 + 0];
-          xuY[A] = xtT[(size_t)s * 3 + 1];
-          xuZ[A] = xtT[(size_t)s * 3 + 2];
-          guW[A] = gmT[s];
-          ++A;
-        }
-      } else {
-        for (int s = 0; s < D; ++s) {
-          const size_t tSlot = tBase + (size_t)s;
-          const size_t uSlot = uBase + (size_t)s;
-          const size_t kSlot = kBase + (size_t)s;
-          if (tSlot >= nameSz || namePtr[tSlot].empty()) continue;
-          if (kSlot >= xpAtoms || uSlot >= pxtAtoms || uSlot >= pgmAtoms ||
-              tSlot >= pxtAtoms || tSlot >= pgmAtoms) continue;
-          atomW[A] = {k, s};
-          pdX[A] = xpPtr[kSlot * 3 + 0];
-          pdY[A] = xpPtr[kSlot * 3 + 1];
-          pdZ[A] = xpPtr[kSlot * 3 + 2];
-          xtX[A] = pxtPtr[uSlot * 3 + 0];
-          xtY[A] = pxtPtr[uSlot * 3 + 1];
-          xtZ[A] = pxtPtr[uSlot * 3 + 2];
-          gmW[A] = pgmPtr[uSlot];
-          xuX[A] = pxtPtr[tSlot * 3 + 0];
-          xuY[A] = pxtPtr[tSlot * 3 + 1];
-          xuZ[A] = pxtPtr[tSlot * 3 + 2];
-          guW[A] = pgmPtr[tSlot];
-          ++A;
+      if (trackRes && A > aStart) {
+        const auto comp = component(t);
+        if (res.empty() || comp != prevComp) {
+          res.push_back({aStart, A});
+          prevComp = comp;
+        } else {
+          res.back().second = A;
         }
       }
     }
-    if (trackRes && A > aStart) {
-      const auto comp = component(t);
-      if (res.empty() || comp != prevComp) {
-        res.push_back({aStart, A});
-        prevComp = comp;
+  } else {
+    for (int k = 0; k < m; ++k) {
+      const int t = keep[k];
+      const int u = tokMatched[k];
+      const size_t tBase = (size_t)t * D;
+      const size_t uBase = (size_t)u * D;
+      const size_t kBase = (size_t)k * D;
+      const size_t aStart = A;
+      if (bestIsIdentity) {
+        if (tBase + (size_t)D <= nameSz && kBase + (size_t)D <= xpAtoms &&
+            uBase + (size_t)D <= pxtAtoms && uBase + (size_t)D <= pgmAtoms) {
+          const std::string* nt = namePtr + tBase;
+          const double* xpK = xpPtr + kBase * 3;
+          const double* xtU = pxtPtr + uBase * 3;
+          const double* gmU = pgmPtr + uBase;
+          for (int s = 0; s < D; ++s) {
+            if (nt[s].empty()) continue;
+            atomW[A] = {k, s};
+            const size_t s3 = (size_t)s * 3;
+            pdW[A] = {xpK[s3], xpK[s3 + 1], xpK[s3 + 2]};
+            xtW[A] = {xtU[s3], xtU[s3 + 1], xtU[s3 + 2]};
+            gmW[A] = gmU[s];
+            ++A;
+          }
+        } else {
+          for (int s = 0; s < D; ++s) {
+            const size_t tSlot = tBase + (size_t)s;
+            const size_t uSlot = uBase + (size_t)s;
+            const size_t kSlot = kBase + (size_t)s;
+            if (tSlot >= nameSz || namePtr[tSlot].empty()) continue;
+            if (kSlot >= xpAtoms || uSlot >= pxtAtoms || uSlot >= pgmAtoms) continue;
+            atomW[A] = {k, s};
+            pdW[A] = {xpPtr[kSlot * 3], xpPtr[kSlot * 3 + 1], xpPtr[kSlot * 3 + 2]};
+            xtW[A] = {pxtPtr[uSlot * 3], pxtPtr[uSlot * 3 + 1], pxtPtr[uSlot * 3 + 2]};
+            gmW[A] = pgmPtr[uSlot];
+            ++A;
+          }
+        }
       } else {
-        res.back().second = A;
+        if (tBase + (size_t)D <= nameSz && kBase + (size_t)D <= xpAtoms &&
+            uBase + (size_t)D <= pxtAtoms && uBase + (size_t)D <= pgmAtoms &&
+            tBase + (size_t)D <= pxtAtoms && tBase + (size_t)D <= pgmAtoms) {
+          const std::string* nt = namePtr + tBase;
+          const double* xpK = xpPtr + kBase * 3;
+          const double* xtU = pxtPtr + uBase * 3;
+          const double* gmU = pgmPtr + uBase;
+          const double* xtT = pxtPtr + tBase * 3;
+          const double* gmT = pgmPtr + tBase;
+          for (int s = 0; s < D; ++s) {
+            if (nt[s].empty()) continue;
+            atomW[A] = {k, s};
+            const size_t s3 = (size_t)s * 3;
+            pdW[A] = {xpK[s3], xpK[s3 + 1], xpK[s3 + 2]};
+            xtW[A] = {xtU[s3], xtU[s3 + 1], xtU[s3 + 2]};
+            gmW[A] = gmU[s];
+            xuW[A] = {xtT[s3], xtT[s3 + 1], xtT[s3 + 2]};
+            guW[A] = gmT[s];
+            ++A;
+          }
+        } else {
+          for (int s = 0; s < D; ++s) {
+            const size_t tSlot = tBase + (size_t)s;
+            const size_t uSlot = uBase + (size_t)s;
+            const size_t kSlot = kBase + (size_t)s;
+            if (tSlot >= nameSz || namePtr[tSlot].empty()) continue;
+            if (kSlot >= xpAtoms || uSlot >= pxtAtoms || uSlot >= pgmAtoms ||
+                tSlot >= pxtAtoms || tSlot >= pgmAtoms) continue;
+            atomW[A] = {k, s};
+            pdW[A] = {xpPtr[kSlot * 3], xpPtr[kSlot * 3 + 1], xpPtr[kSlot * 3 + 2]};
+            xtW[A] = {pxtPtr[uSlot * 3], pxtPtr[uSlot * 3 + 1], pxtPtr[uSlot * 3 + 2]};
+            gmW[A] = pgmPtr[uSlot];
+            xuW[A] = {pxtPtr[tSlot * 3], pxtPtr[tSlot * 3 + 1], pxtPtr[tSlot * 3 + 2]};
+            guW[A] = pgmPtr[tSlot];
+            ++A;
+          }
+        }
+      }
+      if (trackRes && A > aStart) {
+        const auto comp = component(t);
+        if (res.empty() || comp != prevComp) {
+          res.push_back({aStart, A});
+          prevComp = comp;
+        } else {
+          res.back().second = A;
+        }
       }
     }
   }
@@ -4753,13 +4972,22 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
   Rigid cachedRigid;
   if (!bestIsIdentity) {
     Rigid rPerm, rUnperm;
-    R.permutedRmsd = detail::alignedRmsdSoa(pdX, pdY, pdZ, xtX, xtY, xtZ, gmW, A, 1e-8, rPerm);
-    R.unpermutedRmsd = detail::alignedRmsdSoa(pdX, pdY, pdZ, xuX, xuY, xuZ, guW, A, 1e-8, rUnperm);
+    if (useAtomSoa) {
+      R.permutedRmsd = detail::alignedRmsdSoa(pdX, pdY, pdZ, xtX, xtY, xtZ, gmW, A, 1e-8, rPerm);
+      R.unpermutedRmsd = detail::alignedRmsdSoa(pdX, pdY, pdZ, xuX, xuY, xuZ, guW, A, 1e-8, rUnperm);
+    } else {
+      R.permutedRmsd = alignedRmsdPtr(pdW, xtW, gmW, A, 1e-8, rPerm);
+      R.unpermutedRmsd = alignedRmsdPtr(pdW, xuW, guW, A, 1e-8, rUnperm);
+    }
     if (!(R.unpermutedRmsd - R.permutedRmsd >= 1e-12)) {
       R.reverted = true;
       for (int pi = 0; pi < numPredMols; ++pi) bestTruth[pi] = predAsyms[pi];
       for (int k = 0; k < m; ++k) tokMatched[k] = keep[k];
-      xtX = xuX; xtY = xuY; xtZ = xuZ; gmW = guW;
+      if (useAtomSoa) {
+        xtX = xuX; xtY = xuY; xtZ = xuZ; gmW = guW;
+      } else {
+        xtW = xuW; gmW = guW;
+      }
       cachedRigid = rUnperm;
       haveCachedRigid = true;
     } else {
@@ -5057,102 +5285,168 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
   double sw = 0;
   for (size_t i = 0; i < A; ++i) sw += gmW[i];
   if (!syms.empty() && sw >= 3) {
-    const Rigid T = haveCachedRigid ? cachedRigid : detail::kabschSoa(pdX, pdY, pdZ, xtX, xtY, xtZ, gmW, A);
+    const Rigid T = haveCachedRigid
+                        ? cachedRigid
+                        : (useAtomSoa ? detail::kabschSoa(pdX, pdY, pdZ, xtX, xtY, xtZ, gmW, A)
+                                      : kabschPtr(pdW, xtW, gmW, A));
     const double r00 = T.R[0][0], r01 = T.R[0][1], r02 = T.R[0][2], t0 = T.t[0];
     const double r10 = T.R[1][0], r11 = T.R[1][1], r12 = T.R[1][2], t1 = T.t[1];
     const double r20 = T.R[2][0], r21 = T.R[2][1], r22 = T.R[2][2], t2 = T.t[2];
-    std::vector<double> tpdX, tpdY, tpdZ, idTerm, idMask;
-    std::vector<double> tmpX, tmpY, tmpZ, tmpG;
+    if (useAtomSoa) {
+      std::vector<double> tpdX, tpdY, tpdZ, idTerm, idMask;
+      std::vector<double> tmpX, tmpY, tmpZ, tmpG;
 #if defined(PXPERM_X86_RUNTIME_SIMD)
-    const int slSym = detail::simdLevel();
-    const bool ctSym = detail::tuUsesFpContract();
+      const int slSym = detail::simdLevel();
+      const bool ctSym = detail::tuUsesFpContract();
 #endif
-    for (const SymSpan& S : syms) {
-      const int n = (int)(S.hi - S.lo);
-      tpdX.resize((size_t)n);
-      tpdY.resize((size_t)n);
-      tpdZ.resize((size_t)n);
-      idTerm.resize((size_t)n);
-      idMask.resize((size_t)n);
-      const double* pxS = pdX + S.lo;
-      const double* pyS = pdY + S.lo;
-      const double* pzS = pdZ + S.lo;
-      double* txP = tpdX.data();
-      double* tyP = tpdY.data();
-      double* tzP = tpdZ.data();
+      for (const SymSpan& S : syms) {
+        const int n = (int)(S.hi - S.lo);
+        tpdX.resize((size_t)n);
+        tpdY.resize((size_t)n);
+        tpdZ.resize((size_t)n);
+        idTerm.resize((size_t)n);
+        idMask.resize((size_t)n);
+        const double* pxS = pdX + S.lo;
+        const double* pyS = pdY + S.lo;
+        const double* pzS = pdZ + S.lo;
+        double* txP = tpdX.data();
+        double* tyP = tpdY.data();
+        double* tzP = tpdZ.data();
 #if defined(PXPERM_X86_RUNTIME_SIMD)
-      if (slSym >= 1 && n >= 4) {
-        if (ctSym) {
-          detail::transformPointsAvx2Fma(pxS, pyS, pzS, n, r00, r01, r02, t0, r10, r11, r12, t1, r20, r21, r22, t2, txP, tyP, tzP);
-        } else {
-          detail::transformPointsAvx2NoFma(pxS, pyS, pzS, n, r00, r01, r02, t0, r10, r11, r12, t1, r20, r21, r22, t2, txP, tyP, tzP);
-        }
-      } else
-#endif
-      {
-        for (int i = 0; i < n; ++i) {
-          const double px = pxS[i], py = pyS[i], pz = pzS[i];
-          txP[i] = ((t0 + r00 * px) + r01 * py) + r02 * pz;
-          tyP[i] = ((t1 + r10 * px) + r11 * py) + r12 * pz;
-          tzP[i] = ((t2 + r20 * px) + r21 * py) + r22 * pz;
-        }
-      }
-      const double* xtXS = xtX + S.lo;
-      const double* xtYS = xtY + S.lo;
-      const double* xtZS = xtZ + S.lo;
-      const double* gmS = gmW + S.lo;
-      // q == 0: identity permutation (cache per-atom terms so fixed atoms need zero d2 recomputation in q >= 1)
-      double bestR = std::numeric_limits<double>::infinity();
-      size_t pick = 0;
-      {
-        double s = 0, c = 0;
-        for (int i = 0; i < n; ++i) {
-          const double gj = gmS[i];
-          if (!(gj > 0)) { idMask[i] = 0.0; continue; }
-          const double d0 = txP[i] - xtXS[i], d1 = tyP[i] - xtYS[i], d2v = tzP[i] - xtZS[i];
-          double dd = 0; dd += d0 * d0; dd += d1 * d1; dd += d2v * d2v;
-          const double term = dd * gj;
-          idTerm[i] = term;
-          idMask[i] = gj;
-          s += term;
-          c += gj;
-        }
-        const double r = detail::fastSqrt(s / c + 1e-8);
-        if (r < bestR) { bestR = r; pick = 0; }
-      }
-      for (size_t q = 0; q < S.nNonIdPerms; ++q) {
-        double s = 0, c = 0;
-        const int* pq = permPool.data() + S.permOff + q * (size_t)n;
-        for (int i = 0; i < n; ++i) {
-          const int pqi = pq[i];
-          if (pqi == i) {
-            const double gj = idMask[i];
-            if (gj > 0) { s += idTerm[i]; c += gj; }
+        if (slSym >= 1 && n >= 4) {
+          if (ctSym) {
+            detail::transformPointsAvx2Fma(pxS, pyS, pzS, n, r00, r01, r02, t0, r10, r11, r12, t1, r20, r21, r22, t2, txP, tyP, tzP);
           } else {
-            const double gj = gmS[pqi];
-            if (!(gj > 0)) continue;
-            const double d0 = txP[i] - xtXS[pqi], d1 = tyP[i] - xtYS[pqi], d2v = tzP[i] - xtZS[pqi];
-            double dd = 0; dd += d0 * d0; dd += d1 * d1; dd += d2v * d2v;
-            s += dd * gj;
-            c += gj;
+            detail::transformPointsAvx2NoFma(pxS, pyS, pzS, n, r00, r01, r02, t0, r10, r11, r12, t1, r20, r21, r22, t2, txP, tyP, tzP);
+          }
+        } else
+#endif
+        {
+          for (int i = 0; i < n; ++i) {
+            const double px = pxS[i], py = pyS[i], pz = pzS[i];
+            txP[i] = ((t0 + r00 * px) + r01 * py) + r02 * pz;
+            tyP[i] = ((t1 + r10 * px) + r11 * py) + r12 * pz;
+            tzP[i] = ((t2 + r20 * px) + r21 * py) + r22 * pz;
           }
         }
-        const double r = detail::fastSqrt(s / c + 1e-8);
-        if (r < bestR) { bestR = r; pick = q + 1; }
+        const double* xtXS = xtX + S.lo;
+        const double* xtYS = xtY + S.lo;
+        const double* xtZS = xtZ + S.lo;
+        const double* gmS = gmW + S.lo;
+        double bestR = std::numeric_limits<double>::infinity();
+        size_t pick = 0;
+        {
+          double s = 0, c = 0;
+          for (int i = 0; i < n; ++i) {
+            const double gj = gmS[i];
+            if (!(gj > 0)) { idMask[i] = 0.0; continue; }
+            const double d0 = txP[i] - xtXS[i], d1 = tyP[i] - xtYS[i], d2v = tzP[i] - xtZS[i];
+            double dd = 0; dd += d0 * d0; dd += d1 * d1; dd += d2v * d2v;
+            const double term = dd * gj;
+            idTerm[i] = term;
+            idMask[i] = gj;
+            s += term;
+            c += gj;
+          }
+          const double r = detail::fastSqrt(s / c + 1e-8);
+          if (r < bestR) { bestR = r; pick = 0; }
+        }
+        for (size_t q = 0; q < S.nNonIdPerms; ++q) {
+          double s = 0, c = 0;
+          const int* pq = permPool.data() + S.permOff + q * (size_t)n;
+          for (int i = 0; i < n; ++i) {
+            const int pqi = pq[i];
+            if (pqi == i) {
+              const double gj = idMask[i];
+              if (gj > 0) { s += idTerm[i]; c += gj; }
+            } else {
+              const double gj = gmS[pqi];
+              if (!(gj > 0)) continue;
+              const double d0 = txP[i] - xtXS[pqi], d1 = tyP[i] - xtYS[pqi], d2v = tzP[i] - xtZS[pqi];
+              double dd = 0; dd += d0 * d0; dd += d1 * d1; dd += d2v * d2v;
+              s += dd * gj;
+              c += gj;
+            }
+          }
+          const double r = detail::fastSqrt(s / c + 1e-8);
+          if (r < bestR) { bestR = r; pick = q + 1; }
+        }
+        if (pick > 0) {
+          ++R.residuesPermuted;
+          tmpX.assign(xtXS, xtXS + n);
+          tmpY.assign(xtYS, xtYS + n);
+          tmpZ.assign(xtZS, xtZS + n);
+          tmpG.assign(gmS, gmS + n);
+          const int* pq = permPool.data() + S.permOff + (pick - 1) * (size_t)n;
+          for (int i = 0; i < n; ++i) {
+            const int src = pq[i];
+            xtX[S.lo + (size_t)i] = tmpX[src];
+            xtY[S.lo + (size_t)i] = tmpY[src];
+            xtZ[S.lo + (size_t)i] = tmpZ[src];
+            gmW[S.lo + (size_t)i] = tmpG[src];
+          }
+        }
       }
-      if (pick > 0) {
-        ++R.residuesPermuted;
-        tmpX.assign(xtXS, xtXS + n);
-        tmpY.assign(xtYS, xtYS + n);
-        tmpZ.assign(xtZS, xtZS + n);
-        tmpG.assign(gmS, gmS + n);
-        const int* pq = permPool.data() + S.permOff + (pick - 1) * (size_t)n;
+    } else {
+      std::vector<V3> tpd, tmpX;
+      std::vector<double> idTerm, idMask, tmpG;
+      for (const SymSpan& S : syms) {
+        const int n = (int)(S.hi - S.lo);
+        tpd.resize((size_t)n);
+        idTerm.resize((size_t)n);
+        idMask.resize((size_t)n);
         for (int i = 0; i < n; ++i) {
-          const int src = pq[i];
-          xtX[S.lo + (size_t)i] = tmpX[src];
-          xtY[S.lo + (size_t)i] = tmpY[src];
-          xtZ[S.lo + (size_t)i] = tmpZ[src];
-          gmW[S.lo + (size_t)i] = tmpG[src];
+          const V3& p = pdW[S.lo + (size_t)i];
+          tpd[i] = {((t0 + r00 * p[0]) + r01 * p[1]) + r02 * p[2],
+                    ((t1 + r10 * p[0]) + r11 * p[1]) + r12 * p[2],
+                    ((t2 + r20 * p[0]) + r21 * p[1]) + r22 * p[2]};
+        }
+        const V3* xtS = xtW + S.lo;
+        const double* gmS = gmW + S.lo;
+        double bestR = std::numeric_limits<double>::infinity();
+        size_t pick = 0;
+        {
+          double s = 0, c = 0;
+          for (int i = 0; i < n; ++i) {
+            const double gj = gmS[i];
+            if (!(gj > 0)) { idMask[i] = 0.0; continue; }
+            const double term = d2(tpd[i], xtS[i]) * gj;
+            idTerm[i] = term;
+            idMask[i] = gj;
+            s += term;
+            c += gj;
+          }
+          const double r = detail::fastSqrt(s / c + 1e-8);
+          if (r < bestR) { bestR = r; pick = 0; }
+        }
+        for (size_t q = 0; q < S.nNonIdPerms; ++q) {
+          double s = 0, c = 0;
+          const int* pq = permPool.data() + S.permOff + q * (size_t)n;
+          for (int i = 0; i < n; ++i) {
+            const int pqi = pq[i];
+            if (pqi == i) {
+              const double gj = idMask[i];
+              if (gj > 0) { s += idTerm[i]; c += gj; }
+            } else {
+              const double gj = gmS[pqi];
+              if (!(gj > 0)) continue;
+              s += d2(tpd[i], xtS[pqi]) * gj;
+              c += gj;
+            }
+          }
+          const double r = detail::fastSqrt(s / c + 1e-8);
+          if (r < bestR) { bestR = r; pick = q + 1; }
+        }
+        if (pick > 0) {
+          ++R.residuesPermuted;
+          tmpX.assign(xtS, xtS + n);
+          tmpG.assign(gmS, gmS + n);
+          const int* pq = permPool.data() + S.permOff + (pick - 1) * (size_t)n;
+          for (int i = 0; i < n; ++i) {
+            const int src = pq[i];
+            xtW[S.lo + (size_t)i] = tmpX[src];
+            gmW[S.lo + (size_t)i] = tmpG[src];
+          }
         }
       }
     }
@@ -5163,12 +5457,22 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
   gmOut.assign(outSlots, 0);
   double* xtOutPtr = xtOut.data();
   double* gmOutPtr = gmOut.data();
-  for (size_t i = 0; i < A; ++i) {
-    const size_t o = (size_t)atomW[i].k * D + atomW[i].s;
-    xtOutPtr[o * 3 + 0] = xtX[i];
-    xtOutPtr[o * 3 + 1] = xtY[i];
-    xtOutPtr[o * 3 + 2] = xtZ[i];
-    gmOutPtr[o] = gmW[i];
+  if (useAtomSoa) {
+    for (size_t i = 0; i < A; ++i) {
+      const size_t o = (size_t)atomW[i].k * D + atomW[i].s;
+      xtOutPtr[o * 3 + 0] = xtX[i];
+      xtOutPtr[o * 3 + 1] = xtY[i];
+      xtOutPtr[o * 3 + 2] = xtZ[i];
+      gmOutPtr[o] = gmW[i];
+    }
+  } else {
+    for (size_t i = 0; i < A; ++i) {
+      const size_t o = (size_t)atomW[i].k * D + atomW[i].s;
+      xtOutPtr[o * 3 + 0] = xtW[i][0];
+      xtOutPtr[o * 3 + 1] = xtW[i][1];
+      xtOutPtr[o * 3 + 2] = xtW[i][2];
+      gmOutPtr[o] = gmW[i];
+    }
   }
 
   // ---- the report
@@ -5187,11 +5491,14 @@ inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep
 }
 
 // the trainer's form: random.choice from the step's generator
-inline Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep, const std::vector<double>& xp,
+PXPERM_API Report permuteTruth(const of3::PermInput& P, const std::vector<int>& keep, const std::vector<double>& xp,
                            std::vector<double>& xtOut, std::vector<double>& gmOut, std::mt19937_64& gen, bool spatial,
                            std::string* reportText = nullptr) {
   return permuteTruth(P, keep, xp, xtOut, gmOut, [&](int n) { return std::uniform_int_distribution<int>(0, n - 1)(gen); },
                       spatial, reportText);
 }
+
+#undef PXPERM_API
+#endif
 
 }  // namespace pxperm

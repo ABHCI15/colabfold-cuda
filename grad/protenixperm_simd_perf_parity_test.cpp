@@ -1,12 +1,17 @@
 // Standalone 0-ULP bit-exact parity (all 4 IEEE rounding modes) and throughput benchmark
 // for runtime-dispatched x86-64 AVX-512F / AVX2 optimizations in grad/protenixperm.h.
 //
-// Build & self-test:
+// Build & self-test (header-only):
 //   g++ -std=c++17 -O2 -Wall -Wextra -Werror -Igrad grad/protenixperm_simd_perf_parity_test.cpp -o /tmp/pxperm_simd_test && /tmp/pxperm_simd_test
+// Two-TU host-split build (matching grad/run_gates.sh):
+//   g++ -std=c++17 -O2 -DLF_GRAD_PX_PERM_HOST=1 -Igrad -c grad/protenixperm_host.cpp -o /tmp/pxperm_host.o
+//   g++ -std=c++17 -O2 -DLF_GRAD_PX_PERM_HOST=1 -Igrad grad/protenixperm_simd_perf_parity_test.cpp /tmp/pxperm_host.o -o /tmp/pxperm_simd_split
 // Differential 0-ULP verification against an unpatched build:
 //   /tmp/unpatched_bin --dump /tmp/ref.bin && /tmp/patched_bin --verify /tmp/ref.bin
-// Benchmark mode (for external warm ABBA driver):
-//   /tmp/patched_bin --bench
+// Optional tier cap (CPU feature checks remain enforced):
+//   /tmp/patched_bin --force-simd scalar|avx2-nofma|avx2|avx512|auto --verify /tmp/ref.bin
+// Benchmark mode (prints actual active dispatch tier in every row):
+//   /tmp/patched_bin [--force-simd <tier>] --bench
 #include "protenixperm.h"
 
 #include <algorithm>
@@ -26,6 +31,23 @@
 #include <vector>
 
 namespace {
+
+const char* currentDispatchTier() {
+#if defined(PXPERM_HAS_DISPATCH_API)
+  return pxperm::activeDispatchTier();
+#else
+  return "baseline";
+#endif
+}
+
+bool parseSimdCap(const char* s, int& outCap) {
+  if (std::strcmp(s, "auto") == 0 || std::strcmp(s, "-1") == 0) { outCap = -1; return true; }
+  if (std::strcmp(s, "scalar") == 0 || std::strcmp(s, "0") == 0) { outCap = 0; return true; }
+  if (std::strcmp(s, "avx2") == 0 || std::strcmp(s, "avx2+fma") == 0 || std::strcmp(s, "1") == 0) { outCap = 1; return true; }
+  if (std::strcmp(s, "avx512") == 0 || std::strcmp(s, "avx512f") == 0 || std::strcmp(s, "2") == 0) { outCap = 2; return true; }
+  if (std::strcmp(s, "avx2-nofma") == 0 || std::strcmp(s, "3") == 0) { outCap = 3; return true; }
+  return false;
+}
 
 uint64_t dblBits(double x) {
   if (std::isnan(x)) return 0x7ff8000000000000ULL;  // canonicalize quiet NaN payload
@@ -271,6 +293,7 @@ std::vector<ParityCase> buildParitySuite() {
     cases.push_back(std::move(pc));
   };
 
+  addSpec("tiny_homodimer_40", {{{2, 16, 10, false}, {2, 4, 6, true}}, 40, false, false, 0.03}, 99);
   addSpec("homotetramer_384", {{{4, 120, 10, false}}, 256, false, false, 0.04}, 101);
   addSpec("hetero_12mer_384", {{{6, 90, 10, false}, {6, 60, 12, false}}, 300, false, false, 0.05}, 102);
   addSpec("proteasome_spatial", {{{8, 80, 10, false}, {8, 70, 10, false}}, 320, true, false, 0.04}, 103);
@@ -463,6 +486,7 @@ void runAllRoundingModes(BitWriter& out) {
 void runBench() {
   struct BenchCase { const char* name; ComplexSpec spec; int reps; };
   const std::vector<BenchCase> benches = {
+      {"tiny_homodimer_40_crop40", {{{2, 16, 10, false}, {2, 4, 6, true}}, 40, false, false, 0.03}, 400},
       {"homotetramer_1200_crop384", {{{4, 300, 10, false}}, 384, false, false, 0.04}, 60},
       {"hetero_12mer_3000_crop384", {{{6, 320, 10, false}, {6, 180, 10, false}}, 384, false, false, 0.04}, 50},
       {"proteasome_24mer_5400_crop640", {{{12, 240, 10, false}, {12, 210, 10, false}}, 640, true, false, 0.04}, 50},
@@ -472,6 +496,7 @@ void runBench() {
       {"homodimer_full_1024", {{{2, 512, 12, false}}, 1024, false, false, 0.04}, 40},
       {"capsid_120copy_9600_crop768", {{{120, 80, 10, false}}, 768, false, false, 0.04}, 12},
   };
+  const char* tier = currentDispatchTier();
   double sink = 0.0;
   for (const auto& bc : benches) {
     of3::PermInput P;
@@ -492,7 +517,7 @@ void runBench() {
       sink += rep.residuesPermuted + (xt.empty() ? 0.0 : xt[0]);
     }
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / bc.reps;
-    std::printf("BENCH %s %.6f\n", bc.name, ms);
+    std::printf("BENCH %s %.6f dispatch=%s\n", bc.name, ms, tier);
   }
   if (sink == 1e300) std::printf("sink=%g\n", sink);
 }
@@ -500,18 +525,64 @@ void runBench() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc == 3 && std::strcmp(argv[1], "--dump") == 0) {
+  std::string mode = "self";
+  std::string path;
+  bool hasForceCap = false;
+  int forceCap = -1;
+
+  for (int i = 1; i < argc; ++i) {
+    if (std::strcmp(argv[i], "--dump") == 0 && i + 1 < argc) {
+      mode = "dump";
+      path = argv[++i];
+    } else if (std::strcmp(argv[i], "--verify") == 0 && i + 1 < argc) {
+      mode = "verify";
+      path = argv[++i];
+    } else if (std::strcmp(argv[i], "--bench") == 0) {
+      mode = "bench";
+    } else if (std::strcmp(argv[i], "--force-simd") == 0 && i + 1 < argc) {
+      if (!parseSimdCap(argv[++i], forceCap)) {
+        std::fprintf(stderr, "invalid --force-simd value: %s\n", argv[i]);
+        return 2;
+      }
+      hasForceCap = true;
+    } else if (std::strncmp(argv[i], "--force-simd=", 13) == 0) {
+      if (!parseSimdCap(argv[i] + 13, forceCap)) {
+        std::fprintf(stderr, "invalid --force-simd value: %s\n", argv[i] + 13);
+        return 2;
+      }
+      hasForceCap = true;
+    } else if (std::strncmp(argv[i], "--tier=", 7) == 0) {
+      if (!parseSimdCap(argv[i] + 7, forceCap)) {
+        std::fprintf(stderr, "invalid --tier value: %s\n", argv[i] + 7);
+        return 2;
+      }
+      hasForceCap = true;
+    } else {
+      std::fprintf(stderr, "unknown argument: %s\n", argv[i]);
+      return 2;
+    }
+  }
+
+  if (hasForceCap) {
+#if defined(PXPERM_HAS_DISPATCH_API)
+    pxperm::setSimdTierCap(forceCap);
+#else
+    (void)forceCap;
+#endif
+  }
+
+  if (mode == "dump") {
     BitWriter w;
     runAllRoundingModes(w);
-    std::ofstream f(argv[2], std::ios::binary);
-    if (!f) { std::fprintf(stderr, "cannot open %s for write\n", argv[2]); return 2; }
+    std::ofstream f(path, std::ios::binary);
+    if (!f) { std::fprintf(stderr, "cannot open %s for write\n", path.c_str()); return 2; }
     f.write(reinterpret_cast<const char*>(w.buf.data()), (std::streamsize)w.buf.size());
-    std::printf("DUMPED %zu bytes\n", w.buf.size());
+    std::printf("DUMPED %zu bytes (dispatch=%s)\n", w.buf.size(), currentDispatchTier());
     return 0;
   }
-  if (argc == 3 && std::strcmp(argv[1], "--verify") == 0) {
-    std::ifstream f(argv[2], std::ios::binary);
-    if (!f) { std::fprintf(stderr, "cannot open %s for read\n", argv[2]); return 2; }
+  if (mode == "verify") {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) { std::fprintf(stderr, "cannot open %s for read\n", path.c_str()); return 2; }
     std::vector<uint8_t> ref((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     BitWriter w;
     runAllRoundingModes(w);
@@ -528,26 +599,54 @@ int main(int argc, char** argv) {
         ++diffs;
       }
     }
-    std::printf("DIFFS=%zu (compared %zu bytes across 4 IEEE rounding modes)\n", diffs, w.buf.size());
+    std::printf("DIFFS=%zu (compared %zu bytes across 4 IEEE rounding modes, dispatch=%s)\n",
+                diffs, w.buf.size(), currentDispatchTier());
     if (diffs != 0) {
       std::fprintf(stderr, "FIRST DIFF at byte %zu\n", firstDiff);
       return 1;
     }
     return 0;
   }
-  if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) {
+  if (mode == "bench") {
     runBench();
     return 0;
   }
 
-  // Standalone self-test: run all 4 rounding modes and verify determinism + expected swaps.
+  // Standalone self-test: verify determinism and cross-tier 0-ULP agreement across all supported tiers.
+#if defined(PXPERM_HAS_DISPATCH_API)
+  if (!hasForceCap) {
+    pxperm::setSimdTierCap(0);
+    BitWriter refScalar;
+    runAllRoundingModes(refScalar);
+    std::string verifiedTiers = currentDispatchTier();
+    for (int cap : {3, 1, 2}) {
+      pxperm::setSimdTierCap(cap);
+      const char* t = currentDispatchTier();
+      if (std::strcmp(t, "scalar") == 0) continue;
+      if (verifiedTiers.find(t) != std::string::npos) continue;
+      BitWriter w;
+      runAllRoundingModes(w);
+      if (w.buf != refScalar.buf) {
+        std::fprintf(stderr, "FAIL cross-tier mismatch: dispatch=%s vs scalar\n", t);
+        return 1;
+      }
+      verifiedTiers += ",";
+      verifiedTiers += t;
+    }
+    pxperm::setSimdTierCap(-1);
+    std::printf("PASS protenixperm_simd_perf_parity_test (%zu bytes x 4 IEEE rounding modes, tiers=[%s], active=%s)\n",
+                refScalar.buf.size(), verifiedTiers.c_str(), currentDispatchTier());
+    return 0;
+  }
+#endif
   BitWriter w1, w2;
   runAllRoundingModes(w1);
   runAllRoundingModes(w2);
   if (w1.buf != w2.buf) {
-    std::fprintf(stderr, "FAIL non-deterministic output across identical runs\n");
+    std::fprintf(stderr, "FAIL non-deterministic output across identical runs (dispatch=%s)\n", currentDispatchTier());
     return 1;
   }
-  std::printf("PASS protenixperm_simd_perf_parity_test (%zu deterministic bytes across 4 IEEE rounding modes)\n", w1.buf.size());
+  std::printf("PASS protenixperm_simd_perf_parity_test (%zu deterministic bytes across 4 IEEE rounding modes, dispatch=%s)\n",
+              w1.buf.size(), currentDispatchTier());
   return 0;
 }
