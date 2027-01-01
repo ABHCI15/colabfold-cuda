@@ -50,7 +50,14 @@ inline LF_TLS GateOut GATE_OUT;
 // Hopper block-sparse pair attention (needs --spatt; under it AF3_FL_SP_MODE=2 is the default at --approx=2 / 3; 0=off; 1=adaptive smooth b_lse; 9=all-ones diagnostic control).
 inline bool spPassesSetEnv() { static const bool v = getenv("AF3_FL_SP_PASSES") != nullptr; return v; }
 inline int spPassesEnv() { static const int v = getenv("AF3_FL_SP_PASSES") ? atoi(getenv("AF3_FL_SP_PASSES")) : -1; return v; }
-inline int spSkipBEnv() { static const int v = getenv("AF3_FL_SP_SKIPB") ? atoi(getenv("AF3_FL_SP_SKIPB")) : 2; return v; }
+// (claude) The trunk's first two blocks in 8-bit --spatt: key tiles are chosen there too, on a loose budget of their own. AF3_FL_SP_EARLY_F = floor pct
+// (default 90; 0 = off, blocks 0 and 1 dense as before), AF3_FL_SP_EARLY_T = cut pct (default 25). 16-bit keeps both blocks dense.
+inline int spEarly8FEnv() { static const int v = getenv("AF3_FL_SP_EARLY_F") ? atoi(getenv("AF3_FL_SP_EARLY_F")) : 90; return v; }
+inline int spEarly8TEnv() { static const int v = getenv("AF3_FL_SP_EARLY_T") ? atoi(getenv("AF3_FL_SP_EARLY_T")) : 25; return v; }
+inline int spSkipB() {
+  static const int v = getenv("AF3_FL_SP_SKIPB") ? atoi(getenv("AF3_FL_SP_SKIPB")) : -1;
+  return v >= 0 ? v : (fp8TriHopper() && spEarly8FEnv() > 0 ? 0 : 2);
+}
 inline int spKEnv() { static const int v = getenv("AF3_FL_SP_K") ? atoi(getenv("AF3_FL_SP_K")) : 3; return v; }
 inline float spTauEnv() { static const float v = getenv("AF3_FL_SP_TAU") ? (float)atof(getenv("AF3_FL_SP_TAU")) : 2.6f; return v; }
 inline int spRowTilePctEnv() { static const int v = getenv("AF3_FL_SP_ROW_TILE_PCT") ? atoi(getenv("AF3_FL_SP_ROW_TILE_PCT")) : 20; return v; }
@@ -437,7 +444,7 @@ inline bool pairformerSparseEligible(const char* pre, int* blk = nullptr) {
   int idx = 0;
   while (*p >= '0' && *p <= '9') { idx = idx * 10 + (*p - '0'); ++p; }
   if (!(*p == '\0' || *p == '.')) return false;
-  if (isPf) { if (blk) *blk = idx; return idx >= spSkipBEnv() && (idx < 56 || !(spWhereEnv() & 2)); }   // (slots 112+ are the MSA stacks' only with bit 2)
+  if (isPf) { if (blk) *blk = idx; return idx >= spSkipB() && (idx < 56 || !(spWhereEnv() & 2)); }   // (slots 112+ are the MSA stacks' only with bit 2)
   if (idx > 7 || idx < spMsaSkipEnv()) return false;
   if (blk) *blk = 56 + idx;
   return true;
@@ -3683,6 +3690,7 @@ inline void launchSpSel(const Params& pIn, const void* qPtr, const void* kPtr, i
     }
     if (psSel.tailHA < 3) psSel.tailHA = 3;
   }
+  if (is8 && spEarly8FEnv() > 0 && GATE_OUT.spKey >= 0 && GATE_OUT.spKey < 4) { spFloorUse = spEarly8FEnv(); spThrUse = spEarly8TEnv(); }   // (blocks 0 and 1, after the ramps)
   if (getenv("AF3_FL_SP_NR_SHOW")) fprintf(stderr, "[SP_NR] slot %d rem %d last2 %d stag %d thr %d flr %d k %d\n", (int)GATE_OUT.spKey, SP_REM_SEL, (int)spLast2, (int)spLastStag, spThrUse, spFloorUse, psSel.tailHA);
   auto runSelK = [&](auto btTag) {
     constexpr bool BTV = decltype(btTag)::value;
