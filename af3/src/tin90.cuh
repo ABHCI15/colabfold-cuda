@@ -18,7 +18,14 @@
 #endif
 #include <cuda_fp8.h>
 
-#ifndef LF_AF2_TIN3WG
+#ifndef LF_TIN90_E8
+#define LF_TIN90_E8 0      // (scored with its companion, FASTER.md: just past the accuracy limit)
+#endif
+// cf-af2's three-warpgroup form (packed weights with a bias). cf-af3 never passes packed weights or a bias.
+#if defined(LF_AF3_MAIN_TU) || defined(LF_TIN90_TU)
+#undef LF_AF2_TIN3WG
+#define LF_AF2_TIN3WG 0
+#elif !defined(LF_AF2_TIN3WG)
 #define LF_AF2_TIN3WG 1
 #endif
 
@@ -1359,7 +1366,7 @@ inline bool launchAf2Three(const P& p, int sms) {
 template <bool P16, bool SWZ = false, bool FOLD = false, bool N64PP = false, bool HACC64 = false, class P>
 inline bool launchThree(const P& p, int sms) {
   constexpr int bytes = Lay<false, 2, false, 3>::SMEM;
-  if constexpr (N64PP && FOLD && HACC64 && SWZ && !P16 && std::is_same_v<P, Params>) {
+  if constexpr (LF_TIN90_E8 && N64PP && FOLD && HACC64 && SWZ && !P16 && std::is_same_v<P, Params>) {
     if (p.e8) {
       constexpr int bytes8 = Lay<false, 2, false, 3, true>::SMEM;
       static LF_TLS bool readyE8 = false;
@@ -1386,16 +1393,10 @@ inline bool launchThree(const P& p, int sms) {
       return true;
     }
   }
-  if constexpr (N64PP) {
-    if (p.pk) {
-      static LF_TLS bool ready1 = false;
-      if (!ready1) { smemAttrNamed((tin90K<false, 2, P, P16, 3, SWZ, FOLD, true, true>), bytes, "tin90K<3wg,n64pp,pk>"); ready1 = true; }
-      trunkPdlLaunch<0>(tin90K<false, 2, P, P16, 3, SWZ, FOLD, true, true>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)bytes, p);
-    } else {
-      static LF_TLS bool ready0 = false;
-      if (!ready0) { smemAttrNamed((tin90K<false, 2, P, P16, 3, SWZ, FOLD, true, false>), bytes, "tin90K<3wg,n64pp,nopk>"); ready0 = true; }
-      trunkPdlLaunch<0>(tin90K<false, 2, P, P16, 3, SWZ, FOLD, true, false>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)bytes, p);
-    }
+  if constexpr (N64PP && !HACC64) {
+    static LF_TLS bool ready1 = false;
+    if (!ready1) { smemAttrNamed((tin90K<false, 2, P, P16, 3, SWZ, FOLD, true, true>), bytes, "tin90K<3wg,n64pp,pk>"); ready1 = true; }
+    trunkPdlLaunch<0>(tin90K<false, 2, P, P16, 3, SWZ, FOLD, true, true>, dim3((unsigned)std::min((p.tiles + 2) / 3, sms)), dim3(384), (size_t)bytes, p);
     return true;
   }
   static LF_TLS bool ready = false;
@@ -1408,13 +1409,16 @@ inline bool launchThree(const P& p, int sms) {
 }
 template <bool P16, class P>
 inline bool launchThreeSwzFold(const P& p, int sms, bool swz, bool fold, bool n64pp = false, bool hacc64 = false) {
-  if (hacc64 && n64pp && swz && fold) return launchThree<P16, true, true, true, true>(p, sms);
-  if (n64pp && swz && fold) return launchThree<P16, true, true, true>(p, sms);
-  if (n64pp && fold)        return launchThree<P16, false, true, true>(p, sms);
-  if (swz && fold) return launchThree<P16, true, true, false>(p, sms);
-  if (swz)         return launchThree<P16, true, false, false>(p, sms);
-  if (fold)        return launchThree<P16, false, true, false>(p, sms);
-  return launchThree<P16, false, false, false>(p, sms);
+  // Three warpgroups always swizzle the planes, fold the layer norm and take the packed epilogue (run, run16: tinSwz, tinFold, p.pk).
+  // The 64-product form: 16-bit planes up to 384 positions, or with 16-bit sums. The 8-bit edge never asks for it.
+  constexpr bool EDGE8 = !P16 && std::is_same_v<P, EdgeParams>;
+  if (!swz || !fold || !p.pk || (n64pp && EDGE8) || (!P16 && n64pp != hacc64) || (hacc64 && !n64pp)) {
+    fprintf(stderr, "tin90: no such three-warpgroup form (swz %d fold %d pk %d n64pp %d hacc64 %d)\n", (int)swz, (int)fold, (int)p.pk, (int)n64pp, (int)hacc64);
+    std::exit(1);
+  }
+  if constexpr (!EDGE8) if (hacc64) return launchThree<P16, true, true, true, true>(p, sms);
+  if constexpr (P16) if (n64pp) return launchThree<P16, true, true, true>(p, sms);
+  return launchThree<P16, true, true>(p, sms);
 }
 #else
 #if LF_AF2_TIN3WG
@@ -1632,9 +1636,6 @@ inline bool run16(bool pair16, const float* pair, const float* mask, const float
 // where it runs: a Hopper card in a build that holds the kernel, a bf16 pair, planes padded to 16 (the FP8 contraction's)
 // (t2 == nullptr skips the gating linear so tout90::runGated computes it; packedW: [640][C] if t2 else [512][C]; bias: Params' bias)
 // The e4m3 form of the folded weight, or null: set by the triangle that may use it (af3's 8-bit trunk under --approx), for one call.
-#ifndef LF_TIN90_E8
-#define LF_TIN90_E8 0      // (scored with its companion, FASTER.md: just past the accuracy limit)
-#endif
 inline LF_TLS const uint8_t* (*E8_WEIGHT)(const half*) = nullptr;
 inline bool run(bool pair16, const float* pair, const float* mask, const float* lnScale, const float* lnOffset, const half* Wp, const half* Wgate,
                 const half* Wg, uint8_t* a, uint8_t* b, half* t2, int L, int Lp, bool T, const half* packedW = nullptr, const float* bias = nullptr,
