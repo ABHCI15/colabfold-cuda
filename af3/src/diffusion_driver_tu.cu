@@ -313,7 +313,8 @@ std::vector<float> runAf3Sampler(int steps, const std::vector<uint64_t>& seeds, 
   if (opt.maxParallelSamples > 0) {
     destroyGraph(df, false);
     df.graphInput = df.eagerInput = df.refusedInput = nullptr;
-    df.graphNs = df.eagerNs = df.refusedNs = df.calls = 0;
+    // Keep calls, which determines when to precompute conditioning. The empty shape forces a warm step.
+    df.graphNs = df.eagerNs = df.refusedNs = 0;
     df.graphRefused = false;
 #if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
     df.dcCalls = 0;
