@@ -3566,10 +3566,20 @@ seer  seed 50   0.483 0.347 0.356 0.735 0.617        seer  seed 51   0.796 0.817
 ```
 
 At seed 50 that reads as the candidate destroying a target, 0.8194 against 0.3473 on the top-ranked
-sample. The base arm does the same thing one seed later. Over three seeds the target comes out
-+0.0450 in the candidate's favour. A per-sample mean does not rescue a single seed here, because the
-modes are seed-level rather than sample-level, so five samples of one seed are one observation of the
-thing that varies.
+sample. The base arm does the same thing one seed later, 0.4258 against the candidate's 0.8010. Per
+seed the paired change is -0.4722, +0.3753 and +0.0234, pooling to -0.0245 over fifteen interface
+entries: a target whose single-seed answers span 0.85 of DockQ contributes a mean an order of
+magnitude smaller than any of them. A per-sample mean does not rescue a single seed here either,
+because the modes are seed-level rather than sample-level, so five samples of one seed are one
+observation of the thing that varies.
+
+Read the right table, too. `pool.FILES` takes `_ost.csv` for protein-protein, antibody-antigen and
+peptide and `_dockqv2.csv` for DNA and RNA; `eval/run/detail/*_dockqv2.json` exists for a handful of
+targets only, so a table built from those files is a sub-sample of one measure rather than the
+quantity `compare.py` reports. Rebuilt from `FILES`, top-ranked sample per target and seed, paired
+per interface, the entries total 132 with none missing on either side and the ratio of summed delta
+to count is -0.012401 against the -0.0124 reported -- and the two largest contributors are targets
+that the narrower join does not show at all.
 
 Two practical notes. `8wt6-assembly1` is also the only target in either arm whose ranking scores go
 degenerate, five samples at about -99.3 with its DockQ unaffected, so "the top-ranked sample" there
