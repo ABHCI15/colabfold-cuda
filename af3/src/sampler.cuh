@@ -1409,6 +1409,25 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
 
         cudaGraphExec_t& specExec = specExecOwned;
         float* dOutPtr = nullptr;
+        int specExecKey = -1; // bit 0 = step16, bit 1 = qkWindow
+        auto stepModeKey = [&](int step) -> int {
+          const bool low = step16(step);
+          bool qk = false;
+#if LF_DIFF_QK16_WIN || LF_TOKW8_OB0_B78
+          qk = qkEnabled && !low && step >= qkFirst && step < qkAfter;
+#endif
+          return (low ? 1 : 0) | (qk ? 2 : 0);
+        };
+        auto retireSpec = [&] {
+          if (specExec) {
+            CK(cudaStreamSynchronize(STREAM));
+            CK(cudaGraphExecDestroy(specExec));
+            specExec = nullptr;
+          }
+          dOutPtr = nullptr;
+          specExecKey = -1;
+          dfOpt->preWinAt = -1;
+        };
         int iters = 0, totalAcc = 0, maxAccSeen = 0;
         int hist[17] = {};
         // Per-sigma-bucket acceptance: >16, 4..16, 1..4, <1
@@ -1423,18 +1442,24 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
         const float effMaxSigma = std::min(spCfg.maxSigma, (float)gammaMin);
         bool specAborted = false;
         while (curStep <= steps) {
-          const bool samePrec = !specAborted && (curStep + K - 1 <= steps) && [&] {
-            bool p0 = step16(curStep);
-            for (int k = 1; k < K; ++k) if (step16(curStep + k) != p0) return false;
+          const int winKey = stepModeKey(curStep);
+          const bool sameMode = !specAborted && (curStep + K - 1 <= steps) && [&] {
+            for (int k = 1; k < K; ++k) if (stepModeKey(curStep + k) != winKey) return false;
             return true;
           }();
           const int maxAllowedStep = steps - spCfg.tailExact;
           const bool sigmaOk = tHats[curStep - 1] <= effMaxSigma &&
                                tHats[std::min(steps - 1, curStep + K - 2)] >= spCfg.minSigma;
-          if (specAborted || curStep + K - 1 > maxAllowedStep || !samePrec || !sigmaOk) {
+          if (specAborted || curStep + K - 1 > maxAllowedStep || !sameMode || !sigmaOk) {
             // If a batched NS=K pass already ran, it may have grown/moved scratch buffers
             // (invalidating any NS=1 dfOpt->graph) and overwritten DT_PRE_GN/GR without updating preWinAt!
-            if (dOutPtr) { dropStep(); dfOpt->preWinAt = -1; }
+            // Also retire specExec so a precision/QK switch never replays an old graph or stale dOutPtr.
+            if (dOutPtr || specExec) {
+              if (spCfg.log)
+                fprintf(stderr, "[spec-picard] graph RETIRED (detour step=%d key=%d->%d)\n", curStep, specExecKey, winKey);
+              retireSpec();
+              dropStep();
+            }
             // Single exact step
             spec_picard::picardRotateVecK<<<1, 256, 0, STREAM>>>(dLastD, dMask, dRot, curStep - 1, curStep, atoms, dPrevD);
             havePrev = true;
@@ -1452,17 +1477,25 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             continue;
           }
 
+          if ((dOutPtr || specExec) && specExecKey != winKey) {
+            if (spCfg.log)
+              fprintf(stderr, "[spec-picard] graph RETIRED (switch step=%d key=%d->%d)\n", curStep, specExecKey, winKey);
+            retireSpec();
+          }
           selectStep(curStep);
           const int s1 = curStep, s0 = curStep - 1;
           CK(cudaMemcpyAsync(dStart1, &s1, sizeof(int), cudaMemcpyHostToDevice, STREAM));
           CK(cudaMemcpyAsync(dStart0, &s0, sizeof(int), cudaMemcpyHostToDevice, STREAM));
 
           if (!dOutPtr) {
-            // Drop any NS=1 graph before NS=K grows scratch, then warm up NS=K eagerly.
+            // Drop any NS=1 graph before NS=K grows scratch, then warm up NS=K eagerly for winKey.
             dropStep();
             dOutPtr = launchBatchBody(curStep, true);
+            specExecKey = winKey;
+            if (spCfg.log)
+              fprintf(stderr, "[spec-picard] warmup step=%d key=%d\n", curStep, winKey);
           } else if (spCfg.useGraph && dfOpt->preWin && !specExec) {
-            // Capture the entire K-step draft+preG+denoiser+evalErr pass into ONE graph!
+            // Capture the entire K-step draft+preG+denoiser+evalErr pass into ONE graph for winKey!
             // Sync before capture and keep lfDtOffSetAsync outside (it is fixed {0,0}!).
             CK(cudaStreamSynchronize(STREAM));
             lfDtOffSetAsync(0ull, 0ull, STREAM);
@@ -1472,15 +1505,18 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             if (!lfInstantiateGraphOrRefuse(&specExec, g, STREAM, mg::WORLD == 1)) {
               specExec = nullptr;
               dOutPtr = launchBatchBody(curStep, false);
-              if (spCfg.log) fprintf(stderr, "[spec-picard] graph REFUSED\n");
+              specExecKey = winKey;
+              if (spCfg.log) fprintf(stderr, "[spec-picard] graph REFUSED key=%d\n", winKey);
             } else {
-              if (spCfg.log) fprintf(stderr, "[spec-picard] graph CAPTURED\n");
+              specExecKey = winKey;
+              if (spCfg.log) fprintf(stderr, "[spec-picard] graph CAPTURED key=%d step=%d\n", winKey, curStep);
               CK(cudaGraphLaunch(specExec, STREAM));
             }
-          } else if (specExec) {
+          } else if (specExec && specExecKey == winKey) {
             CK(cudaGraphLaunch(specExec, STREAM));
           } else {
             dOutPtr = launchBatchBody(curStep, false);
+            specExecKey = winKey;
           }
 
           // Optional exactness self-test: compare batched K-step dOut[0..K-1] against K sequential denoiseCore calls on dNoisyDraft[0..K-1]!
@@ -1519,12 +1555,12 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
                     K > 2 ? worstK[2] : 0.0, K > 2 ? worstAtom[2] : -1, K > 3 ? worstK[3] : 0.0, K > 3 ? worstAtom[3] : -1,
                     rmsK[0], K > 1 ? rmsK[1] : 0.0, K > 2 ? rmsK[2] : 0.0, K > 3 ? rmsK[3] : 0.0);
             selfTested = 1;
-            dfOpt->preWinAt = -1;
+            retireSpec();
             // Re-run batch to get fresh dOutPtr cleanly.
             CK(cudaMemcpyAsync(dStart1, &s1, sizeof(int), cudaMemcpyHostToDevice, STREAM));
             CK(cudaMemcpyAsync(dStart0, &s0, sizeof(int), cudaMemcpyHostToDevice, STREAM));
-            if (specExec) CK(cudaGraphLaunch(specExec, STREAM));
-            else dOutPtr = launchBatchBody(curStep, false);
+            dOutPtr = launchBatchBody(curStep, true);
+            specExecKey = winKey;
           }
 
           CK(cudaMemcpyAsync(hMaxErr, dMaxErr, (size_t)K * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
@@ -1565,10 +1601,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
           curStep += acc;
           if (iters >= 4 && totalAcc < iters * 2) specAborted = true;
         }
-        if (specExec) { CK(cudaStreamSynchronize(STREAM)); CK(cudaGraphExecDestroy(specExec)); specExec = nullptr; }
+        retireSpec();
         CK(cudaFreeHost(hErrPinned)); hErrPinned = nullptr;
-        // Reset dfOpt->preWinAt because preGFill wrote into DT_PRE_GN/GR directly
-        dfOpt->preWinAt = -1;
         if (spCfg.log) {
           fprintf(stderr,
                   "[spec-picard] n=%d K=%d tol=%.4f(%s) minS=%.3f maxS=%.2f draft=%d(a=%.2f) graph=%d iters=%d acc_steps=%d mean_acc=%.3f hist=[1:%d,2:%d,4:%d,6:%d,8:%d,12:%d,16:%d]\n",
