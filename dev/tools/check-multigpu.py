@@ -237,7 +237,8 @@ def main():
     ap.add_argument("--big", type=int, default=0, help="also one fold of this many copies on every GPU, 100 steps")
     ap.add_argument("--full", action="store_true", help="scaling folds at 100 steps and 3 recycles, not 25 and 0")
     ap.add_argument("--fold-timeout", type=float, metavar="SECONDS",
-                    help="stop each fold and its ranks after this many seconds and report failure (default: unlimited)")
+                    help="stop a fold and its ranks after this many seconds and record a failure (default: unlimited). "
+                         "The sweep continues after a timeout. Each fold gets the full limit.")
     ap.add_argument("--skip-build", action="store_true")
     ap.add_argument("--sim", action="store_true", help=argparse.SUPPRESS)   # (removed: refused below)
     ap.add_argument("--times", action="store_true", help=argparse.SUPPRESS)
