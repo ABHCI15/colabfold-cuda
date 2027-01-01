@@ -4049,6 +4049,13 @@ DG90_IMPL void runFp8Down(const uint8_t* x8, const uint8_t* w8, half* out, int M
 #ifndef LF_ZY_NFAST
 #define LF_ZY_NFAST 1
 #endif
+// Use the same 192x192 kernel even with only one tile per CTA. The three math
+// warpgroups keep the same K order and stores. The fourth prefetches all four W
+// stages before PDL_WAIT (the first pack is ordered by pdlMarkPack), X only after.
+// In the persistent f16 kernel preW selects a rotation, not a prefetch distance.
+#ifndef LF_ZY192_PERSIST_1W
+#define LF_ZY192_PERSIST_1W 1
+#endif
 struct F16Zy192P {
   CUtensorMap tmX, tmW;
   half* out;
@@ -4530,16 +4537,16 @@ f16ZeroY192PersistK(const __grid_constant__ F16Zy192P p)
 #define LF_F16ZY_ROT 1
 #endif
 template <bool HACC>
-inline void launchF16ZeroY192Impl(F16Zy192P p, int N, int K, int sms, bool persOn) {
+inline void launchF16ZeroY192Impl(F16Zy192P p, int N, int K, int sms) {
   constexpr int smem = 4 * (192 + 192) * 64 * 2 + 256;
   const int nTiles = N / 192;
   const int tiles = p.mTiles * nTiles;
-  if (persOn && tiles > sms) {
+  if (LF_ZY192_PERSIST_1W || tiles > sms) {
     const int rW = sms / 16, gridW = rW * 16;
-    const bool useRot = LF_F16ZY_ROT && (nTiles == 16) && sms >= 112 &&
+    const bool useRot = tiles > sms && LF_F16ZY_ROT && (nTiles == 16) && sms >= 112 &&
                         (((p.mTiles + rW - 1) / rW) <= (tiles + sms - 1) / sms);
     p.preW = useRot ? 2 : 0;
-    const unsigned pGrid = (unsigned)(useRot ? gridW : sms);
+    const unsigned pGrid = (unsigned)(useRot ? gridW : std::min(tiles, sms));
     if (K == 768) {
       static constexpr bool f16Pp = true;
       if constexpr (f16Pp) {
@@ -4558,6 +4565,7 @@ inline void launchF16ZeroY192Impl(F16Zy192P p, int N, int K, int sms, bool persO
     }
     return;
   }
+#if !LF_ZY192_PERSIST_1W
   if (K == 768) {
     static LF_TLS bool a = false;
     if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192K<768, true, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
@@ -4567,6 +4575,7 @@ inline void launchF16ZeroY192Impl(F16Zy192P p, int N, int K, int sms, bool persO
     if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192K<0, true, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
     pdlLaunch(f16ZeroY192K<0, true, false, HACC>, dim3((unsigned)p.mTiles, (unsigned)(N / 192)), dim3(384), smem, p);
   }
+#endif
 }
 
 // Persistent warp-specialized 3-math-WG + 1-TMA-WG FP16 192x256 ZeroY GEMM (512 thr, ST=4 = 224.125 KiB, peeled pr==0).
@@ -5661,7 +5670,6 @@ DG90_IMPL void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, 
     }
     return;
   }
-  static const bool persOn = true;
   F16Zy192P p{};
   makeMap2D(&p.tmX, CU_TENSOR_MAP_DATA_TYPE_FLOAT16, x, K, M, (size_t)K * 2, 64, 192,
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
@@ -5669,9 +5677,9 @@ DG90_IMPL void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, 
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   static const int preW = 1;
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + 191) / 192;
-  p.preW = (p.mTiles * (N / 192) <= sms) ? preW : 0;
-  if (dgemm16HaccMask() & 1) launchF16ZeroY192Impl<true>(p, N, K, sms, persOn);
-  else                       launchF16ZeroY192Impl<false>(p, N, K, sms, persOn);
+  p.preW = (!LF_ZY192_PERSIST_1W && p.mTiles * (N / 192) <= sms) ? preW : 0;
+  if (dgemm16HaccMask() & 1) launchF16ZeroY192Impl<true>(p, N, K, sms);
+  else                       launchF16ZeroY192Impl<false>(p, N, K, sms);
 }
 #endif
 
@@ -6795,23 +6803,25 @@ inline void launchFp8ZeroY192(const uint8_t* x8, const uint8_t* w8, half* out, i
   static const int preW = 1;
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + 191) / 192; p.alpha = alpha;
   const int tiles = p.mTiles * (N / 192);
-  p.preW = (tiles <= sms) ? preW : 4;
-  if (tiles > sms) {
+  p.preW = (!LF_ZY192_PERSIST_1W && tiles <= sms) ? preW : 4;
+  if (LF_ZY192_PERSIST_1W || tiles > sms) {
+    const dim3 grid((unsigned)std::min(tiles, sms));
     if (K == 768) {
       static LF_TLS bool a = false;
       if (!a) { CK(cudaFuncSetAttribute(fp8ZeroY192PersistK<768>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-      pdlLaunch(fp8ZeroY192PersistK<768>, dim3((unsigned)sms), dim3(512), smem, p);
+      pdlLaunch(fp8ZeroY192PersistK<768>, grid, dim3(512), smem, p);
     } else if (K == 1536) {
       static LF_TLS bool a = false;
       if (!a) { CK(cudaFuncSetAttribute(fp8ZeroY192PersistK<1536>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-      pdlLaunch(fp8ZeroY192PersistK<1536>, dim3((unsigned)sms), dim3(512), smem, p);
+      pdlLaunch(fp8ZeroY192PersistK<1536>, grid, dim3(512), smem, p);
     } else {
       static LF_TLS bool a = false;
       if (!a) { CK(cudaFuncSetAttribute(fp8ZeroY192PersistK<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-      pdlLaunch(fp8ZeroY192PersistK<0>, dim3((unsigned)sms), dim3(512), smem, p);
+      pdlLaunch(fp8ZeroY192PersistK<0>, grid, dim3(512), smem, p);
     }
     return;
   }
+#if !LF_ZY192_PERSIST_1W
   const dim3 gr((unsigned)p.mTiles, (unsigned)(N / 192));
   const int clY = ((zyCl12Mask() & 1) && (gr.y & 1u) == 0) ? 2 : 1;
   if (K == 768) {
@@ -6827,6 +6837,7 @@ inline void launchFp8ZeroY192(const uint8_t* x8, const uint8_t* w8, half* out, i
     if (!a) { CK(cudaFuncSetAttribute(fp8ZeroY192K<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
     clusterLaunch2D(fp8ZeroY192K<0>, gr, dim3(384), smem, 1, clY, true, p);
   }
+#endif
 }
 #endif
 
@@ -6834,26 +6845,28 @@ template <bool HACC>
 inline void launchF16ZeroY192OutImpl(const F16Zy192P& p, int N, int K, float alpha, int sms) {
   constexpr int smem = 4 * (192 + 192) * 64 * 2 + 256;
   const int tiles = p.mTiles * (N / 192);
-  if (tiles > sms) {
+  if (LF_ZY192_PERSIST_1W || tiles > sms) {
+    const dim3 grid((unsigned)std::min(tiles, sms));
     if (alpha != 1.f) {
       static LF_TLS bool a = false;
       if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192PersistK<768, false, false, true, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-      pdlLaunch(f16ZeroY192PersistK<768, false, false, true, HACC>, dim3((unsigned)sms), dim3(512), smem, p);
+      pdlLaunch(f16ZeroY192PersistK<768, false, false, true, HACC>, grid, dim3(512), smem, p);
     } else if (K == 768) {
       static LF_TLS bool a = false;
       if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192PersistK<768, false, false, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-      pdlLaunch(f16ZeroY192PersistK<768, false, false, false, HACC>, dim3((unsigned)sms), dim3(512), smem, p);
+      pdlLaunch(f16ZeroY192PersistK<768, false, false, false, HACC>, grid, dim3(512), smem, p);
     } else if (K == 1536) {
       static LF_TLS bool a = false;
       if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192PersistK<1536, false, false, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-      pdlLaunch(f16ZeroY192PersistK<1536, false, false, false, HACC>, dim3((unsigned)sms), dim3(512), smem, p);
+      pdlLaunch(f16ZeroY192PersistK<1536, false, false, false, HACC>, grid, dim3(512), smem, p);
     } else {
       static LF_TLS bool a = false;
       if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192PersistK<0, false, false, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
-      pdlLaunch(f16ZeroY192PersistK<0, false, false, false, HACC>, dim3((unsigned)sms), dim3(512), smem, p);
+      pdlLaunch(f16ZeroY192PersistK<0, false, false, false, HACC>, grid, dim3(512), smem, p);
     }
     return;
   }
+#if !LF_ZY192_PERSIST_1W
   const dim3 gr((unsigned)p.mTiles, (unsigned)(N / 192));
   const int clY = ((zyCl12Mask() & 2) && (gr.y & 1u) == 0) ? 2 : 1;
   if (alpha != 1.f) {
@@ -6873,6 +6886,7 @@ inline void launchF16ZeroY192OutImpl(const F16Zy192P& p, int N, int K, float alp
     if (!a) { CK(cudaFuncSetAttribute(f16ZeroY192K<0, false, false, HACC>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); a = true; }
     clusterLaunch2D(f16ZeroY192K<0, false, false, HACC>, gr, dim3(384), smem, 1, clY, true, p);
   }
+#endif
 }
 
 #ifndef LF_OUT_ONE_WAVE
@@ -6976,7 +6990,7 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
             CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B);
   static const int preW = 1;
   p.out = out; p.M = M; p.N = N; p.K = K; p.mTiles = (M + 191) / 192; p.alpha = alpha;
-  p.preW = (p.mTiles * (N / 192) <= sms) ? preW : 0;
+  p.preW = (!LF_ZY192_PERSIST_1W && p.mTiles * (N / 192) <= sms) ? preW : 0;
   if (hacc) launchF16ZeroY192OutImpl<true>(p, N, K, alpha, sms);
   else      launchF16ZeroY192OutImpl<false>(p, N, K, alpha, sms);
 }
