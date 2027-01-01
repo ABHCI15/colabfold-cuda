@@ -119,7 +119,7 @@ def refold_designs(server_cmd, root, jobs, designs, cwd=REPO, startup_timeout=30
             deadline = time.monotonic() + startup_timeout
             while True:
                 with open(log_path) as lf:
-                    if "serving" in lf.read():
+                    if ": serving " in lf.read():
                         started = True
                         break
                 if proc.poll() is not None:

@@ -154,7 +154,7 @@ def main():
         server = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT)
         try:
             started = time.monotonic()
-            while 'serving' not in (args.out/'server.log').read_text():
+            while ': serving ' not in (args.out/'server.log').read_text():
                 if server.poll() is not None:
                     raise RuntimeError('resident server exited')
                 if time.monotonic()-started > 90:

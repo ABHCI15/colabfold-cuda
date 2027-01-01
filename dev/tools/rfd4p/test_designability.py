@@ -17,7 +17,7 @@ import designability
 
 FAKE_SERVER = """import os, sys, time
 jobs = sys.argv[1]
-print("serving", flush=True)
+print("af3: serving jobs", flush=True)
 while True:
     if os.path.exists(os.path.join(jobs, "~quit.job")):
         open(os.path.join(jobs, "quit_seen"), "w").write("yes")

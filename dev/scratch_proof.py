@@ -228,7 +228,7 @@ def served_run(mode, run, model, order, tag, startup_timeout=300, job_timeout=18
     outs = []
     try:
         deadline = time.monotonic() + startup_timeout
-        while "serving" not in _read_text(log.name):
+        while ": serving " not in _read_text(log.name):
             if proc.poll() is not None:
                 return None, "server exited: " + _read_text(log.name)[-400:]
             if time.monotonic() > deadline:

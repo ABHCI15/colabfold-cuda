@@ -311,7 +311,7 @@ def served_seeds():
             ready = False
             for _ in range(600):
                 with open(log_path) as lf:
-                    ready = "serving" in lf.read()
+                    ready = ": serving " in lf.read()
                 if server.poll() is not None or ready:
                     break
                 time.sleep(0.1)
@@ -398,7 +398,7 @@ def command_seeds():
                 ready = False
                 for _ in range(600):
                     with open(log_path) as lf:
-                        ready = "serving" in lf.read()
+                        ready = ": serving " in lf.read()
                     if server.poll() is not None or ready:
                         break
                     time.sleep(0.1)

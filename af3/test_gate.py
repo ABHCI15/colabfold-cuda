@@ -213,7 +213,7 @@ class Af3GateRunTests(unittest.TestCase):
                     return 0
 
             def fake_popen(cmd, stdout=None, stderr=None):
-                stdout.write("serving\n")
+                stdout.write("af3: serving jobs\n")
                 stdout.flush()
                 return FakeProc()
 
@@ -305,7 +305,7 @@ class Af3GateRunTests(unittest.TestCase):
             def fake_popen(cmd, stdout=None, stderr=None):
                 self.assertFalse(stale_file.exists())
                 assert stdout is not None
-                stdout.write("serving\n")
+                stdout.write("af3: serving jobs\n")
                 stdout.flush()
                 return proc
 
@@ -351,7 +351,7 @@ class Af3GateRunTests(unittest.TestCase):
 
                 def fake_popen(cmd, stdout=None, stderr=None):
                     assert stdout is not None
-                    stdout.write("serving\n")
+                    stdout.write("af3: serving jobs\n")
                     stdout.flush()
                     return proc
 
@@ -396,6 +396,38 @@ class Af3GateRunTests(unittest.TestCase):
         err_same, _ = run_case("identical")
         self.assertIsInstance(err_same, str)
         self.assertIn("same structure", err_same)
+
+
+
+class Af3ServingMarkerTests(unittest.TestCase):
+    """The readiness wait must key on the marker the server actually prints.
+
+    af3/src/common.cuh prints "<name>: serving <dir>", and the gates read a
+    stream that merges stdout and stderr, so a warning that merely contains
+    the word must not release the wait.
+    """
+
+    MARKER = ": serving "
+
+    def test_real_marker_releases_the_wait(self):
+        self.assertIn(self.MARKER, "af3: serving /tmp/jobs\n")
+
+    def test_preserving_fallback_alone_does_not_release_the_wait(self):
+        self.assertNotIn(self.MARKER, "LF_EXAMPLE invalid, preserving fallback\n")
+
+    def test_bare_word_alone_does_not_release_the_wait(self):
+        self.assertNotIn(self.MARKER, "serving\n")
+
+    def test_every_port_name_matches(self):
+        for port in ("af3", "af2", "ef2", "bioemu2"):
+            with self.subTest(port=port):
+                self.assertIn(self.MARKER, port + ": serving /tmp/jobs\n")
+
+    def test_a_warning_before_the_marker_does_not_release_it_early(self):
+        log = "LF_EXAMPLE invalid, preserving fallback\n"
+        self.assertNotIn(self.MARKER, log)
+        log += "af3: serving /tmp/jobs\n"
+        self.assertIn(self.MARKER, log)
 
 
 if __name__ == "__main__":

@@ -80,7 +80,7 @@ def main():
                                   stderr=subprocess.STDOUT)
         try:
             start = time.monotonic()
-            while "serving" not in (out / "server.log").read_text():
+            while ": serving " not in (out / "server.log").read_text():
                 assert server.poll() is None, "resident server exited"
                 if time.monotonic() - start > 90:
                     raise TimeoutError("resident server startup")

@@ -104,7 +104,7 @@ class ServedTests(unittest.TestCase):
             proc.wait.side_effect = [subprocess.TimeoutExpired("server", 60), -9]
 
             def start(cmd, stdout, **kwargs):
-                stdout.write("serving\n")
+                stdout.write("af3: serving jobs\n")
                 stdout.flush()
                 jobs = Path(cmd[-1].split("=", 1)[1])
                 (jobs / "000.done").write_text("0\n")
@@ -127,7 +127,7 @@ class ServedTests(unittest.TestCase):
             cold.touch()
 
             def start(cmd, stdout, **kwargs):
-                stdout.write("serving\n")
+                stdout.write("af3: serving jobs\n")
                 stdout.flush()
                 jobs = Path(cmd[-1].split("=", 1)[1])
                 for i in range(2):
@@ -163,7 +163,7 @@ class ServedTests(unittest.TestCase):
             class FakeProc:
                 def __init__(self, cmd, cwd=None, stdout=None, stderr=None):
                     self.rc = None
-                    stdout.write("serving\n")
+                    stdout.write("af3: serving jobs\n")
                     stdout.flush()
                     jobs_dir = [a.split("=", 1)[1] for a in cmd if a.startswith("--serve=")][0]
                     for k in (0, 1):
