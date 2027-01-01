@@ -14,18 +14,21 @@ int main() {
     l1[bins - 1] = 0.f;   // concentrated in last bin
     float *dL = nullptr, *dPrev = nullptr;
     double *dAcc = nullptr;
+    unsigned long long *dBad = nullptr, bad = 0;
     assert(cudaMalloc(&dL, bins * sizeof(float)) == cudaSuccess);
     assert(cudaMalloc(&dPrev, sizeof(float)) == cudaSuccess);
     assert(cudaMalloc(&dAcc, sizeof(double)) == cudaSuccess);
+    assert(cudaMalloc(&dBad, sizeof(bad)) == cudaSuccess);
+    assert(cudaMemset(dBad, 0, sizeof(bad)) == cudaSuccess);
 
     assert(cudaMemcpy(dL, l0.data(), bins * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
     assert(cudaMemset(dAcc, 0, sizeof(double)) == cudaSuccess);
-    distogramChangeK<<<1, 32>>>(dL, dPrev, dAcc, 1, bins, true);
+    distogramChangeK<<<1, 32>>>(dL, dPrev, dAcc, dBad, 1, bins, true);
     assert(cudaDeviceSynchronize() == cudaSuccess);
 
     assert(cudaMemcpy(dL, l1.data(), bins * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
     assert(cudaMemset(dAcc, 0, sizeof(double)) == cudaSuccess);
-    distogramChangeK<<<1, 32>>>(dL, dPrev, dAcc, 1, bins, false);
+    distogramChangeK<<<1, 32>>>(dL, dPrev, dAcc, dBad, 1, bins, false);
     assert(cudaDeviceSynchronize() == cudaSuccess);
 
     double sq = 0.0;
@@ -33,7 +36,17 @@ int main() {
     const double got = std::sqrt(sq);
     const double want = bins == 96 ? (25.75 - 2.25) : (21.6875 - 2.3125);
     assert(std::fabs(got - want) < 1e-4);
-    cudaFree(dL); cudaFree(dPrev); cudaFree(dAcc);
+    assert(cudaMemcpy(&bad, dBad, sizeof(bad), cudaMemcpyDeviceToHost) == cudaSuccess);
+    assert(bad == 0);
+
+    // one NaN logit is counted
+    l1[3] = NAN;
+    assert(cudaMemcpy(dL, l1.data(), bins * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess);
+    distogramChangeK<<<1, 32>>>(dL, dPrev, dAcc, dBad, 1, bins, false);
+    assert(cudaDeviceSynchronize() == cudaSuccess);
+    assert(cudaMemcpy(&bad, dBad, sizeof(bad), cudaMemcpyDeviceToHost) == cudaSuccess);
+    assert(bad == 1);
+    cudaFree(dL); cudaFree(dPrev); cudaFree(dAcc); cudaFree(dBad);
   }
   printf("distogramChangeK 64/96-bin breaks test passed\n");
   return 0;
