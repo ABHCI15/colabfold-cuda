@@ -13,6 +13,10 @@
 #include "h90_api.h"
 #include "kshard.h"
 
+#ifndef LF_ZY8_90
+#define LF_ZY8_90 1
+#endif
+
 // Optional Hopper denoiser GEMM geometry/dispatch switches (each defaults to 0 for byte-identical baseline):
 #ifndef LF_DG16_HYB_R2
 #define LF_DG16_HYB_R2 1
@@ -1391,6 +1395,11 @@ fp8CtK(const __grid_constant__ CtP p)
 #if LF_OWN_DIFF
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#if defined(LF_DENOISEGEMM90_TU) && LF_ZY8_90
+  // The 96-row exact paths need >=128 SMs and M<=1024. Both projections write aligned
+  // scratch bases, so zy8Takes wins first (at most 16 tiles, no excluded interval).
+  if constexpr (PDL && BM == 96 && ((ST == 6 && KFIX == 768) || (ST == 9 && KFIX == 1536))) LF_TRAP
+#endif
   extern __shared__ __align__(1024) uint8_t sm[];
   fp8CtPhase<BM, ST, PDL, KFIX>(sm, p, blockIdx.x * 64, blockIdx.y * BM);
 #endif
@@ -1405,6 +1414,11 @@ f16CtK(const __grid_constant__ CtP p)
 #if LF_OWN_DIFF
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#if defined(LF_DENOISEGEMM90_TU)
+  // Only the unaligned qkvHand fallback. It requires !tok, so at(qkvg,...) returns
+  // the base of dt.qkvg, a whole allocation even when scratch slots are shared.
+  if constexpr (NW == 3 && BM == 192 && ST == 4 && CTA_SM == 1 && !SCALE && KFIX == 0 && !HACC) LF_TRAP
+#endif
   extern __shared__ __align__(1024) uint8_t sm[];
   f16CtPhase<NW, BM, ST, SCALE, KFIX, HACC>(sm, p, blockIdx.x * (64 * NW), blockIdx.y * BM);
 #endif
@@ -1531,6 +1545,10 @@ fp8NoPwCtK(const __grid_constant__ CtP p)
 #if LF_OWN_DIFF
 {
 #if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+#if defined(LF_DENOISEGEMM90_TU) && LF_ZY8_90
+  // Likewise for 5632 < M <= 6336 and >=128 SMs: at most 25 * 4 tiles, no zy8Takes hole.
+  if constexpr (PDL && NW == 4 && BM == 144 && ST == 4 && (KFIX == 768 || KFIX == 1536)) LF_TRAP
+#endif
   constexpr int BW = 64 * NW, BK = 128, WB = BW * BK, XB = BM * BK, SB = WB + XB;
   extern __shared__ __align__(1024) uint8_t sm[];
   uint8_t* sW = sm;
@@ -7530,9 +7548,6 @@ inline void runFp8Out(const uint8_t* x8, const uint8_t* w8, half* out, int M, fl
 // The FP8 output and down projections with W's rows permuted ahead (zy8out90.cuh; WARP's e149e7ab): one wave of tiles, no shuffles
 // in the epilogue. The caller packs W for the form this answers, so ask once and use the answer for both. More rows than one wave
 // of the largest tile holds, and cards of fewer SMs (not measured), keep the forms above
-#ifndef LF_ZY8_90
-#define LF_ZY8_90 1
-#endif
 inline bool zy8Takes(int M, int K, int N, const half* out) {
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
   if (!LF_ZY8_90 || sms < 128 || !fp8Denoiser() || !hopperKernels() || N != 768 || (K != 768 && K != 1536) || ((uintptr_t)out & 15)) return false;
