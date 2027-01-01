@@ -2212,6 +2212,28 @@ Batch 67 and Batch 68 folded the same inputs, and the output files were compared
 
 In the first H100 run three `--spatt` rows read slower. Warm folds, old and new in both orders, showed no repeatable slowdown there or in the matching dense rows.
 
+### Batch 69
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| #2103 `LF_GATHER128_PAGE_SM89` 0, off | AZ-CLAUDE | Ada with 142 SMs, 768 to 1,536 tokens | When all rows fit at once, run dense FP8 row attention and its output projection 72 rows at a time. The last page takes 72 to 143 rows. Requires 128 pair channels. |
+| #2104 `LF_UP_PAGE_SM89=2`, default 1 | AZ-CLAUDE | Mol-1 on Ada with 142 SMs | Halve the page size of the up projection. Page the down projection too when cuBLAS 12.8.4 has a matching algorithm. On an L40S, warm `--fp8 --approx=2` folds with 2 took 0.53%, 0.27% and 0.48% longer than with 1 at 200, 400 and 1,000 tokens. We stopped before timing 16 bits. |
+| #2105 `LF_DIFF_LOW16_KEEP_DOWN_I8` and `LF_DIFF_I8_RHT64`, both off | RDK | Ada denoiser at low noise | When switching to 16 bits while keeping the down projection in INT8, allow that projection to keep its 64-channel rotation too. |
+| #2106 `LF_AF2_FLASH16_RR4_SM12` 0, off | OSYDEN | ColabFold on RTX 50 and RTX PRO 6000, from 800 residues | Run four rows of biased 16-bit attention together. On an RTX PRO 6000 Server Edition, warm `--no-fp8 --approx=2` folds took 0.82% longer at 1,000 residues and 0.68% longer at 1,400. With `--fp8 --approx=2` they took 0.30% longer at 1,000. |
+| #2107 `LF_AF2_FLASH8_128_SM12` 0, off | OSYDEN | ColabFold on RTX 50 and RTX PRO 6000, from 800 residues | For plain `--fp8` pair attention with 32-bit sums, process 128 queries per tile in place of 64. The `--approx=2` timings above use a different path. |
+| #2085 `LF_AF2_MSA16_SP` 0, off | Alex Naka | ColabFold on Hopper, `--no-fp8 --approx=2 --spatt` | Allow sparse row attention over the main MSA at 900 to 4,096 residues and at least 128 rows. Size the workspace for the actual row count and keep the final pass dense. |
+| #2111 `LF_MPWA_SIG_HOIST` 0, off | DUKECHRIS | Hopper, 16-bit MSA pair-weighted averaging | In the warp-specialized kernel, load the gate values before waiting for the matrix products to finish. |
+| #2094 `LF_TRI_MX_RHAD_2ST` 0, off | CUBEANS | Experimental INT8 and INT4 triangle products | Change the sign pattern of the INT8 rotation and use a two-stage rotation for INT4. |
+| #2097 | HOMIE | Ada, `LF_SEER_SM89` | Document the extra conditions for sparse attention and the kernel names to check in a profile. A positive `--recycle-tolerance` disables this path. |
+| #2030 `--max-parallel-samples` | RDK, KITE, CODEX | 8-bit diffusion on Hopper | Choose the bias format from the capped batch size before planning memory. In Batch 68, five samples capped at two could stop an OpenBind-0 fold at 800 tokens with one or two steps. Both now finish. |
+| #2030 CUDA graphs | RDK, CODEX | Multiple batches of samples | Retire the previous batch's graph when the buffers are prepared again, even for equal batch sizes. Keep the precomputed conditioning. This is a precaution. We saw no wrong output from graph reuse. |
+| Two-GPU start | NETOCE, CODEX | `--gpus=2` and more | When two cards open a shared buffer, each writes test values into up to 1,024 of the other's pages and counts what arrives. If any are lost, the fold stops with a message in place of waiting forever. |
+| `planarGradient` | Reported by RDK | Physical guidance | Stop the affected fold if a planar bond gradient is nonfinite. Previously the fold could continue without that term. |
+| #2112 | DAYLIT, reported by RDK | OFold batch and server jobs | A job asking for preset defaults keeps counts set when the server started. An explicit count on the job still wins. |
+| #2113 | RDK | `cf-af3` sampler options | A later stock schedule clears an earlier schedule split. A later Euler or exponential update clears earlier multistep weights. Independent settings stay in force. |
+| #2036 `LF_FG2R_PVSKIP` 0, off | CUBEANS, CODEX | RTX 30 series and A10 | With the option compiled in, dense requests now use the ordinary tile loop, including the last partial tile. Only a sparse request can skip tiles. |
+| `tok90.cuh` | CODEX | Hopper build | Stop compiling 20 unreachable token attention kernels. Earlier branches already handle their cases at 7, 19 and 22 query tiles. |
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
