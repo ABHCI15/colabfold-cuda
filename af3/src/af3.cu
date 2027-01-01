@@ -1141,6 +1141,10 @@ static int foldMain(int argc, char** argv) {
     bytes16::FULL = LF_Q8O8_16_FULL && m == "openbind0";
     bytes16::OWN = bytes16::MODEL = bytes16::FULL || m == "boltz2" || m == "mol1" || m == "opendde" || m == "rosettafold3";
     pairfuse80::BIAS_CHAIN_MODEL = m == "rosettafold3";
+#if LF_RF3_GT3_HACC
+    gout90::RF3_GT3_HACC_MODEL = (m == "rosettafold3") && !fp8Asked90() && !proc().f32 &&
+                                 approxAllowed(2) && !sparseAllowed() && hopperKernels();
+#endif
     pairfuse80::warm();         // (prime V2 ptxVersion & smCount outside any capture: cold process and graph capture see identical state)
     pairfuse80_i8::MODEL_ON = m == "openbind0" || m == "boltz2" || m == "rosettafold3";      // (the models #599 was scored on)
     pairfuse80_i8::V2_MODEL_ON = (LF_PAIRFUSE80_I8_V2_ALL != 0) || (LF_PAIRFUSE80_I8_ALL != 0) ||

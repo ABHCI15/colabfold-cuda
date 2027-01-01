@@ -211,17 +211,19 @@ static void launchGoutTransImpl(bool use3, bool ab3, bool w1h, bool goE8, int ki
       p3.pairs = (p.tiles + LayT3::NCWG - 1) / LayT3::NCWG;
       p3.narrow = gt3Narrow(p.tiles, sms);
 #if LF_RF3_GT3_HACC
-      trim16::dispatch([&](auto trimTag) {
-        constexpr bool RF3 = decltype(trimTag)::value;
-        static LF_TLS bool a3fbh = false;
-        lf_tu::setSmemOnce((goutTrans3F16K<PT, true, true, false, RF3, false>), a3fbh, (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<bias,H,PP>");
-        lf_tu::launchPdl((goutTrans3F16K<PT, true, true, false, RF3, false>), dim3((unsigned)std::min(p3.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p3);
-      });
-#else
+      if (RF3_GT3_HACC_MODEL) {
+        trim16::dispatch([&](auto trimTag) {
+          constexpr bool RF3 = decltype(trimTag)::value;
+          static LF_TLS bool a3fbh = false;
+          lf_tu::setSmemOnce((goutTrans3F16K<PT, true, true, false, RF3, false>), a3fbh, (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<bias,H,PP>");
+          lf_tu::launchPdl((goutTrans3F16K<PT, true, true, false, RF3, false>), dim3((unsigned)std::min(p3.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p3);
+        });
+        return;
+      }
+#endif
       static LF_TLS bool a3fb = false;
       lf_tu::setSmemOnce((goutTrans3F16K<PT, false, true, false, false, false>), a3fb, (size_t)LayT3::SMEM, "gout90::goutTrans3F16K<bias,F32,PP>");
       lf_tu::launchPdl((goutTrans3F16K<PT, false, true, false, false, false>), dim3((unsigned)std::min(p3.pairs, sms)), dim3(LayT3::NTHR), (size_t)LayT3::SMEM, stream, usePdl, p3);
-#endif
       return;
     }
   }
