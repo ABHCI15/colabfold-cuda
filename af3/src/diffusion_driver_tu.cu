@@ -308,6 +308,18 @@ float* denoiseOnce(const float* single, const float* pair, const float* sIn, con
 
 std::vector<float> runAf3Sampler(int steps, const std::vector<uint64_t>& seeds, const std::vector<float>& mask,
                                  DiffusionFold& df, const DiffusionOptions& opt) {
+  // Equal-sized slices can reuse the input pointer even when their scratch has changed.
+  // Retire the previous capture before preparing the next slice and warm its first step.
+  if (opt.maxParallelSamples > 0) {
+    destroyGraph(df, false);
+    df.graphInput = df.eagerInput = df.refusedInput = nullptr;
+    df.graphNs = df.eagerNs = df.refusedNs = df.calls = 0;
+    df.graphRefused = false;
+#if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
+    df.dcCalls = 0;
+    df.dcRoomChecked = df.dcRoomOk = false;
+#endif
+  }
   return ::sample(steps, seeds, mask, [&](const float* noisy, float tHat, const float* dLevel) {
     return (const float*)denoiseStep(df, noisy, tHat, dLevel);
   }, 0.8, 1.0, 1.003, 1.5, [&](const std::vector<float>& levels) { precomputeConditioning(df, levels); }, opt, &df);
