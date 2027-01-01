@@ -5,6 +5,8 @@
 #if LF_AF2_FLASH16_12
 #if LF_AF2_FLASH16_8X
 #include <atomic>
+#endif
+#if LF_AF2_FLASH16_8X || LF_AF2_FLASH16_RR4_SM12
 #include <map>
 #endif
 
@@ -81,14 +83,25 @@ inline bool ensureReady(bool nb, int n, int heads, bool pair) {
 
 #if LF_AF2_FLASH16_RR4_SM12
 inline bool ensureReadyRr4() {
-  static LF_TLS int st = -1;
-  if (st < 0) {
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(STREAM, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) return false;
-    const int cc = ccOf();
-    st = ((cc == 120 || cc == 121) && fitsSmem(SMEM_BIAS_4) && readyRr4(cc)) ? 1 : 0;
+  static LF_TLS std::map<int, int> cache;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
   }
-  return st == 1;
+  auto it = cache.find(dev);
+  if (it != cache.end()) return it->second == 1;
+  cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+  if (cudaStreamIsCapturing(STREAM, &cap) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return false;
+  }
+  if (cap != cudaStreamCaptureStatusNone) return false;
+  static LF_TLS const bool hooked = (FORGET_HOOKS.push_back([] { cache.clear(); }), true);
+  (void)hooked;
+  const int cc = ccOf();
+  const int ok = ((cc == 120 || cc == 121) && fitsSmem(SMEM_BIAS_4) && readyRr4(cc)) ? 1 : 0;
+  return cache.emplace(dev, ok).first->second == 1;
 }
 #endif
 
