@@ -98,11 +98,59 @@ void testGroupBytesOverflowFailClosed() {
   }
 }
 
+void testSlabKeyPhysWithMaskHalf2Pair() {
+  constexpr int kMax = std::numeric_limits<int>::max();
+  constexpr int kMin = std::numeric_limits<int>::min();
+  constexpr uint32_t kBothNaN = 0x7e007e00u;
+  constexpr uint32_t kBothNegInf = 0xFC00FC00u;
+  constexpr uint32_t kFinitePair = 0x3c003800u;  // (0.5, 1.0) in FP16
+
+  // Invalid slab indices from longSlabKeyPhys return -1; longMaskHalf2Pair must suppress both lanes
+  // (including NaNs) before any phys0 + 1 offset arithmetic.
+  for (int p : {sg::longSlabKeyPhys(-1, 0, 0), sg::longSlabKeyPhys(0, -1, 0),
+                sg::longSlabKeyPhys(0, 0, -1), kMin, -2, -1}) {
+    REQ(sg::longMaskHalf2Pair(kBothNaN, p, 4097) == kBothNegInf,
+        "negative phys0 must suppress both NaN lanes");
+    REQ(sg::longMaskHalf2Pair(kFinitePair, p, 4097) == kBothNegInf,
+        "negative phys0 must mask both lanes to -Inf");
+    REQ(sg::longMaskHalf2Pair(kBothNaN, p, 0) == kBothNegInf,
+        "negative phys0 with n=0 must suppress both lanes");
+    REQ(sg::longMaskHalf2Pair(kBothNaN, p, -1) == kBothNegInf,
+        "negative phys0 with negative n must suppress both lanes");
+  }
+
+  // Saturated overflow from longSlabKeyPhys and non-positive n must also mask both lanes cleanly.
+  const int pSat = sg::longSlabKeyPhys(kMax, 0, 0);
+  REQ(pSat == kMax, "precondition: saturated phys0 must equal INT_MAX");
+  REQ(sg::longMaskHalf2Pair(kBothNaN, pSat, 4097) == kBothNegInf,
+      "INT_MAX phys0 must mask both lanes");
+  REQ(sg::longMaskHalf2Pair(kBothNaN, pSat, kMax) == kBothNegInf,
+      "INT_MAX phys0 with n=INT_MAX must mask both lanes without phys0+1 overflow");
+  REQ(sg::longMaskHalf2Pair(kBothNaN, 0, 0) == kBothNegInf,
+      "n=0 must mask both lanes");
+  REQ(sg::longMaskHalf2Pair(kBothNaN, 0, -5) == kBothNegInf,
+      "negative n must mask both lanes");
+
+  // Valid paired contract across n=4097 boundary: both live, odd tail (lo live / hi -Inf), past-end.
+  const int pLive2 = sg::longSlabKeyPhys(255, 1, 7);   // 4095 (both 4095, 4096 < 4097)
+  const int pTail1 = sg::longSlabKeyPhys(256, 0, 0);   // 4096 (4096 live, 4097 masked)
+  const int pPast = sg::longSlabKeyPhys(256, 0, 1);    // 4097 (both masked)
+  REQ(sg::longMaskHalf2Pair(kFinitePair, pLive2, 4097) == kFinitePair,
+      "both-live pair must pass through unchanged");
+  REQ(sg::longMaskHalf2Pair(kFinitePair, pTail1, 4097) == ((kFinitePair & 0x0000FFFFu) | 0xFC000000u),
+      "odd-tail pair must keep lane 0 and mask lane 1 to -Inf");
+  REQ(sg::longMaskHalf2Pair(kBothNaN, pTail1, 4097) == ((kBothNaN & 0x0000FFFFu) | 0xFC000000u),
+      "odd-tail pair must keep lane 0 and overwrite lane 1 NaN with -Inf");
+  REQ(sg::longMaskHalf2Pair(kBothNaN, pPast, 4097) == kBothNegInf,
+      "past-end pair must mask both lanes to -Inf");
+}
+
 }  // namespace
 
 int main() {
   testKeyLiveAndSlabOverflowGuards();
   testGroupBytesOverflowFailClosed();
+  testSlabKeyPhysWithMaskHalf2Pair();
   std::printf("test_sparsegrid80_long_overflow: PASS\n");
   return 0;
 }

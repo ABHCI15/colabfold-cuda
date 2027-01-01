@@ -96,9 +96,9 @@ inline constexpr int longSlabKeyPhys(int kb, int sub8, int offsetIn8) {
 
 // Compute the 32-bit packed half2 mask for a key pair (phys0, phys0 + 1) inside computeSlab:
 // returns (keepMask, minusInfOrMask) where out = (in & keepMask) | minusInfOrMask.
-// Ensures any key >= n is overwritten with FP16 -Inf (0xFC00) before MMA, discarding NaN pad columns.
+// Ensures any key < 0 (invalid slab sentinel) or >= n is overwritten with FP16 -Inf (0xFC00) before MMA, discarding NaN pad columns.
 inline constexpr uint32_t longMaskHalf2Pair(uint32_t packedHalf2, int phys0, int n) {
-  if (phys0 >= n) return 0xFC00FC00u;
+  if (phys0 < 0 || phys0 >= n) return 0xFC00FC00u;
   if (phys0 + 1 >= n) return (packedHalf2 & 0x0000FFFFu) | 0xFC000000u;
   return packedHalf2;
 }
