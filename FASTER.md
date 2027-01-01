@@ -2188,7 +2188,7 @@ Warm folds on H100 and B200, old and new in both orders, showed no repeatable sl
 | #2087 `--native-sampler` | RDK | Batch and resident jobs | A job asking for the native sampler keeps the update rule, schedule and MSA draw explicitly set when the server started. |
 | #2088 `LF_ALGO_PHI_TAPER` 0, off | RDK | `cf-af3` command line | Try other weights for the previous prediction in a multistep update, drop that term near the final step, or taper the added noise. |
 | #2090 `LF_DIFF_LOW16_SM12` 0, off | RDK | RTX 50 series and RTX PRO 6000, `sm_120` | Switch the denoiser to 16 bits at low noise using a threshold for each model. An explicit threshold still takes precedence. |
-| #2093 `LF_TRIOUT80_COMPACT_SM86` 1, on with `--approx` | bpkwee | Mol-1 on `sm_86` | At widths 320 and 448, skip the zero planes of the triangle product and restore their zeros before normalization, as on `sm_80`. Mol-1 on an A10 takes 1.1% to 1.9% less time at 200, 400 and 1,000 tokens (warm, `--approx=2`, 8 and 16 bits). |
+| #2093 `LF_TRIOUT80_COMPACT_SM86` 1, on with `--approx` | bpkwee | Mol-1 on `sm_86` | At widths 320 and 448, skip the zero planes of the triangle product and restore their zeros before normalization, as on `sm_80`. Mol-1 on an A10 takes 1.1% to 1.9% less time at 200, 400 and 1,000 tokens (warm, `--approx=2`, 8 and 16 bits). As there, the library rounds a smaller batch in another order, so the last digits differ: at 200 and 400 tokens, not at 600 and 800. |
 | #2076, #2078 and `LF_GRAD_CROP_HOST=1` | Azuromalachite, CODEX | Protenix and Boltz-2 training | Add AVX2 and AVX-512 versions of the CPU crop code. Set the environment variable to compile the crops as C++ in `grad/run_gates.sh`. It is off by default. |
 | #2046 | Azuromalachite, CODEX | OpenFold3 training | Use AVX2 or AVX-512 for the CPU lDDT, diffusion and pLDDT grids. Check the old and new calculations in each rounding mode. |
 | C++ #718 and #742 | Azuromalachite, CODEX | BioEmu-2 | Use AVX2 or AVX-512 for clash search, pair terms and smoothing the steering bounds. The smoothing code uses at most 16 MiB of scratch space. |
@@ -2227,12 +2227,27 @@ In the first H100 run three `--spatt` rows read slower. Warm folds, old and new 
 | #2097 | HOMIE | Ada, `LF_SEER_SM89` | Document the extra conditions for sparse attention and the kernel names to check in a profile. A positive `--recycle-tolerance` disables this path. |
 | #2030 `--max-parallel-samples` | RDK, KITE, CODEX | 8-bit diffusion on Hopper | Choose the bias format from the capped batch size before planning memory. In Batch 68, five samples capped at two could stop an OpenBind-0 fold at 800 tokens with one or two steps. Both now finish. |
 | #2030 CUDA graphs | RDK, CODEX | Multiple batches of samples | Retire the previous batch's graph when the buffers are prepared again, even for equal batch sizes. Keep the precomputed conditioning. This is a precaution. We saw no wrong output from graph reuse. |
-| Two-GPU start | NETOCE, CODEX | `--gpus=2` and more | When two cards open a shared buffer, each writes test values into up to 1,024 of the other's pages and counts what arrives. If any are lost, the fold stops with a message in place of waiting forever. |
+| Two-GPU start | NETOCE, CODEX | `--gpus=2` and more | When two cards open a shared buffer, each writes test values into up to 1,024 of the other's pages and counts what arrives. A missing test write stops the fold with a message. Intermittent failures can still stall a later operation. |
 | `planarGradient` | Reported by RDK | Physical guidance | Stop the affected fold if a planar bond gradient is nonfinite. Previously the fold could continue without that term. |
 | #2112 | DAYLIT, reported by RDK | OFold batch and server jobs | A job asking for preset defaults keeps counts set when the server started. An explicit count on the job still wins. |
 | #2113 | RDK | `cf-af3` sampler options | A later stock schedule clears an earlier schedule split. A later Euler or exponential update clears earlier multistep weights. Independent settings stay in force. |
 | #2036 `LF_FG2R_PVSKIP` 0, off | CUBEANS, CODEX | RTX 30 series and A10 | With the option compiled in, dense requests now use the ordinary tile loop, including the last partial tile. Only a sparse request can skip tiles. |
 | `tok90.cuh` | CODEX | Hopper build | Stop compiling 20 unreachable token attention kernels. Earlier branches already handle their cases at 7, 19 and 22 query tiles. |
+
+Batch 68 and Batch 69 folded the same inputs, and the output files were compared. Only pairs where both builds succeeded count as the same or different.
+
+| Check | Same | Different | Failed on both |
+|---|---:|---:|---|
+| H100, 84 folds | 84 | 0 | none |
+| H100, `--f32`, low memory and ESMFold2 | 96 | 0 | 10: out of memory or a `--memory` limit too small for the model |
+| Two H100s, `--gpus=2` | 16 | 0 | none |
+| A10, folds and small programs | 35 | 4: Mol-1 with `--approx=2` at 200 and 400 tokens, the rounding of #2093 | none |
+| A10, BioEmu-2 | 8 | 0 | none |
+| A100, folds, BioEmu-2 and low memory | 85 | 0 | 1: Boltz-2 at 1,000 tokens with `--memory=8` |
+
+With `--max-parallel-samples`, three short 8-bit OpenBind-0 jobs that stopped in Batch 68 now finish, and four other settings give the same bytes.
+
+Seven H100 rows read slower in single cold folds. Warm folds at 400 and 1,000 tokens, old and new in both orders, were between 0.2% faster and 0.9% slower, with no repeatable slowdown.
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 

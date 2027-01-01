@@ -269,8 +269,9 @@ inline bool everyRankHas(size_t bytes) {
 constexpr size_t SEGMENT = (size_t)1 << 30, SEGMENT_ALIGN = 4096;
 // The driver can report peer-to-peer access where a kernel's writes into the other card's memory are lost without an error,
 // in one allocation and not in the next, while copies between the cards are right (two RTX 6000 Ada on PCIe, #2065). A
-// fold would then wait at a fence for ever, or read what was never written. So each rank writes a value of its own into up
-// to 1,024 pages of every rank's new segment, its first and its very last words among them, and each counts what did not arrive.
+// fold would then wait at a fence for ever, or read what was never written. Each rank therefore tests up to 1,024 pages when opening a
+// shared segment of at least 4 KiB. The final sample is within its last 64 bytes, where a tail loss can show up.
+// NETOCE saw intermittent loss. A clean probe can still be followed by a missing write and a stalled fence.
 struct PeerProbe { int* at[MAX_RANKS]; int* lost; size_t step, last; int pages, world, rank, segment;
   __device__ size_t word(int page) const { return page == pages - 1 ? last : page * step; }
   __device__ int value(int page, int from, int to) const { return 1 + ((segment * 1024 + page) * MAX_RANKS + from) * MAX_RANKS + to; } };
