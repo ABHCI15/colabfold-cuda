@@ -118,7 +118,16 @@ constexpr size_t SMEM_1PBIG_448_160 = 512u + (size_t)3 * (128u * 64u) + (size_t)
 inline constexpr size_t smem1PBig448(bool big160) { return big160 ? SMEM_1PBIG_448_160 : SMEM_1PBIG_448_128; }
 #endif
 #endif
+#ifndef LF_WIDE_F8L128_SM12
+#define LF_WIDE_F8L128_SM12 0  // bitmask: bit 0 = C=256, bit 1 = C=384, bit 2 = C=512 (7 = all three)
+#endif
+#if LF_WIDE_F8L128_SM12 < 0 || LF_WIDE_F8L128_SM12 > 7
+#error "LF_WIDE_F8L128_SM12 must be in [0, 7]"
+#endif
 inline constexpr size_t smem1PBig(int C) {
+#if LF_WIDE_F8L128_SM12 & 1
+  if (C == 256) return LF_MOL1_F8L128_VT8_SM12 ? 87296u : 74288u;
+#endif
 #if LF_MXFP8_GRID_1PBIG_EXT_SM12 && LF_MXFP8_GRID_1PBIG_448_SM12
   if (C == 448) return SMEM_1PBIG_448_128;
 #endif

@@ -1057,7 +1057,17 @@ static int foldMain(int argc, char** argv) {
     if (m == "opendde" && ccOf() == 89 && gemm16Sms() == 128 && mg::WORLD == 1 && fitsSmem(ddeproj89::SHARED))
       CK(ddeproj89::probe(ddeproj89::MODEL_ON));
 #endif
-    MXFP8_WIDE_MODEL = m == "intellifold2" || m == "chai1" || m == "protenix2" || m == "mol1";
+#ifndef LF_DDE_UNLOCK_SM12
+#define LF_DDE_UNLOCK_SM12 0
+#endif
+#if LF_DDE_UNLOCK_SM12 != 0 && LF_DDE_UNLOCK_SM12 != 1
+#error "LF_DDE_UNLOCK_SM12 must be 0 or 1"
+#endif
+    MXFP8_WIDE_MODEL = m == "intellifold2" || m == "chai1" || m == "protenix2" || m == "mol1"
+#if LF_DDE_UNLOCK_SM12
+                       || m == "opendde" || m == "opendde_v2"
+#endif
+                       ;
     // (IntelliFold-2: 30 folds of 30 of FoldBench's overflowed them on an H100, in 8 and in 16 bits, and ran again with f32 sums; none of 10 did
     // on an A100, a B200, an L40S or an RTX PRO 6000.
     // --define=LF_IF2_HACC=1: tried first, as in the other models)
@@ -1086,6 +1096,9 @@ static int foldMain(int argc, char** argv) {
     NV4_C512_MODEL = NV4_C512_MODEL || mpfa12::PRO188_ON;
 #endif
     MXFP8_GOUT_MODEL = m == "chai1" || m == "protenix2" || m == "mol1"
+#if LF_DDE_UNLOCK_SM12
+                       || m == "opendde" || m == "opendde_v2"
+#endif
 #if LF_GOUT_IF2_SM12
                        // The ordinary MXFP8 output also runs on sm_121, where the IF2 stack is absent.
                        || (NV4_C512_MODEL && approxAllowed(2) && lfmath::allowApprox())
