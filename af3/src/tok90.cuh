@@ -14,7 +14,29 @@
 #include "flash90.cuh"
 #endif
 
+// The last key tile of 64 is taken 32 or 64 keys wide (0: 16, 32, 48 or 64, twice the kernels to compile). The keys past the last
+// token are masked and the producers load whole tiles either way, so the sums are the same.
+#ifndef LF_TOK_TAIL2
+#define LF_TOK_TAIL2 1
+#endif
 namespace tk90 {
+// the first group of eight keys that may hold one past the last token
+template <int KEYS> constexpr int TOK_MASK0 = LF_TOK_TAIL2 ? (KEYS > 32 ? KEYS / 8 - 4 : 0) : KEYS / 8 - 2;
+template <class F> inline void tokTail(int last, F&& f) {
+#if LF_TOK_TAIL2
+  if (last <= 32) f(std::integral_constant<int, 32>{});
+  else            f(std::integral_constant<int, 64>{});
+#else
+  if (last <= 16)      f(std::integral_constant<int, 16>{});
+  else if (last <= 32) f(std::integral_constant<int, 32>{});
+  else if (last <= 48) f(std::integral_constant<int, 48>{});
+  else                 f(std::integral_constant<int, 64>{});
+#endif
+}
+// Bytes for a bias come with --approx alone, whose kernels then take short sums throughout or, after an overflow, none.
+inline void tokBiasE8Exact(int n) {
+  fprintf(stderr, "tok90: an 8-bit bias met short P V sums without the 8-bit softmax at n=%d\n", n); lfExit(1);
+}
 #ifndef LF_TOK_R400
 #define LF_TOK_R400 1                    // (with --approx at 385 to 400 tokens: tok90r400.cuh, one block an SM)
 #endif
@@ -3858,7 +3880,7 @@ __global__ void __launch_bounds__(Lay2x2<PIPE>::THREADS, 1) tok90_2x2K(const __g
       const uint32_t bS = su(smem) + stOff + bOffStage;
       loadBiasKeys<keys, BIAS_E8>(bS, brow, bkb, S);
       if constexpr (LAST_M == 1) {
-        constexpr int firstMask = keys / 8 - 2;
+        constexpr int firstMask = TOK_MASK0<keys>;
 #pragma unroll
         for (int nb = firstMask; nb < keys / 8; ++nb) {
           const int jg = t * BK + nb * 8 + tig * 2;
@@ -4259,7 +4281,7 @@ __global__ void __launch_bounds__(Lay5Wg::THREADS, 1) tok90_5wgK(const __grid_co
       const uint32_t bS = su(smem) + stOff + bOffStage;
       loadBiasKeys<keys, BIAS_E8>(bS, brow, bkb, S);
       if constexpr (LAST_M == 1) {
-        constexpr int firstMask = keys / 8 - 2;
+        constexpr int firstMask = TOK_MASK0<keys>;
 #pragma unroll
         for (int nb = firstMask; nb < keys / 8; ++nb) {
           const int jg = t * BK + nb * 8 + tig * 2;
@@ -4720,7 +4742,7 @@ __global__ void __launch_bounds__(Lay6Wg::THREADS, 1) tok90_6wgK(const __grid_co
       const uint32_t bS = su(smem) + stOff + bOffStage;
       loadBiasKeys<keys, false>(bS, brow, bkb, S);
       if constexpr (LAST_M == 1) {
-        constexpr int firstMask = keys / 8 - 2;
+        constexpr int firstMask = TOK_MASK0<keys>;
 #pragma unroll
         for (int nb = firstMask; nb < keys / 8; ++nb) {
           const int jg = t * BK + nb * 8 + tig * 2;
@@ -5193,7 +5215,7 @@ __global__ void __launch_bounds__(Lay7Wg::THREADS, 1) tok90_7wg600K(const __grid
 #endif
     }
     if constexpr (LAST_M == 1) {
-      constexpr int firstMask = keys / 8 - 2;
+      constexpr int firstMask = TOK_MASK0<keys>;
 #pragma unroll
       for (int nb = firstMask; nb < keys / 8; ++nb) {
         const int jg = t * BK + nb * 8 + tig * 2;
@@ -5569,7 +5591,7 @@ __global__ void __launch_bounds__(Lay7Wg60::THREADS, 1) tok90_7wgCoverK(const __
       S[2 * nb] = r4[0]; S[2 * nb + 1] = r4[1]; S[2 * nb + 2] = r4[2]; S[2 * nb + 3] = r4[3];
     }
     if constexpr (LAST_M == 1) {
-      constexpr int firstMask = keys / 8 - 2;
+      constexpr int firstMask = TOK_MASK0<keys>;
 #pragma unroll
       for (int nb = firstMask; nb < keys / 8; ++nb) {
         const int jg = t * BK + nb * 8 + tig * 2;
@@ -7723,7 +7745,7 @@ __global__ void __launch_bounds__(Lay6WgVT_T<QK8>::THREADS, 1) tok90_6wg_pv8tK(c
       loadBiasKeys<keys, BIAS_E8>(bS, brow, bkb, S);
       if constexpr (LAST_M == 1) {
 #pragma unroll
-        for (int nb = keys / 8 - 2; nb < keys / 8; ++nb) {
+        for (int nb = TOK_MASK0<keys>; nb < keys / 8; ++nb) {
           const int jg = t * BK + nb * 8 + tig * 2;
           if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
           if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
@@ -8037,7 +8059,7 @@ __global__ void __launch_bounds__(Lay5s1qVT_T<QK8>::THREADS, 1) tok90_5s1q_pv8tK
     if (lane == 0) barArrive(bEmpty + bs);
     if constexpr (LAST_M == 1) {
 #pragma unroll
-      for (int nb = keys / 8 - 2; nb < keys / 8; ++nb) {
+      for (int nb = TOK_MASK0<keys>; nb < keys / 8; ++nb) {
         const int jg = t * BK + nb * 8 + tig * 2;
         if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
         if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
@@ -8398,7 +8420,7 @@ __global__ void __launch_bounds__(Lay5sM32VT::THREADS, 1) tok90_m32_pv8tK(const 
     if (lane == 0) barArrive(bEmpty + bs);
     if constexpr (LAST_M == 1) {
 #pragma unroll
-      for (int nb = keys / 8 - 2; nb < keys / 8; ++nb) {
+      for (int nb = TOK_MASK0<keys>; nb < keys / 8; ++nb) {
         const int jg = t * BK + nb * 8 + tig * 2;
         if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
         if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
@@ -8774,7 +8796,7 @@ __global__ void __launch_bounds__(Lay5s2qVT_T<QK8>::THREADS, 1) tok90_5s2q_pv8tK
     if (lane == 0) barArrive(bEmpty + bs);
     if constexpr (LAST_M == 1) {
 #pragma unroll
-      for (int nb = keys / 8 - 2; nb < keys / 8; ++nb) {
+      for (int nb = TOK_MASK0<keys>; nb < keys / 8; ++nb) {
         const int jg = t * BK + nb * 8 + tig * 2;
         if (jg >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFF0000u) | 0xFC00u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFF0000u) | 0xFC00u; }
         if (jg + 1 >= n) { S[2 * nb] = (S[2 * nb] & 0xFFFFu) | 0xFC000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xFFFFu) | 0xFC000000u; }
@@ -9805,10 +9827,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5sM32VT::BYTES)); ready = true; }
         pdlLaunch(kernel, dim3((unsigned)pm.items), dim3(Lay5sM32VT::THREADS), (size_t)Lay5sM32VT::BYTES, pm);
       };
-      if (last <= 16)      go(std::integral_constant<int, 16>{});
-      else if (last <= 32) go(std::integral_constant<int, 32>{});
-      else if (last <= 48) go(std::integral_constant<int, 48>{});
-      else                 go(std::integral_constant<int, 64>{});
+      tokTail(last, go);
       return;
     }
     if (vt5s1 && QT == 7) {
@@ -9825,10 +9844,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s1qVT_T<QK8>::BYTES)); ready = true; }
           pdlLaunch(kernel, dim3((unsigned)pv.items), dim3(Lay5s1qVT_T<QK8>::THREADS), (size_t)Lay5s1qVT_T<QK8>::BYTES, pv);
         };
-        if (last <= 16)      go(std::integral_constant<int, 16>{});
-        else if (last <= 32) go(std::integral_constant<int, 32>{});
-        else if (last <= 48) go(std::integral_constant<int, 48>{});
-        else                 go(std::integral_constant<int, 64>{});
+        tokTail(last, go);
       };
       if (useQk8)          launch(std::true_type{}, std::true_type{});
       else if (pv.e8 > 0.f) launch(std::true_type{}, std::false_type{});
@@ -9849,10 +9865,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s2qVT_T<QK8>::BYTES)); ready = true; }
           pdlLaunch(kernel, dim3((unsigned)pv.items), dim3(Lay5s2qVT_T<QK8>::THREADS), (size_t)Lay5s2qVT_T<QK8>::BYTES, pv);
         };
-        if (last <= 16)      go(std::integral_constant<int, 16>{});
-        else if (last <= 32) go(std::integral_constant<int, 32>{});
-        else if (last <= 48) go(std::integral_constant<int, 48>{});
-        else                 go(std::integral_constant<int, 64>{});
+        tokTail(last, go);
       };
       if (useQk8)          launch(std::true_type{}, std::true_type{});
       else if (pv.e8 > 0.f) launch(std::true_type{}, std::false_type{});
@@ -9899,10 +9912,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         tokLaunchForm<K6wgVt<E8, decltype(lwTag)::value, QK8>>(
             dim3(gridVt), dim3(Lay6WgVT_T<QK8>::THREADS), (size_t)Lay6WgVT_T<QK8>::BYTES, pv, TOK90_STREAM_PDL);
       };
-      if (last <= 16)      goVt(std::integral_constant<int, 16>{});
-      else if (last <= 32) goVt(std::integral_constant<int, 32>{});
-      else if (last <= 48) goVt(std::integral_constant<int, 48>{});
-      else                 goVt(std::integral_constant<int, 64>{});
+      tokTail(last, goVt);
     };
     if (useQk8)          launchVt(std::true_type{}, std::true_type{});
     else if (pv.e8 > 0.f) launchVt(std::true_type{}, std::false_type{});
@@ -9946,10 +9956,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
           tokLaunchForm<KM32<E8, decltype(lwTag)::value, AP>>(dim3((unsigned)pm.items), dim3(Lay5sM32::THREADS),
                                                               (size_t)Lay5sM32::BYTES, pm, TOK90_STREAM_PDL);
         };
-        if (last <= 16)      go(std::integral_constant<int, 16>{});
-        else if (last <= 32) go(std::integral_constant<int, 32>{});
-        else if (last <= 48) go(std::integral_constant<int, 48>{});
-        else                 go(std::integral_constant<int, 64>{});
+        tokTail(last, go);
       };
       tok2x2DispatchE8(p.e8, [&](auto e8Tag) {
         if (useAp) launchM32(e8Tag, std::true_type{}); else launchM32(e8Tag, std::false_type{});
@@ -9979,12 +9986,16 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
             go(std::integral_constant<int, 64>{}, be8Tag);
           } else {
             if (last <= 32)      go(std::integral_constant<int, 32>{}, be8Tag);
+#if !LF_TOK_TAIL2
             else if (last <= 48) go(std::integral_constant<int, 48>{}, be8Tag);
+#endif
             else                 go(std::integral_constant<int, 64>{}, be8Tag);
           }
         };
-        if (TOK90_BIAS_E8) goLw(std::true_type{});
-        else               goLw(std::false_type{});
+        if (TOK90_BIAS_E8) {
+          if constexpr (AP) goLw(std::true_type{});
+          else tokBiasE8Exact(n);
+        } else goLw(std::false_type{});
       };
       tok2x2DispatchE8(p.e8, [&](auto e8Tag) {
         if (useAp) launch5s2(e8Tag, std::true_type{}); else launch5s2(e8Tag, std::false_type{});
@@ -10021,8 +10032,9 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
                                                 (size_t)Lay5s3q_T<BE8>::BYTES, p, TOK90_STREAM_PDL);
         };
         if (TOK90_BIAS_E8) {
-          if (shortLast5s3q) go(std::true_type{}, std::true_type{});
-          else               go(std::true_type{}, std::false_type{});
+          if constexpr (!AP) tokBiasE8Exact(n);
+          else if (shortLast5s3q) go(std::true_type{}, std::true_type{});
+          else                    go(std::true_type{}, std::false_type{});
         } else {
           if (shortLast5s3q) go(std::false_type{}, std::true_type{});
           else               go(std::false_type{}, std::false_type{});
@@ -10049,13 +10061,14 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         tokLaunchForm<K7wg600<E8, LW, HA, AP, BE8>>(dim3(128u), dim3(Lay7Wg::THREADS), (size_t)Lay7Wg::BYTES, p7, TOK90_STREAM_PDL);
       };
       auto goLw = [&](auto be8Tag) {
-        if (last <= 16)      go7(std::integral_constant<int, 16>{}, be8Tag);
-        else if (last <= 32) go7(std::integral_constant<int, 32>{}, be8Tag);
-        else if (last <= 48) go7(std::integral_constant<int, 48>{}, be8Tag);
-        else                 go7(std::integral_constant<int, 64>{}, be8Tag);
+        tokTail(last, [&](auto lwTag) { go7(lwTag, be8Tag); });
       };
       if constexpr (HA) {
-        if (TOK90_BIAS_E8) { goLw(std::true_type{}); return; }
+        if (TOK90_BIAS_E8) {
+          if constexpr (AP) goLw(std::true_type{});
+          else tokBiasE8Exact(n);
+          return;
+        }
       }
       goLw(std::false_type{});
     };
@@ -10085,9 +10098,14 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay7Wg60::BYTES)); ready = true; }
           pdlLaunch(kernel, dim3((unsigned)p7.items), dim3(Lay7Wg60::THREADS), (size_t)Lay7Wg60::BYTES, p7);
         };
+#if LF_TOK_TAIL2
+        if (last <= 32)      go7c(std::integral_constant<int, 32>{});
+        else if (last <= 48) go7c(std::integral_constant<int, 64>{});
+#else
         if (last <= 16)      go7c(std::integral_constant<int, 16>{});
         else if (last <= 32) go7c(std::integral_constant<int, 32>{});
         else if (last <= 48) go7c(std::integral_constant<int, 48>{});
+#endif
 #if (defined(LF_TOK90_TU) || !defined(LF_EF2_BUILD)) && LF_TOK_5S3Q_EXACT
         // The earlier 5s3q arm takes every HA tail >= 48 at QT=19 (114+ SMs) and QT=22 (128+ SMs).
         else if constexpr (HA) {
@@ -10164,10 +10182,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
           if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay6Wg::BYTES)); ready = true; }
           pdlLaunch(kernel, dim3(grid6), dim3(Lay6Wg::THREADS), (size_t)Lay6Wg::BYTES, p6);
         };
-        if (last <= 16)      go6(std::integral_constant<int, 16>{});
-        else if (last <= 32) go6(std::integral_constant<int, 32>{});
-        else if (last <= 48) go6(std::integral_constant<int, 48>{});
-        else                 go6(std::integral_constant<int, 64>{});
+        tokTail(last, go6);
       };
       const bool useAp = usePvHacc && p6.approx && TOK90_V512;
       tok2x2DispatchE8(p6.e8, [&](auto e8Tag) {
@@ -10192,13 +10207,12 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         pdlLaunch(kernel, dim3(grid5), dim3(Lay5Wg::THREADS), (size_t)Lay5Wg::BYTES, p);
       };
       auto goLw = [&](auto be8Tag) {
-        if (last <= 16)      go5(std::integral_constant<int, 16>{}, be8Tag);
-        else if (last <= 32) go5(std::integral_constant<int, 32>{}, be8Tag);
-        else if (last <= 48) go5(std::integral_constant<int, 48>{}, be8Tag);
-        else                 go5(std::integral_constant<int, 64>{}, be8Tag);
+        tokTail(last, [&](auto lwTag) { go5(lwTag, be8Tag); });
       };
-      if (TOK90_BIAS_E8) goLw(std::true_type{});
-      else               goLw(std::false_type{});
+      if (TOK90_BIAS_E8) {
+        if constexpr (HA && !AP) tokBiasE8Exact(n);
+        else goLw(std::true_type{});
+      } else goLw(std::false_type{});
     };
     const bool useAp = usePvHacc && p.approx && TOK90_V512;
     tok2x2DispatchE8(p.e8, [&](auto e8Tag) {
@@ -10231,7 +10245,11 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
         pdlLaunch(kernel, dim3(grid), dim3(L::THREADS), (size_t)L::BYTES, p);
       };
       if constexpr (PP) {
-        if (TOK90_BIAS_E8) { goBe8(std::true_type{}); return; }
+        if (TOK90_BIAS_E8) {
+          if constexpr (HA && !AP) tokBiasE8Exact(n);
+          else goBe8(std::true_type{});
+          return;
+        }
       }
       goBe8(std::false_type{});
     };
@@ -10244,10 +10262,7 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       else if constexpr (tok2x2Pipe == 1) { go(lwTag, std::true_type{}, std::false_type{}, std::false_type{}, std::false_type{}); }
       else { go(lwTag, std::false_type{}, std::false_type{}, std::false_type{}, std::false_type{}); }
     };
-    if (last <= 16)      goPipe(std::integral_constant<int, 16>{});
-    else if (last <= 32) goPipe(std::integral_constant<int, 32>{});
-    else if (last <= 48) goPipe(std::integral_constant<int, 48>{});
-    else                 goPipe(std::integral_constant<int, 64>{});
+    tokTail(last, goPipe);
   };
   tok2x2DispatchE8(p.e8, [&](auto e8Tag) { launch(e8Tag); });
 #endif
