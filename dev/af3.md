@@ -3545,3 +3545,47 @@ Two smaller instrument notes from the same day. A CIF carries `--out`'s basename
 `_entry.id`, so two folds written to different paths always differ: write both arms to one path, or
 normalise before hashing. And a package file's mtime is its build date, not its install date, which
 matters when dating a driver change against a run.
+
+## Seer on the RTX 4090 across lengths and seeds
+
+HOMIE compared OpenBind-0 on a 128-SM RTX 4090 with and without `LF_SEER_SM89=1`.
+Both builds used Batch 66 (`32f55d8e4`) with `--fp8 --approx=2 --spatt`.
+The 128-channel path accepts eligible Ada inputs of 900 to 4,096 tokens.
+It has no SM-count cutoff. The separate `LF_FLASH8_ADA_BFW_LT128` switch
+requires 58 to 127 SMs and cannot contribute on this card.
+
+In [#2102](https://github.com/sokrypton/colabfold-cuda/pull/2102) each job
+ran in ABBA order, twice per build. These are trunk timings. The target,
+chains and alignment change with length, so these three rows alone cannot
+predict the saving at another length.
+
+| FoldBench target | Tokens | Baseline trunk | Change with Seer |
+|---|---:|---:|---:|
+| `8iqa-assembly1` | 976 | 8,513 ms | −5.85% |
+| `8jgg-assembly1` | 1,384 | 18,847 ms | −9.65% |
+| `8wt6-assembly1` | 1,838 | 38,158 ms | −13.92% |
+
+Seer changes the output. On 8jgg a single seed gave mean pLDDT of 79.20
+and 79.19 across five samples, while pTM moved from 0.6055 to 0.5761.
+The [paired check in #2129](https://github.com/sokrypton/colabfold-cuda/pull/2129)
+compared against reference structures. It kept the same 21 inputs and ran to
+the planned five seeds. Eighteen targets contributed 44 interface pairs per seed
+to mean DockQ. The intervals below group all seeds of a target together.
+
+| Paired seeds | Interface pairs | Mean DockQ change | 95% interval |
+|---|---:|---:|---:|
+| 50 | 44 | −0.0541 | [−0.1669, +0.0072] |
+| 50–52 | 132 | −0.0124 | [−0.0277, −0.0014] |
+| 50–54 | 220 | −0.0017 | [−0.0193, +0.0175] |
+
+The five individual mean changes were −0.0541, +0.0344, −0.0175, −0.0155
+and +0.0443. On 8wt6 both builds shifted between higher and lower scores
+across seeds. Five samples of a single seed missed that variation.
+For a [reproducible comparison](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8270430759),
+use the score sources in `pool.FILES`, take the top-ranked sample per target
+and seed, and pair interfaces. The detail JSON files alone omit interfaces.
+
+At [five seeds](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8271451300)
+the lower bound for mean DockQ cleared −0.02. The share of acceptable
+interfaces changed by −0.91 percentage points (95% interval −2.41 to 0.00).
+The lower bound missed the −2 point margin. **Seer remains off by default.**
