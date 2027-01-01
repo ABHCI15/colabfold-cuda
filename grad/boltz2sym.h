@@ -16,6 +16,11 @@
 // component, as Boltz-2's are of its CCD molecule); a standard residue's perms.txt entry is not read. Boltz-2's sample
 // of 100 is Python's unseeded random.sample, so beyond 100 combinations the sample here is the trainer's own.
 #pragma once
+#include <random>
+#include <string>
+#include <vector>
+#include "of3perm.h"
+#if !(defined(LF_GRAD_B2_SYM_HOST) && LF_GRAD_B2_SYM_HOST && !defined(LF_GRAD_B2_SYM_HOST_IMPL))
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -30,13 +35,10 @@
 #include <map>
 #include <mutex>
 #include <numeric>
-#include <random>
 #include <stdexcept>
-#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
-#include <vector>
 #if defined(__linux__)
 #include <sched.h>
 #endif
@@ -48,9 +50,37 @@
 #elif defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
 #endif
-#include "of3perm.h"
+#endif
 
 namespace b2 {
+
+struct SymReport { int combos = 0, chosen = -1; double lddt = -1; int atomSwaps = 0; };
+
+// a crop token's standard residue name (symmetryTruth's `standard`), from AF3's aatype and the token's kind
+inline std::string standardName(int aatype, bool dna, bool ligand, bool modified) {
+  static const char* NAMES[] = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE", "LEU", "LYS", "MET",
+                                "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL", "UNK", "-", "A", "G", "C", "U", "DA", "DG",
+                                "DC", "DT", "N"};
+  if (ligand || modified || aatype < 0 || aatype > 30 || aatype == 21) return "";
+  if (aatype == 30) return dna ? "DN" : "N";
+  return NAMES[aatype];
+}
+
+// With a host object, only that translation unit sees the ISA-specific
+// implementation. Keep the header-only path for standalone callers.
+#if defined(LF_GRAD_B2_SYM_HOST) && LF_GRAD_B2_SYM_HOST && !defined(LF_GRAD_B2_SYM_HOST_IMPL)
+namespace detail {
+const char* simdTier() noexcept;
+}  // namespace detail
+SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& keep, const std::vector<double>& xp,
+                        const std::vector<std::string>& standard, std::mt19937_64& gen,
+                        std::vector<double>& xtOut, std::vector<double>& gmOut);
+#else
+#ifdef LF_GRAD_B2_SYM_HOST_IMPL
+#define B2SYM_API
+#else
+#define B2SYM_API inline
+#endif
 
 namespace detail {
 
@@ -103,6 +133,15 @@ inline int cpuSimdLevel() {
   return level;
 }
 #endif
+
+B2SYM_API const char* simdTier() noexcept {
+#if defined(B2_HAVE_X86_SIMD_TARGET)
+  const int lvl = cpuSimdLevel();
+  return lvl >= 2 ? "AVX-512F" : (lvl == 1 ? "AVX2" : "scalar");
+#else
+  return "scalar";
+#endif
+}
 
 inline uint64_t mix64(uint64_t v) {
   v ^= v >> 30;
@@ -1403,8 +1442,6 @@ inline int classifyStandardSym(const std::string& s) {
 
 }  // namespace detail
 
-struct SymReport { int combos = 0, chosen = -1; double lddt = -1; int atomSwaps = 0; };
-
 // two sums over rows [0, n) on fixed parts, each part's added in order (the same sums on any machine)
 template <class F> inline std::pair<double, double> sums2(size_t n, const F& f) {
   const int T = (int)std::min<size_t>(of3::LOSS_THREADS, std::max<size_t>(n, 1));
@@ -1431,9 +1468,9 @@ inline double dist3(const std::vector<double>& x, size_t a, size_t b) {
 // standard[k]: crop token k's residue name for a standard residue (the twenty, UNK, A G C U N, DA DG DC DT DN), "" for a
 // ligand or a modified residue - a standard one swaps only by the table (and most have nothing to swap), the others by
 // their perms.txt alternatives. Writes the truth in the crop's dense layout.
-inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& keep, const std::vector<double>& xp,
-                               const std::vector<std::string>& standard, std::mt19937_64& gen,
-                               std::vector<double>& xtOut, std::vector<double>& gmOut) {
+B2SYM_API SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& keep, const std::vector<double>& xp,
+                                  const std::vector<std::string>& standard, std::mt19937_64& gen,
+                                  std::vector<double>& xtOut, std::vector<double>& gmOut) {
   SymReport rep;
   if (P.n < 0 || P.dense < 0) throw std::invalid_argument("b2::symmetryTruth: negative token or dense slot count");
   if (keep.size() > (size_t)std::numeric_limits<int>::max())
@@ -2642,16 +2679,7 @@ inline SymReport symmetryTruth(const of3::PermInput& P, const std::vector<int>& 
   return rep;
 }
 
-}  // namespace b2
+#undef B2SYM_API
+#endif
 
-namespace b2 {
-// a crop token's standard residue name (symmetryTruth's `standard`), from AF3's aatype and the token's kind
-inline std::string standardName(int aatype, bool dna, bool ligand, bool modified) {
-  static const char* NAMES[] = {"ALA", "ARG", "ASN", "ASP", "CYS", "GLN", "GLU", "GLY", "HIS", "ILE", "LEU", "LYS", "MET",
-                                "PHE", "PRO", "SER", "THR", "TRP", "TYR", "VAL", "UNK", "-", "A", "G", "C", "U", "DA", "DG",
-                                "DC", "DT", "N"};
-  if (ligand || modified || aatype < 0 || aatype > 30 || aatype == 21) return "";
-  if (aatype == 30) return dna ? "DN" : "N";
-  return NAMES[aatype];
-}
 }  // namespace b2
