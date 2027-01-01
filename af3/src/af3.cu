@@ -3092,8 +3092,10 @@ static int foldMain(int argc, char** argv) {
         mg::WORLD == 1 && !sharded(t) && !structural && !loadEmbeddings && !tapFrames &&
         !noConfidence && !t.drawn && !mcPossible && M.flag("trunk.dialect.chaiMsaFeatures");
     const size_t groupRows = oneSeedBatch ? (size_t)samples : seedGroups[gi].size() * (size_t)samples;
-    DIFF_BIAS_E8_ROWS5 = (groupRows == 5);
-    diffdrv::setBg80MinRows(std::min(batchRuns, groupRows));
+    // A five-row format must fit every slice, including the tail (7 capped at 5 runs as 5 + 2).
+    const size_t groupWidth = sampleBatchWidth(groupRows, diffusion.maxParallelSamples);
+    DIFF_BIAS_E8_ROWS5 = (groupRows == 5 && groupWidth == 5);
+    diffdrv::setBg80MinRows(std::min(batchRuns, groupWidth));
     // on a card short of room the trunk's pair waits in host memory from here to the confidence head: the
     // streamed preparation reads it a chunk of rows at a time and the sampler not at all
     // (only where the preparation streams: the f16 path, and an encoder that takes the pair's projection)
@@ -3195,7 +3197,7 @@ static int foldMain(int argc, char** argv) {
         if (pairParked && t.pair) parkToHost(t.pair, pairs * t.C * (TRUNK_PAIR16 ? 2 : 4));
         dP = t.pair;
       }
-      diffdrv::setBg80MinRows(cn);
+      diffdrv::setBg80MinRows(sampleBatchWidth(cn, diffusion.maxParallelSamples));
       prepare();
     }
     auto s0 = clock();

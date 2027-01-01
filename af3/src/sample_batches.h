@@ -6,20 +6,25 @@
 #include <cstdio>
 #include <vector>
 
+inline size_t sampleBatchWidth(size_t count, int limit) {
+  return limit > 0 ? std::min(count, (size_t)limit) : count;
+}
+
 template<class Sample>
 inline std::vector<float> sampleBatches(const std::vector<uint64_t>& seeds, int limit,
                                         size_t coordinatesPerSample, Sample sample) {
   if (seeds.empty()) return {};
-  if (limit <= 0 || seeds.size() <= (size_t)limit) {
+  const size_t width = sampleBatchWidth(seeds.size(), limit);
+  if (width == seeds.size()) {
     if (limit > 0) printf("  diffusion batch 0: %zu samples (limit %d)\n", seeds.size(), limit);
     return sample(seeds, 0);  // preserve the direct return and original seed vector
   }
   std::vector<float> positions;
   positions.reserve(seeds.size() * coordinatesPerSample);
-  for (size_t offset = 0; offset < seeds.size(); offset += (size_t)limit) {
-    const size_t count = std::min((size_t)limit, seeds.size() - offset);
+  for (size_t offset = 0; offset < seeds.size(); offset += width) {
+    const size_t count = std::min(width, seeds.size() - offset);
     std::vector<uint64_t> batch(seeds.begin() + offset, seeds.begin() + offset + count);
-    printf("  diffusion batch %zu: %zu samples (limit %d)\n", offset / (size_t)limit, count, limit);
+    printf("  diffusion batch %zu: %zu samples (limit %d)\n", offset / width, count, limit);
     auto next = sample(batch, offset);
     // A failed or incomplete slice must never turn into a partially published ensemble.
     if (next.size() != count * coordinatesPerSample) return {};

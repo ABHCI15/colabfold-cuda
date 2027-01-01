@@ -21,6 +21,7 @@ static void check(size_t count, int cap, const std::vector<size_t>& expected) {
     seen += batch.size();
     return out;
   });
+  assert(sampleBatchWidth(count, cap) == (widths.empty() ? 0 : widths.front()));
   assert(widths == expected && seen == count && positions.size() == count * 3);
   for (size_t k = 0; k < count; ++k)
     for (int d = 0; d < 3; ++d) assert(positions[k * 3 + d] == (float)k);
@@ -30,6 +31,9 @@ int main() {
   check(17, 5, {5, 5, 5, 2});
   check(5, 2, {2, 2, 1});  // OFold's reported non-divisible allocation/denoiser case
   check(5, 1, {1, 1, 1, 1, 1});
+  check(5, 4, {4, 1});
+  check(5, 5, {5});
+  check(7, 5, {5, 2});
   check(5, 0, {5});
   check(5, 32, {5});
   check(0, 2, {});
