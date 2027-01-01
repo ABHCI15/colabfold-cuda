@@ -1776,17 +1776,18 @@ inline void transition(float* pair, size_t P, const std::string& Tn, bool allowF
     }
     return;
   }
+  if (w8) { fprintf(stderr, "tri90::transition: %zu pairs are too many for one 8-bit call\n", P); lfExit(1); }
   if (TI == 512) {                                         // (chai-1; a bf16 pair)
     if (!PAIR16) { fprintf(stderr, "tri90::transition: a 512-wide hidden needs a bf16 pair\n"); lfExit(1); }
-    if (w8) launch(transIn90K<true, true, 512>); else launch(transIn90K<true, false, 512>);
+    launch(transIn90K<true, false, 512>);
   }
 #if LF_LIVE_UNITS_256_GRAN
   else if (TI != 1024 && tiGran) {
     if (!PAIR16) { fprintf(stderr, "tri90::transition: a %d-wide hidden needs a bf16 pair\n", TI); lfExit(1); }
-    if (w8) launch(transIn90K<true, true, 0>); else launch(transIn90K<true, false, 0>);
+    launch(transIn90K<true, false, 0>);
   }
 #endif
-  else if (w8) launch(transIn90K<true, true>); else if (PAIR16) launch(transIn90K<true>); else launch(transIn90K<false>);
+  else if (PAIR16) launch(transIn90K<true>); else launch(transIn90K<false>);
 }
 #if LF_PAIR_GOUT_TRANS_256
 inline bool goutTransition256(const uint8_t* x8, const uint8_t* wo8, float goutAlpha,
@@ -1936,11 +1937,14 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
     // Above 207 the unswizzled 32B prod reads cost more than the saved wave in memory-bound triOutG90K.
     if (edgeOutOn && (e8 == 1 || e8 == 3) && !dst && !output && sms == 114 && L > 192 && L < 208 && rem > 0 && rem <= 16 && edgeWaves < fullWaves) {
       GEdgeParams e = edgeParams();
+#ifdef LF_EF2_BUILD          // (outputMode() 3 is ESMFold2's; cf-af3's 8-bit mode is 1)
       if (e8 == 3) {
         static bool attrE3 = false;
         if (!attrE3) { smemAttrNamed((triOutG90K<3, GEdgeParams>), (size_t)G_SMEM, "triOutG90K<3,edge>"); attrE3 = true; }
         triOutG90K<3, GEdgeParams><<<(unsigned)std::min(e.num_tiles, sms), NTHR, G_SMEM, STREAM>>>(e);
-      } else {
+      } else
+#endif
+      {
         static bool attrE = false;
         if (!attrE) { smemAttrNamed((triOutG90K<1, GEdgeParams>), (size_t)G_SMEM, "triOutG90K<edge>"); attrE = true; }
         triOutG90K<1, GEdgeParams><<<(unsigned)std::min(e.num_tiles, sms), NTHR, G_SMEM, STREAM>>>(e);
@@ -1965,6 +1969,7 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
       triOutG90K<1, GParams, 3><<<grid, NTHR, bytes, STREAM>>>(p);
       return;
     }
+#ifdef LF_EF2_BUILD
     if (e8 == 3 && !dst && (LF_EF2_HOPPER_WAVE_GEN ? sms >= 114 : sms == 114) && L >= 256) {
       constexpr size_t bytes = G_SMEM;   // 4*16KB sW + 16KB sO (H100A bfdf039)
       static bool attr4e = false;
@@ -1972,12 +1977,17 @@ inline void triOutGated(const __nv_bfloat16* prod, float* pair, int L, int Lp, c
       triOutG90K<3, GParams, 4><<<grid, NTHR, bytes, STREAM>>>(p);
       return;
     }
+#endif
     auto launch = [&](auto kernel) {
       static std::set<const void*> attrs;
       if (attrs.insert((const void*)kernel).second) smemAttrNamed(kernel, (size_t)G_SMEM, "tri90::triOutG90K");
       kernel<<<grid, NTHR, G_SMEM, STREAM>>>(p);
     };
-    if (e8 == 1) launch(triOutG90K<1>); else if (e8 == 2) launch(triOutG90K<2>); else launch(triOutG90K<3>);
+#ifdef LF_EF2_BUILD
+    if (e8 == 3) { launch(triOutG90K<3>); return; }
+#endif
+    if (e8 != 1) { fprintf(stderr, "triOutGated: no 8-bit output mode %d here\n", e8); lfExit(1); }
+    launch(triOutG90K<1>);
     return;
   }
   // Stage Chai-1 BF16 separate residuals through sZ via TMA (H100A 16aed77).

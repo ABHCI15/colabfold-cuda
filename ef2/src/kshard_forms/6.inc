@@ -301,7 +301,6 @@ template __global__ void tri90::triOutG90K<1, tri90::GEdgeParams, 2, false>(cons
 template __global__ void tri90::triOutG90K<1, tri90::GParams, 2, false>(const __grid_constant__ tri90::GParams);
 template __global__ void tri90::triOutG90K<1, tri90::GParams, 3, false>(const __grid_constant__ tri90::GParams);
 template __global__ void tri90::triOutG90K<1, tri90::GResidualParams, 3, false>(const __grid_constant__ tri90::GResidualParams);
-template __global__ void tri90::triOutG90K<2, tri90::GParams, 2, false>(const __grid_constant__ tri90::GParams);
 template __global__ void tri90::triOutG90K<3, tri90::GEdgeParams, 2, false>(const __grid_constant__ tri90::GEdgeParams);
 template __global__ void tri90::triOutG90K<3, tri90::GParams, 2, false>(const __grid_constant__ tri90::GParams);
 template __global__ void tri90::triOutG90K<3, tri90::GParams, 4, false>(const __grid_constant__ tri90::GParams);
@@ -354,11 +353,9 @@ template __global__ void upsw90::upSwigluE8ZeroYK<768, 128>(const __grid_constan
 template __global__ void upsw90::upSwigluE8ZeroYK<768, 192>(const __grid_constant__ upsw90::CtParams);
 template __global__ void upsw90::upSwigluE8ZeroYK<768, 256>(const __grid_constant__ upsw90::CtParams);
 template __global__ void upsw90::upSwigluE8ZeroYPersistK<0, false>(const __grid_constant__ upsw90::CtParams);
-template __global__ void upsw90::upSwigluE8ZeroYPersistK<768, false>(const __grid_constant__ upsw90::CtParams);
 template __global__ void upsw90::upSwigluE8ZeroYPersistK<768, true>(const __grid_constant__ upsw90::CtParams);
 template __global__ void upsw90::upSwigluE8_128x256WsPersistK<768>(const __grid_constant__ upsw90::PParams);
 template __global__ void upsw90::upSwigluE8_128x256X6K<768>(const __grid_constant__ upsw90::PParams);
-template __global__ void upsw90::upSwigluE8_192x256WsPersistK<768, false>(const __grid_constant__ upsw90::PParams);
 template __global__ void upsw90::upSwigluE8_192x256WsPersistK<768, true>(const __grid_constant__ upsw90::PParams);
 template __global__ void upsw90::upSwigluE8_192x256X6K<768>(const __grid_constant__ upsw90::PParams);
 template __global__ void upsw90::upSwigluE8_3_192x192WsPersistK<768>(const __grid_constant__ upsw90::PParams);
@@ -367,12 +364,10 @@ template __global__ void upsw90::upSwigluF16ExactCtK<4, 224, 3>(const __grid_con
 template __global__ void upsw90::upSwigluF16Pers1K<128, 4, false, 0>(const __grid_constant__ upsw90::PParams);
 template __global__ void upsw90::upSwigluF16Pers1K<128, 4, true, 0>(const __grid_constant__ upsw90::PParams);
 template __global__ void upsw90::upSwigluF16Pers1K<128, 4, true, 1>(const __grid_constant__ upsw90::PParams);
-template __global__ void upsw90::upSwigluF16Pers1K<128, 4, true, 2>(const __grid_constant__ upsw90::PParams);
 template __global__ void upsw90::upSwigluF16Pers1K<192, 3, false, 0>(const __grid_constant__ upsw90::PParams);
 template __global__ void upsw90::upSwigluF16_128x256WsPersistK<4, 768>(const __grid_constant__ upsw90::PParams);
 template __global__ void upsw90::upSwigluF16_192x256WsPersistK<4, 768>(const __grid_constant__ upsw90::PParams);
 template __global__ void upsw90::upSwigluF16_3_192x192WsPersistK<768, false>(const __grid_constant__ upsw90::PParams);
-template __global__ void upsw90::upSwigluF16_3_192x192WsPersistK<768, true>(const __grid_constant__ upsw90::PParams);
 template __global__ void upsw90::upSwigluF16_Hyb192_256WsPersistK<4, 768>(const __grid_constant__ upsw90::UpHybP);
 template __global__ void upsw90::upSwigluF16_Strip192_128WsPersistK<4, 768>(const __grid_constant__ upsw90::UpStrip16P);
 template __global__ void upsw90::upSwigluPers1K<128, 4>(const __grid_constant__ upsw90::PParams);

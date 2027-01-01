@@ -2003,7 +2003,13 @@ DG90_IMPL void launchF16Ct(const half* x, const half* wKMajor, half* out, int M,
     pdlLaunch(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, true>, gr, dim3(128 * NW), smem, p);
     return;
   } else {
-  if (hacc) {
+  // Only the unaligned qkvHand == 3 fallback calls this shape, with the default hacc=false.
+  if constexpr (NW == 3 && BM == 192 && ST == 4 && CTA_SM == 1 && !SCALE && KFIX == 0) {
+    if (hacc) {
+      fprintf(stderr, "dgemm90::launchF16Ct: unexpected 16-bit sums for 3 x 192\n");
+      exit(1);
+    }
+  } else if (hacc) {
     static LF_TLS bool attrSetH = false;
     if (!attrSetH) { CK(cudaFuncSetAttribute(f16CtK<NW, BM, ST, CTA_SM, SCALE, KFIX, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem)); attrSetH = true; }
     if constexpr (NW == 1 && BM == 152) {

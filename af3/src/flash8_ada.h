@@ -51,6 +51,12 @@
 #ifndef LF_FLASH8H_BFW_SM12
 #define LF_FLASH8H_BFW_SM12 1
 #endif
+#ifndef LF_AF2_FLASH8H_BFW_SM12
+#define LF_AF2_FLASH8H_BFW_SM12 0
+#endif
+#if LF_AF2_FLASH8H_BFW_SM12 < 0 || LF_AF2_FLASH8H_BFW_SM12 > 1
+#error "LF_AF2_FLASH8H_BFW_SM12 must be 0 or 1"
+#endif
 #ifndef LF_FLASH8H_BFW_SM12_SMS
 #define LF_FLASH8H_BFW_SM12_SMS 150      // RTX 5090 (170 SMs) & RTX PRO 6000 (188 SMs); lower via --define for 70/84 SMs
 #endif

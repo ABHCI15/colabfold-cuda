@@ -33,6 +33,9 @@
 #ifndef LF_FL16_4X2_BS
 #define LF_FL16_4X2_BS 1
 #endif
+#ifndef LF_FLASH64_4X2
+#define LF_FLASH64_4X2 0
+#endif
 #ifndef LF_PV_VSCALE_K
 #define LF_PV_VSCALE_K 5
 #endif

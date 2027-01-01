@@ -926,16 +926,16 @@ static void runKeepKVHaccCfg(const Params& p, int sms, cudaStream_t stream, bool
 
 void launchKeepKVHaccTU(const Params& p, int sms, bool e8, int last, cudaStream_t stream, bool usePdl) {
   if (!e8) {
-    if (last <= 16)      runKeepKVHaccCfg<false, 16>(p, sms, stream, usePdl);
-    else if (last <= 32) runKeepKVHaccCfg<false, 32>(p, sms, stream, usePdl);
-    else if (last <= 48) runKeepKVHaccCfg<false, 48>(p, sms, stream, usePdl);
-    else                 runKeepKVHaccCfg<false, 64>(p, sms, stream, usePdl);
-  } else {
-    if (last <= 16)      runKeepKVHaccCfg<true, 16>(p, sms, stream, usePdl);
-    else if (last <= 32) runKeepKVHaccCfg<true, 32>(p, sms, stream, usePdl);
-    else if (last <= 48) runKeepKVHaccCfg<true, 48>(p, sms, stream, usePdl);
-    else                 runKeepKVHaccCfg<true, 64>(p, sms, stream, usePdl);
+    // Unreachable: in pvHaccPlan (flash90.cuh), STREAM_MIN16 == keepKvMinN == 321, so for 16-bit
+    // !stream16(n) is always false and useKeepKV is true iff LF_KEEPKV_TAIL && 385 <= n <= 400,
+    // which flash90.cuh routes to launchKeepKVHaccTailTU.
+    fprintf(stderr, "flash90_keepkv: unreachable 16b keepKVHaccSplitK (n=%d, last=%d)\n", p.n, last);
+    exit(1);
   }
+  if (last <= 16)      runKeepKVHaccCfg<true, 16>(p, sms, stream, usePdl);
+  else if (last <= 32) runKeepKVHaccCfg<true, 32>(p, sms, stream, usePdl);
+  else if (last <= 48) runKeepKVHaccCfg<true, 48>(p, sms, stream, usePdl);
+  else                 runKeepKVHaccCfg<true, 64>(p, sms, stream, usePdl);
 }
 
 

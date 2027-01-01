@@ -1507,10 +1507,17 @@ inline void triIn(const float* pair, const float* mask, const std::string& Tn, v
     else           launch(triIn90W8K<false, Params, false, fastLn>, smemW8());
   }
   else if (z16) {
-    if (gate) { if (mask) T90_LAUNCH(true, false, true); else T90_LAUNCH(false, false, true); }
-    else { if (mask) T90_LAUNCH(true, false, false); else T90_LAUNCH(false, false, false); }
+    // (a bf16 pair without a mask took the edge kernel above, and no caller asks for the gate of a bf16 pair here)
+    if (gate || !mask) { fprintf(stderr, "triin90: no 16-bit form with gate=%d mask=%d\n", (int)gate, (int)(mask != nullptr)); lfExit(1); }
+    T90_LAUNCH(true, false, false);
   } else {
-    if (gate) { if (mask) T90_LAUNCH(true, true, true); else T90_LAUNCH(false, true, true); }
+    if (gate) {
+#ifdef LF_EF2_BUILD
+      if (mask) T90_LAUNCH(true, true, true); else T90_LAUNCH(false, true, true);
+#else
+      fprintf(stderr, "triin90: the gate is ESMFold2's alone\n"); lfExit(1);
+#endif
+    }
     else { if (mask) T90_LAUNCH(true, true, false); else T90_LAUNCH(false, true, false); }
   }
 #undef T90_LAUNCH

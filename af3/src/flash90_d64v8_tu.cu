@@ -681,7 +681,11 @@ static void launch(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
   if constexpr (F8) {
     if (p.spPrebuilt && p.spBuf) {
 #if LF_BILINEAR_QK_D32_ANY
-      if (p.qk32) { launchOne<true, LAST, PAIR, true, true>(p, sms, stream, usePdl); return; }
+      // flash90.cuh skips launchD64Pack8JointSelector when qk32Attn is true, so sparse + qk32 is unreachable.
+      if (p.qk32) {
+        fprintf(stderr, "flash90_d64v8: unreachable sparse + qk32 (n=%d)\n", p.n);
+        exit(1);
+      }
 #endif
       launchOne<true, LAST, PAIR, true>(p, sms, stream, usePdl);
       return;
@@ -689,7 +693,16 @@ static void launch(const Params& p, int sms, cudaStream_t stream, bool usePdl) {
   }
 #endif
 #if LF_BILINEAR_QK_D32_ANY
-  if (p.qk32) { launchOne<F8, LAST, PAIR, false, true>(p, sms, stream, usePdl); return; }
+  if (p.qk32) {
+    if constexpr (F8) {
+      launchOne<true, LAST, PAIR, false, true>(p, sms, stream, usePdl);
+      return;
+    } else {
+      // flash90.cuh never sets p.qk32 on the f16 d64v8 path.
+      fprintf(stderr, "flash90_d64v8: unreachable f16 qk32 (n=%d)\n", p.n);
+      exit(1);
+    }
+  }
 #endif
   launchOne<F8, LAST, PAIR, false>(p, sms, stream, usePdl);
 }
@@ -704,7 +717,17 @@ void launchStream64x4x2TU(const Params& p, bool f8, int sms, cudaStream_t stream
       if (rem == 1 || rem == 2) d64v8::launch<F, L, true>(p, sms, stream, usePdl);
       else d64v8::launch<F, L, false>(p, sms, stream, usePdl);
     };
-    if (f8) by(std::true_type{}); else by(std::false_type{});
+    if (f8) {
+      by(std::true_type{});
+    } else {
+#if LF_FLASH64_4X2
+      by(std::false_type{});
+#else
+      // d64f16VScale() always returns 1.f when LF_FLASH64_4X2 == 0, so flash90.cuh never calls f8=false.
+      fprintf(stderr, "flash90_d64v8: f16 4x2 requires LF_FLASH64_4X2=1 (n=%d)\n", p.n);
+      exit(1);
+#endif
+    }
   };
   if (last <= 16) go(std::integral_constant<int, 16>{});
   else if (last <= 32) go(std::integral_constant<int, 32>{});

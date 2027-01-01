@@ -357,6 +357,12 @@ __global__ void combineK(float* out, const float* Y, const int* posSlot, const f
 //     combineK sums those slots in increasing expert order, as in the original implementation.
 namespace moe80 {
 
+// moeSwiglu80 uses W6 on cc 80/86/87 in mode 2. canMoeSwigluHalfNative
+// requires the half bridge, with the same restriction in mode 2.
+// LP and explicit INT8 builds have other entries to these kernels.
+static constexpr bool skipMoeW6 = LF_NEVER_CC8 && LF_OFOLD_MOE80_W6 == 2 &&
+    LF_OFOLD_HALF_MOE_BRIDGE == 2 && !LF_OFOLD_MOE_LP && !LF_OFOLD_MOE80_I8 && !LF_OFOLD_MOE80_I8_V2;
+
 __device__ __forceinline__ uint32_t su32(const void* p) { return (uint32_t)__cvta_generic_to_shared(p); }
 __device__ __forceinline__ int sw32(int row, int c8) { return row * 32 + (c8 ^ (((row >> 1) & 3) << 3)); }
 
@@ -2240,6 +2246,7 @@ packMoeWeightI8K(const half* __restrict__ W, int8_t* __restrict__ Wi8, float* __
                  size_t totalRows, int K) 
 #if LF_OFOLD_OWN(9)
 {
+  if constexpr (skipMoeW6) LF_TRAP
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -4264,6 +4271,7 @@ routeAndPrep80W6K(const float* __restrict__ xp, const half* __restrict__ wRouter
                   size_t P, int C) 
 #if LF_OFOLD_OWN(9)
 {
+  if constexpr (skipMoeW6) LF_TRAP
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int WM_WARPS = (BM_R == 32) ? 2 : 1;
   constexpr int WN_WARPS = 4 / WM_WARPS;
@@ -4555,6 +4563,7 @@ groupedUp80I8W6K(const int8_t* __restrict__ A, const float* __restrict__ xScale,
                  int8_t* __restrict__ Hb, float* __restrict__ hbScale, size_t hbStride) 
 #if LF_OFOLD_OWN(9)
 {
+  if constexpr (skipMoeW6) LF_TRAP
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM == 128) ? 256 : ((BM == 16) ? 64 : 128);
   constexpr int NWARP = NTHR >> 5;
@@ -4771,6 +4780,7 @@ groupedDown80I8W6K(const int8_t* __restrict__ Hb, const float* __restrict__ hbSc
                    size_t sharedP, const float* __restrict__ valid, void* __restrict__ outPtr) 
 #if LF_OFOLD_OWN(9)
 {
+  if constexpr (skipMoeW6) LF_TRAP
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM == 128 || (BM == 64 && BN == 128)) ? 256 : 128;
   constexpr int NWARP = NTHR >> 5;
@@ -5092,6 +5102,7 @@ combine80H16W6K(float* __restrict__ out, const half* __restrict__ Yh,
                 const float* __restrict__ valid, size_t P, int C) 
 #if LF_OFOLD_OWN(9)
 {
+  if constexpr (skipMoeW6) LF_TRAP
   static_assert(SUB_W == 16 || SUB_W == 32, "SUB_W must be 16 or 32");
   constexpr int POS_PER_CTA = 128 / SUB_W;
   const int tid = threadIdx.x;
@@ -5163,6 +5174,7 @@ groupedUp80F16W6K(const half* __restrict__ A, const int* __restrict__ slotPos,
                   size_t sharedP, half* __restrict__ Hb) 
 #if LF_OFOLD_OWN(9)
 {
+  if constexpr (skipMoeW6) LF_TRAP
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM == 128) ? 256 : ((BM == 16 && BN == 32) ? 64 : 128);
   constexpr int WM_WARPS = (BM == 128) ? 4 : ((BM == 64 || (BM == 32 && BN == 32)) ? 2 : 1);
@@ -5335,6 +5347,7 @@ groupedDown80F16S16W6K(const half* __restrict__ Hb, const int* __restrict__ slot
                        int16_t* __restrict__ outS16, float* __restrict__ yScale) 
 #if LF_OFOLD_OWN(9)
 {
+  if constexpr (skipMoeW6) LF_TRAP
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NTHR = (BM == 128) ? 256 : 128;
   constexpr int NWARP = NTHR >> 5;
@@ -5532,6 +5545,7 @@ combine80S16W6K(float* __restrict__ out, const int16_t* __restrict__ Ys16,
                 const float* __restrict__ valid, size_t P, int C) 
 #if LF_OFOLD_OWN(9)
 {
+  if constexpr (skipMoeW6) LF_TRAP
   static_assert(SUB_W == 16 || SUB_W == 32, "SUB_W must be 16 or 32");
   static_assert(BN_GRP == 64, "BN_GRP must be 64");
   constexpr int POS_PER_CTA = 128 / SUB_W;
@@ -5635,6 +5649,7 @@ routeAndPrep80W6HalfK(const half* __restrict__ xpH, const half* __restrict__ wRo
                       size_t P, int C) 
 #if LF_OFOLD_OWN(9)
 {
+  if constexpr (skipMoeW6) LF_TRAP
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int WM_WARPS = (BM_R == 32) ? 2 : 1;
   constexpr int WN_WARPS = 4 / WM_WARPS;

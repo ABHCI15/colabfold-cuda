@@ -169,8 +169,6 @@ template __global__ void tri90::transIn90K<true, false, 1024, false>(const __gri
 template __global__ void tri90::transIn90K<true, false, 1024, true>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::transIn90K<true, false, 512, false>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::transIn90K<true, false, 512, true>(const __grid_constant__ tri90::TParams);
-template __global__ void tri90::transIn90K<true, true, 1024, false>(const __grid_constant__ tri90::TParams);
-template __global__ void tri90::transIn90K<true, true, 512, false>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::triOutDualTrans90F16K<false>(const __grid_constant__ tri90::DualTrans16Params);
 template __global__ void tri90::triOutDualTrans90F16K<true>(const __grid_constant__ tri90::DualTrans16Params);
 template __global__ void triInGemmK<384, __nv_bfloat16, false, false>(__half const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, int, unsigned int*);

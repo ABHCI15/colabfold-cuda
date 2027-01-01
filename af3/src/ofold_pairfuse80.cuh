@@ -146,6 +146,10 @@
 namespace ofo {
 namespace pairfuse80 {
 
+// The pair stack, canUsePairI8 and canPreQuantI8 all test pairI8Enabled().
+// Keep MX8 builds, which also pass bytes through pairTransitionFused80.
+static constexpr bool skipPairI8 = LF_NEVER_CC8 && LF_OFOLD_RUNTIME_FP8 && !LF_OFOLD_PAIRFUSE80_I8 && !PF80_HAS_MX8;
+
 inline bool pairI8Enabled() {
 #if LF_OFOLD_RUNTIME_FP8
   return useOfoldRuntimeI8();
@@ -1591,6 +1595,7 @@ lnBf16ToI8_512K(const __nv_bfloat16* __restrict__ x, int8_t* __restrict__ xI8, f
                 const float* __restrict__ w, const float* __restrict__ b, float eps) 
 #if LF_OFOLD_OWN(8)
 {
+  if constexpr (skipPairI8) LF_TRAP
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= padRows) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -1639,6 +1644,7 @@ triOutGateAddLnToI8_512K(__nv_bfloat16* __restrict__ z, const half* __restrict__
                          size_t rowBase, int T, int Tpad) 
 #if LF_OFOLD_OWN(8)
 {
+  if constexpr (skipPairI8) LF_TRAP
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= padRows) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -1706,6 +1712,7 @@ addBf16HalfTransposeLnToI8_512K(__nv_bfloat16* __restrict__ z, const half* __res
                                 int Tpad) 
 #if LF_OFOLD_OWN(8)
 {
+  if constexpr (skipPairI8) LF_TRAP
   const size_t q = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const size_t total = (size_t)nb * (size_t)T;
   if (q >= total) return;
@@ -1775,6 +1782,7 @@ addBf16FloatDualLnToI8_512K(__nv_bfloat16* __restrict__ z, const float* __restri
                             float eps, const half* __restrict__ paBiasW, float* __restrict__ paBiasOut, int paH) 
 #if LF_OFOLD_OWN(8)
 {
+  if constexpr (skipPairI8) LF_TRAP
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= padRows) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -1845,6 +1853,7 @@ addTransposedLnBf16ToI8Paged512K(__nv_bfloat16* __restrict__ z, const half* __re
                                  const float* __restrict__ nw, const float* __restrict__ nb_, float eps) 
 #if LF_OFOLD_OWN(8)
 {
+  if constexpr (skipPairI8) LF_TRAP
   const size_t localR = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (localR >= padN) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -6577,6 +6586,10 @@ inline bool tryPairformerStack(const std::string& prefix, float* s, PT* z, int T
 #if LF_OFOLD_PAIRFUSE80_V2 || PF80_HAS_I8
 namespace pairfuse80_diff {
 
+// Both useAtomI8 and useTokI8 require pairI8Enabled(). In runtime mode
+// the switch becomes active only on cc 80, 86 or 87.
+static constexpr bool skipDiffI8 = LF_NEVER_CC8 && LF_OFOLD_RUNTIME_FP8 && !LF_OFOLD_PAIRFUSE80_I8;
+
 #if PF80_HAS_I8 && PF80_HAS_RHAD64
 static constexpr uint64_t kRHad64MaskD = 0x8777788878887888ULL;
 __device__ __forceinline__ void rhad64_8x8D(float (&v)[8], int sl8, unsigned mask8) {
@@ -7137,6 +7150,7 @@ resMulSigLnAdaToI8Vec8K(float* __restrict__ h, const float* __restrict__ upd,
                         uint32_t rows, uint32_t padRows, uint32_t cRows, float eps) 
 #if LF_OFOLD_OWN(8)
 {
+  if constexpr (skipDiffI8) LF_TRAP
   constexpr int C8 = K8 * 32;
   constexpr int C4 = K8 * 64;
   constexpr int C = K8 * 256;
@@ -7225,6 +7239,7 @@ resMulSigLnAdaChainedDualToI8Vec8K(float* __restrict__ h, const float* __restric
                                    int ssStride8, uint32_t rows, uint32_t padRows, uint32_t cRows, float eps) 
 #if LF_OFOLD_OWN(8)
 {
+  if constexpr (skipDiffI8) LF_TRAP
   constexpr int C8 = K8 * 32;
   constexpr int C4 = K8 * 64;
   constexpr int C = K8 * 256;
@@ -7755,6 +7770,7 @@ lnAdaFinishToI8Vec4K(int8_t* __restrict__ yI8, float* __restrict__ ySc, const fl
                      size_t rows, size_t padRows, size_t cRows, float eps) 
 #if LF_OFOLD_OWN(8)
 {
+  if constexpr (skipDiffI8) LF_TRAP
   constexpr int C4 = K4 * 32;
   constexpr int C = K4 * 128;
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -7809,6 +7825,7 @@ resMulSigLnAdaToI8Vec4K(float* __restrict__ h, const float* __restrict__ upd,
                         size_t rows, size_t padRows, size_t cRows, float eps) 
 #if LF_OFOLD_OWN(8)
 {
+  if constexpr (skipDiffI8) LF_TRAP
   constexpr int C4 = K4 * 32;
   constexpr int C = K4 * 128;
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -7876,6 +7893,7 @@ lnAdaChainedDualToI8Vec4K(int8_t* __restrict__ nqI8, float* __restrict__ nqSc,
                           int ssStride4, size_t rows, size_t padRows, size_t cRows, float eps) 
 #if LF_OFOLD_OWN(8)
 {
+  if constexpr (skipDiffI8) LF_TRAP
   constexpr int C4 = K4 * 32;
   constexpr int C = K4 * 128;
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -7957,6 +7975,7 @@ resMulSigLnAdaChainedDualToI8Vec4K(float* __restrict__ h, const float* __restric
                                    int ssStride4, size_t rows, size_t padRows, size_t cRows, float eps) 
 #if LF_OFOLD_OWN(8)
 {
+  if constexpr (skipDiffI8) LF_TRAP
   constexpr int C4 = K4 * 32;
   constexpr int C = K4 * 128;
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
@@ -8044,6 +8063,7 @@ gatherRowsI8Vec16K(int8_t* __restrict__ kwI8, float* __restrict__ kwSc,
                    const int* __restrict__ idx, size_t rows, size_t padRows, int C16) 
 #if LF_OFOLD_OWN(8)
 {
+  if constexpr (skipDiffI8) LF_TRAP
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= padRows) return;
   const int lane = (int)(threadIdx.x & 31);

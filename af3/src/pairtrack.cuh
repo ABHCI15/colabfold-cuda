@@ -1427,6 +1427,16 @@ struct DownPages { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t a, b[2], c[2]
 inline const DownPages* transDownPages(int C, int I, size_t r, size_t page, size_t last, const void* Wd, const void* X, const void* Y) {
   if (r > (size_t)INT_MAX || (((uintptr_t)Wd | (uintptr_t)X | (uintptr_t)Y) & 15) != 0 || (C & 7) != 0 || (I & 7) != 0) { return nullptr; }
   static const bool lib = LF_UP_PAGE_CUBLAS == 0 || cublasLtGetVersion() == (size_t)LF_UP_PAGE_CUBLAS;
+#ifdef LF_UP_PAGE_LOG                                                          // (-DLF_UP_PAGE_LOG: why a chunk keeps its one call)
+  static const bool told = [] {                                               // (the library check, once a process)
+    if (!lib) {
+      fprintf(stderr, "up-page: cuBLAS %zu is not LF_UP_PAGE_CUBLAS=%zu, every chunk keeps its one down call\n",
+              cublasLtGetVersion(), (size_t)LF_UP_PAGE_CUBLAS);
+    }
+    return true;
+  }();
+  (void)told;
+#endif
   if (!lib) { return nullptr; }
   static LF_TLS std::map<std::tuple<int, int, size_t>, DownPages> plans;      // (by shape, never by address)
   static LF_TLS cublasLtMatmulDesc_t op = nullptr;
@@ -1473,6 +1483,20 @@ inline const DownPages* transDownPages(int C, int I, size_t r, size_t page, size
       pl.ok = cublasLtMatmulAlgoCheck(lt, op, pl.a, pl.b[k], pl.c[k], pl.c[k], &res.algo, &ck) == CUBLAS_STATUS_SUCCESS &&
               ck.state == CUBLAS_STATUS_SUCCESS && ck.workspaceSize == 0;
     }
+#ifdef LF_UP_PAGE_LOG                                                          // (each chunk shape once: paged, or what cuBLAS answered)
+    {
+      int id = -1, tile = -1, splitk = -1; uint32_t red = ~0u; size_t sz;
+      if (got == 1) {
+        cublasLtMatmulAlgoConfigGetAttribute(&res.algo, CUBLASLT_ALGO_CONFIG_ID, &id, sizeof(id), &sz);
+        cublasLtMatmulAlgoConfigGetAttribute(&res.algo, CUBLASLT_ALGO_CONFIG_TILE_ID, &tile, sizeof(tile), &sz);
+        cublasLtMatmulAlgoConfigGetAttribute(&res.algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splitk, sizeof(splitk), &sz);
+        cublasLtMatmulAlgoConfigGetAttribute(&res.algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red), &sz);
+      }
+      fprintf(stderr, "up-page: C=%d I=%d rows=%zu %s; the chunk's answer: got %d, state %d, workspace %zu, algorithm %d, "
+                      "tile %d, split-K %d, reduction %d\n", C, I, r, pl.ok ? "paged" : "keeps its one call", got, (int)res.state,
+              res.workspaceSize, id, tile, splitk, (int)red);
+    }
+#endif
     pl.algo = res.algo;
     if (!pl.ok) {                                                             // (the entry alone is kept, one a shape)
       CB(cublasLtMatrixLayoutDestroy(pl.a));
@@ -4776,6 +4800,9 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) lnNormHeadsK(const float* __
     )
 #if LF_OWN2(4, 1)
 {
+  // lnNormHeads tries four warps first. lnNormHeadsSmem<512>(4) is 80 KiB,
+  // within the 99 KiB or larger opt-in block limit from sm_80 on. T4 needs the fallback.
+  if constexpr (WARPS == 2 && C <= 512 && LF_NEVER_PRE_AMPERE) LF_TRAP
   constexpr int N = 16, R = 16 * WARPS, KS = C / 16, K = C / 32;
   extern __shared__ __align__(16) unsigned char smem[];
   half* Xs = (half*)smem; half* Ws = Xs + R * C;

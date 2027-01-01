@@ -62,6 +62,7 @@ flashGrid80_64x2K(const half* __restrict__ qkvg, const half* __restrict__ bias,
                   size_t rowsTotal, size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw)
 #if LF_OWN(0)
 {
+  if constexpr (LF_NEVER_INT8) LF_TRAP      // run32 uses the same bounds: bf16Kernels() and 80 <= cc < 89
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int D = 32, WARPS = 2, RR = 2, MT = 2, BK = 32, BQ = 64, LDK = 32, LDB = 32;
   constexpr int NT = 128, NTR = 64;

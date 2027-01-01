@@ -1045,12 +1045,18 @@ foldAdaWeightHalfK(const half* __restrict__ wBase, const float* __restrict__ lnB
 // ---------------------------------------------------------------- 3. Native INT8 IMMA Kernels (-DLF_OFOLD_LIN80_I8=1 / -DLF_OFOLD_LIN80_I8_V2=1)
 #if OL80_HAS_I8
 
+// Runtime INT8 needs ofoldRuntimeFp8Supported() (cc 80, 86 or 87).
+// Keep the separately requested INT8 builds on every card.
+static constexpr bool skipRuntimeI8 = LF_NEVER_CC8 && LF_OFOLD_RUNTIME_FP8 &&
+    !LF_OFOLD_LIN80_I8 && !LF_OFOLD_LIN80_I8_V2 && !LF_OFOLD_LIN80_I8_V3 && !LF_OFOLD_TRIMULT80_I8;
+
 // One-time per-output-channel weight quantizer: W [N, K] row-major half -> wq [N, K] int8 + wSc [N] float.
 // Strict Rule-1 non-finite propagation: uMax >= 0x7f800000u -> wSc[n] = qNaN (0x7fc00000u), wq = 0.
 __global__ void __launch_bounds__(256)
 packWeightI8K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __restrict__ wSc, int N, int K) 
 #if LF_OFOLD_OWN(9)
 {
+  if constexpr (skipRuntimeI8) LF_TRAP
   const int n = (int)blockIdx.x;
   if (n >= N) return;
   const int tid = (int)threadIdx.x;
@@ -1094,6 +1100,7 @@ __global__ void __launch_bounds__(128)
 packWeightI8RHad64K(const half* __restrict__ W, int8_t* __restrict__ wq, float* __restrict__ wSc, int N, int K) 
 #if LF_OFOLD_OWN(9)
 {
+  if constexpr (skipRuntimeI8) LF_TRAP
   const int tid = (int)threadIdx.x;
   const int sl = tid & 15;
   const int sub = (tid & 31) >> 4;
@@ -1143,6 +1150,7 @@ quantRowI8K(const TX* __restrict__ x, int8_t* __restrict__ out8, float* __restri
             int rows, int padRows, int K, int ldx) 
 #if LF_OFOLD_OWN(9)
 {
+  if constexpr (skipRuntimeI8) LF_TRAP
   const int warp = (int)(threadIdx.x >> 5);
   const int lane = (int)(threadIdx.x & 31);
   const int row = (int)blockIdx.x * WARPS_PER_CTA + warp;
@@ -1308,6 +1316,7 @@ quantRowI8HalfRegK(const half* __restrict__ x, int8_t* __restrict__ out8, float*
                    int rows, int padRows, int ldx) 
 #if LF_OFOLD_OWN(9)
 {
+  if constexpr (skipRuntimeI8) LF_TRAP
   constexpr int N8 = K_FIXED >> 3;
   constexpr int R = N8 >> 5;
   static_assert((K_FIXED % 256) == 0, "K_FIXED must be a multiple of 256");
@@ -1389,6 +1398,7 @@ quantRowI8FloatRegK(const float* __restrict__ x, int8_t* __restrict__ out8, floa
                     int rows, int padRows, int ldx) 
 #if LF_OFOLD_OWN(9)
 {
+  if constexpr (skipRuntimeI8) LF_TRAP
   constexpr int N4 = K_FIXED >> 2;
   constexpr int R = N4 >> 5;
   static_assert((K_FIXED % 128) == 0, "K_FIXED must be a multiple of 128");
@@ -1469,6 +1479,7 @@ quantRowI8Half128K(const half* __restrict__ x, int8_t* __restrict__ out8, float*
                    int rows, int padRows, int ldx) 
 #if LF_OFOLD_OWN(9)
 {
+  if constexpr (skipRuntimeI8) LF_TRAP
   const int hw = (int)(threadIdx.x >> 4);
   const int hl = (int)(threadIdx.x & 15);
   const int row = (int)blockIdx.x * HW_PER_CTA + hw;
@@ -1583,6 +1594,7 @@ ofoldI8Gemm80V3K(const int8_t* __restrict__ x, const float* __restrict__ xSc,
                  int rows, int K, int N, int ldy, float beta) 
 #if LF_OFOLD_OWN(9)
 {
+  if constexpr (skipRuntimeI8) LF_TRAP
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int BK = 64;
   constexpr int NTHR = WM * WN * 32;
@@ -2380,6 +2392,7 @@ dequantI32Vec4K(const int32_t* __restrict__ acc, const float* __restrict__ xSc, 
                 const float* __restrict__ bias, TOUT* __restrict__ out, size_t rows, int N4, int ldy4, float beta) 
 #if LF_OFOLD_OWN(9)
 {
+  if constexpr (skipRuntimeI8) LF_TRAP
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)N4) return;
   const size_t r = t / (size_t)N4;
@@ -2427,6 +2440,7 @@ dequantI32ScalarK(const int32_t* __restrict__ acc, const float* __restrict__ xSc
                   const float* __restrict__ bias, TOUT* __restrict__ out, size_t rows, int N, int ldy, float beta) 
 #if LF_OFOLD_OWN(9)
 {
+  if constexpr (skipRuntimeI8) LF_TRAP
   const size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * (size_t)N) return;
   const size_t r = t / (size_t)N;

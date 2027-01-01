@@ -71,6 +71,12 @@ lnPlaneK(const float* __restrict__ pair, half* __restrict__ out, int n, int np, 
          const float* __restrict__ of)
 #if LF_OWN(1)
 {
+#if defined(LF_KSHARD)
+  // At C=320/448, triInGemm's 16-bit path is called with tr=false and fuses PAIR16.
+  // The remaining routes require PAIR16 and either fuse LN before tinw90::plane or
+  // call widegemm80::launchLnPlane<448>. Keep the standalone comparison in dev/probes.
+  if constexpr ((C == 320 || C == 448) && (E8 || TR || !std::is_same_v<PT, float>)) LF_TRAP
+#endif
   constexpr int K = C / 32;
   size_t q = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5), pp = (size_t)np * np;
   int lane = threadIdx.x & 31;

@@ -9,6 +9,7 @@
 #include "sparsegrid80_s32.h"
 #endif
 #if LF_SPARSE_GRID80
+#include "kshard.h"
 #include <cmath>
 #include <cstdint>
 #if LF_SPARSE_GRID80_WIDE_SM80 && LF_SPARSE_GRID80_ADAPTIVE
@@ -46,6 +47,8 @@
 #endif
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+// The four kernels in launch() require eligible(), which admits cc >= 90 only
+// with LF_SPARSE_GRID80_ALL_SM80. Keep ready() and the other selectors unchanged.
 #define SPARSEGRID80_DEV 1
 #else
 #define SPARSEGRID80_DEV 0
@@ -109,6 +112,7 @@ __global__ void pool_direct_qkvg_k(
     float* __restrict__ rad_out,    // [G, H, NB]
     int B, int N, int G, int NB, int slot_offset) {
 #if SPARSEGRID80_DEV
+  if constexpr (LF_NEVER_CC8 && !LF_SPARSE_GRID80_ALL_SM80) LF_TRAP
   (void)G;
   const int warp_id = threadIdx.x >> 5;
   const int d = threadIdx.x & 31;
@@ -234,6 +238,7 @@ __global__ void agg_bias_evolved_k(
     float* __restrict__ b_pmass_out,     // [H, NQ_BLK, NK_BLK]
     int N, int stride, int NQ_BLK, int NK_BLK) {
 #if SPARSEGRID80_DEV
+  if constexpr (LF_NEVER_CC8 && !LF_SPARSE_GRID80_ALL_SM80) LF_TRAP
   const int qb = blockIdx.x;
   const int h = blockIdx.y;
   const int tid = threadIdx.x;
@@ -326,6 +331,7 @@ __global__ void evolved_topk_gather_bias_k(
     half* __restrict__ PairBias_sel,     // [G, H, N, K_KEEP]
     int N, int stride, int NQ_BLK, int NK_BLK, float scale) {
 #if SPARSEGRID80_DEV
+  if constexpr (LF_NEVER_CC8 && !LF_SPARSE_GRID80_ALL_SM80) LF_TRAP
   const int qb = blockIdx.x;
   const int gh = blockIdx.y;
   const int g = gh / HEADS;
@@ -788,6 +794,7 @@ pf_tri_dqkvg_cbias_rb8_bk8(
     int NK_BLK)
 {
 #if SPARSEGRID80_DEV
+  if constexpr (LF_NEVER_CC8 && !LF_SPARSE_GRID80_ALL_SM80) LF_TRAP
   extern __shared__ __align__(16) unsigned char __bean_dyn_smem_raw[];
   int _flat_by = blockIdx.y;
   int _total_by = ((H) * (B));

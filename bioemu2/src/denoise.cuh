@@ -13,6 +13,9 @@
 #pragma once
 #include "../../af3/src/kshard.h"
 #include "trunk.cuh"
+#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+#include "tokattn90.h"
+#endif
 
 namespace be2 {
 
@@ -26,6 +29,10 @@ struct Denoiser {
   float* p = nullptr;          // [N, 128, 16] the windowed pair
   float* wbias = nullptr;      // [layers][NW, 4, 32, 128]
   float* tbias = nullptr;      // [layers][16, T, T], or null: made per call (a card short of room)
+#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+  half* tbias16 = nullptr;     // [layers][16, T, tbias16Stride] FP16*LOG2E (Hopper exact dense path)
+  int tbias16Stride = 0;
+#endif
   float* sc0 = nullptr;        // [T, 768] single_embed(LN [s_trunk | s_inputs]) + the lag's time embedding
   float* a0 = nullptr;         // [T, 768] s_trunk_to_a(LN s_trunk)
   float dynGate = 0.f;         // the conditioning frame's gate (zero unconditioned)
@@ -34,6 +41,13 @@ struct Denoiser {
   const float* coordsCond = nullptr;
 };
 inline void freeDenoiser(Denoiser& d);
+
+#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+inline bool useDense90Token(int T, int heads, int D) {
+  return GEMM_HALF && hopperKernels() && heads == be2_tok90::HEADS && D == heads * be2_tok90::HD &&
+         T > 0 && be2_tok90::ready(capturingNow());
+}
+#endif
 
 __global__ void broadcastAddK(float* __restrict__ y, const float* __restrict__ v, size_t rows, int C)
 #if LF_OWN(0)
@@ -217,6 +231,32 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
   const int Dt = dimP(sc + "single_embed/weight", 0), Wi = Cs + Si;
   const size_t wb = (size_t)N * WK * Ha, tbn = (size_t)Ht * Pn;
   auto align64 = [](size_t n) { return (n + 63) & ~size_t(63); };
+#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+  const bool useDense90 = useDense90Token(T, Ht, Dt);
+  const int stride16 = be2_tok90::bias16Stride(T);
+  const size_t tbn16 = (size_t)Ht * (size_t)T * (size_t)stride16;
+  const size_t tbias16Floats = (tbn16 * (size_t)d.layers + 1u) / 2u;
+  const bool keepTbias = !useDense90 && Pn <= ((size_t)1 << 20) && roomFor(tbn * d.layers * 4 + Pn * C * 4 * 2);
+  const bool keepTbias16 = useDense90 && Pn <= ((size_t)1 << 20) && roomFor(tbias16Floats * 4 + Pn * C * 4 * 2);
+  const size_t offZ     = 0;
+  const size_t offQ0    = ownZ ? 0 : (offZ + align64(Pn * C));
+  const size_t offP     = offQ0    + align64((size_t)N * Ca);
+  const size_t offWbias = offP     + align64((size_t)N * WK * 16);
+  const size_t offSc0   = offWbias + align64(wb * d.layers);
+  const size_t offA0    = offSc0   + align64((size_t)T * Dt);
+  const size_t offTbias = offA0    + align64((size_t)T * Dt);
+  const size_t tbiasAlloc = keepTbias ? align64(tbn * d.layers) : (keepTbias16 ? align64(tbias16Floats) : 0);
+  d.buf   = dalloc(offTbias + tbiasAlloc);
+  d.z     = ownZ ? const_cast<float*>(zTrunk) : (d.buf + offZ);
+  d.q0    = d.buf + offQ0;
+  d.p     = d.buf + offP;
+  d.wbias = d.buf + offWbias;
+  d.sc0   = d.buf + offSc0;
+  d.a0    = d.buf + offA0;
+  d.tbias = keepTbias ? (d.buf + offTbias) : nullptr;
+  d.tbias16 = keepTbias16 ? reinterpret_cast<half*>(d.buf + offTbias) : nullptr;
+  d.tbias16Stride = keepTbias16 ? stride16 : 0;
+#else
   const bool keepTbias = Pn <= ((size_t)1 << 20) && roomFor(tbn * d.layers * 4 + Pn * C * 4 * 2);
   const size_t offZ     = 0;
   const size_t offQ0    = ownZ ? 0 : (offZ + align64(Pn * C));
@@ -233,6 +273,7 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
   d.sc0   = d.buf + offSc0;
   d.a0    = d.buf + offA0;
   d.tbias = keepTbias ? (d.buf + offTbias) : nullptr;
+#endif
   struct StaticCtxGuard {
     Denoiser& d;
     bool commit = false;
@@ -310,6 +351,11 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
   if (d.tbias) {
     tokenBiasAll(d.z, P(tb + "norm_z/weight"), P(tb + "proj_z/weight"), d.tbias, T, C, Ht, d.layers);
   }
+#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+  if (d.tbias16) {
+    tokenBiasAll16(d.z, P(tb + "norm_z/weight"), P(tb + "proj_z/weight"), d.tbias16, T, C, Ht, d.layers, d.tbias16Stride);
+  }
+#endif
   // the single conditioner's sigma-free half
   float* si = scratch<float>("be2.sc.si", (size_t)T * Wi);
   singleCondCatLnK<<<(unsigned)((T + 7) / 8), 256, 0, STREAM>>>(
@@ -331,6 +377,24 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
   // When the denoiser owns z, its last reader is tokenBias, and 16 layers x 16 heads fit z exactly.
   // Stage the result separately until all layers have read z. foldInput drops this scratch
   // before sampling. Allow another GiB for projection scratch and the half weight pool.
+#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+  if (useDense90) {
+    const size_t tbias16Bytes = tbn16 * (size_t)d.layers * sizeof(half);
+    if (ownZ && GEMM_HALF && !d.tbias16 && Pn > ((size_t)1 << 20) && d.layers == 16 && Ht == 16 &&
+        tbias16Bytes <= Pn * (size_t)C * sizeof(float) &&
+        roomFor(tbias16Bytes + ((size_t)1 << 30))) {
+      if (half* staged = scratch<half>("be2.tb16.staged", tbn16 * (size_t)d.layers, false)) {
+        // Keep the per-layer rounding bit-exact with denoise()'s per-layer tokenBias16 fallback.
+        for (int l = 0; l < d.layers; ++l)
+          tokenBias16(d.z, PL(tb + "norm_z/weight", l), PL(tb + "proj_z/weight", l),
+                      staged + (size_t)l * tbn16, T, C, Ht, stride16);
+        CK(cudaMemcpyAsync(d.z, staged, tbias16Bytes, cudaMemcpyDeviceToDevice, STREAM));
+        d.tbias16 = reinterpret_cast<half*>(d.z);
+        d.tbias16Stride = stride16;
+      }
+    }
+  } else
+#endif
   if (ownZ && GEMM_HALF && !d.tbias && Pn > ((size_t)1 << 20) && d.layers == 16 && Ht == 16 &&
       roomFor(Pn * C * sizeof(float) + ((size_t)1 << 30))) {
     if (float* staged = scratch<float>("be2.tb.staged", Pn * C, false)) {
@@ -351,7 +415,11 @@ inline Denoiser staticContext(const float* sTrunk, const float* zTrunk, const fl
   return d;
 }
 inline void freeDenoiser(Denoiser& d) {
+#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+  const bool hasAlloc = d.buf || d.z || d.q0 || d.p || d.wbias || d.tbias || d.tbias16 || d.sc0 || d.a0;
+#else
   const bool hasAlloc = d.buf || d.z || d.q0 || d.p || d.wbias || d.tbias || d.sc0 || d.a0;
+#endif
   if (!hasAlloc) { d = Denoiser{}; return; }
   (void)cudaStreamSynchronize(STREAM);
   if (d.buf) { (void)cudaFree(d.buf); if (d.ownZ && d.z) (void)cudaFree(d.z); }
