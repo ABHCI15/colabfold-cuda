@@ -242,8 +242,14 @@ class Af3GateRunTests(unittest.TestCase):
                     return 0
 
             proc = HangingProc()
+
+            def warning_only(cmd, stdout=None, stderr=None):
+                stdout.write("LF_EXAMPLE invalid, preserving fallback\n")
+                stdout.flush()
+                return proc
+
             run_mock = mock.Mock()
-            with mock.patch.object(self.gate.subprocess, "Popen", return_value=proc), \
+            with mock.patch.object(self.gate.subprocess, "Popen", side_effect=warning_only), \
                  mock.patch.object(self.gate.subprocess, "run", run_mock), \
                  mock.patch.object(self.gate.time, "sleep", lambda _: None):
                 err = self.gate.served_seeds()
@@ -351,7 +357,7 @@ class Af3GateRunTests(unittest.TestCase):
 
                 def fake_popen(cmd, stdout=None, stderr=None):
                     assert stdout is not None
-                    stdout.write("af3: serving jobs\n")
+                    stdout.write("serving\n" if mode == "bare" else "af3: serving jobs\n")
                     stdout.flush()
                     return proc
 
@@ -376,7 +382,8 @@ class Af3GateRunTests(unittest.TestCase):
                     return subprocess.CompletedProcess(cmd, 0, "", "")
 
                 with mock.patch.object(self.gate.subprocess, "Popen", side_effect=fake_popen), \
-                     mock.patch.object(self.gate.subprocess, "run", side_effect=fake_run):
+                     mock.patch.object(self.gate.subprocess, "run", side_effect=fake_run), \
+                     mock.patch.object(self.gate.time, "sleep", return_value=None):
                     err = self.gate.command_seeds()
                 return err, proc
 
@@ -384,6 +391,10 @@ class Af3GateRunTests(unittest.TestCase):
         self.assertIsNone(err_ok)
         self.assertTrue(proc_ok.killed)
         self.assertEqual(proc_ok.waits, [60, None])
+
+        err_bare, _ = run_case("bare")
+        self.assertIsInstance(err_bare, str)
+        self.assertIn("timed out before serving", err_bare)
 
         err_missing, _ = run_case("missing")
         self.assertIsInstance(err_missing, str)
@@ -396,39 +407,6 @@ class Af3GateRunTests(unittest.TestCase):
         err_same, _ = run_case("identical")
         self.assertIsInstance(err_same, str)
         self.assertIn("same structure", err_same)
-
-
-
-class Af3ServingMarkerTests(unittest.TestCase):
-    """The readiness wait must key on the marker the server actually prints.
-
-    af3/src/common.cuh prints "<name>: serving <dir>", and the gates read a
-    stream that merges stdout and stderr, so a warning that merely contains
-    the word must not release the wait.
-    """
-
-    MARKER = ": serving "
-
-    def test_real_marker_releases_the_wait(self):
-        self.assertIn(self.MARKER, "af3: serving /tmp/jobs\n")
-
-    def test_preserving_fallback_alone_does_not_release_the_wait(self):
-        self.assertNotIn(self.MARKER, "LF_EXAMPLE invalid, preserving fallback\n")
-
-    def test_bare_word_alone_does_not_release_the_wait(self):
-        self.assertNotIn(self.MARKER, "serving\n")
-
-    def test_every_port_name_matches(self):
-        for port in ("af3", "af2", "ef2", "bioemu2"):
-            with self.subTest(port=port):
-                self.assertIn(self.MARKER, port + ": serving /tmp/jobs\n")
-
-    def test_a_warning_before_the_marker_does_not_release_it_early(self):
-        log = "LF_EXAMPLE invalid, preserving fallback\n"
-        self.assertNotIn(self.MARKER, log)
-        log += "af3: serving /tmp/jobs\n"
-        self.assertIn(self.MARKER, log)
-
 
 if __name__ == "__main__":
     unittest.main()
