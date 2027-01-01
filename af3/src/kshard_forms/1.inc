@@ -153,10 +153,6 @@ template __global__ void tri90::triOutG90K<1, tri90::GEdgeParams, 2, false>(cons
 template __global__ void tri90::triOutG90K<1, tri90::GParams, 2, false>(const __grid_constant__ tri90::GParams);
 template __global__ void tri90::triOutG90K<1, tri90::GParams, 3, false>(const __grid_constant__ tri90::GParams);
 template __global__ void tri90::triOutG90K<1, tri90::GResidualParams, 3, false>(const __grid_constant__ tri90::GResidualParams);
-template __global__ void tri90::triOutG90K<2, tri90::GParams, 2, false>(const __grid_constant__ tri90::GParams);
-template __global__ void tri90::triOutG90K<3, tri90::GEdgeParams, 2, false>(const __grid_constant__ tri90::GEdgeParams);
-template __global__ void tri90::triOutG90K<3, tri90::GParams, 2, false>(const __grid_constant__ tri90::GParams);
-template __global__ void tri90::triOutG90K<3, tri90::GParams, 4, false>(const __grid_constant__ tri90::GParams);
 template __global__ void triInSK<128, 4, 2, __nv_bfloat16, __nv_bfloat16, false>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
 template __global__ void triInSK<128, 4, 2, __nv_bfloat16, __nv_bfloat16, true>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);
 template __global__ void triInSK<128, 4, 2, __nv_bfloat16, float, false>(float const*, float const*, float const*, float const*, __half const*, __nv_bfloat16*, __nv_bfloat16*, __half*, int, int, unsigned long, float const*);

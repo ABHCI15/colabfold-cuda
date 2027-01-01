@@ -1,15 +1,11 @@
 // The kernels of kshard4_tu.cu. Written by dev/gen_kshard_forms.py.
 template __global__ void fl90::streamRows16_D16_4x4K<16, 0>(const __grid_constant__ fl90::Params);
-template __global__ void fl90::streamRows16_D16_4x4K<16, 17>(const __grid_constant__ fl90::Params);
 template __global__ void fl90::streamRows16_D16_4x4K<16, 19>(const __grid_constant__ fl90::Params);
 template __global__ void fl90::streamRows16_D16_4x4K<32, 0>(const __grid_constant__ fl90::Params);
-template __global__ void fl90::streamRows16_D16_4x4K<32, 17>(const __grid_constant__ fl90::Params);
 template __global__ void fl90::streamRows16_D16_4x4K<32, 19>(const __grid_constant__ fl90::Params);
 template __global__ void fl90::streamRows16_D16_4x4K<48, 0>(const __grid_constant__ fl90::Params);
-template __global__ void fl90::streamRows16_D16_4x4K<48, 17>(const __grid_constant__ fl90::Params);
 template __global__ void fl90::streamRows16_D16_4x4K<48, 19>(const __grid_constant__ fl90::Params);
 template __global__ void fl90::streamRows16_D16_4x4K<64, 0>(const __grid_constant__ fl90::Params);
-template __global__ void fl90::streamRows16_D16_4x4K<64, 17>(const __grid_constant__ fl90::Params);
 template __global__ void fl90::streamRows16_D16_4x4K<64, 19>(const __grid_constant__ fl90::Params);
 template __global__ void flashGridHalf<16, 4, false, 64, false, 1, false, false>(__half const*, __half const*, int, float const*, __half*, int, int, unsigned long, bool, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, int, int, int);
 template __global__ void flashGridHalf<16, 4, false, 64, true, 1, false, false>(__half const*, __half const*, int, float const*, __half*, int, int, unsigned long, bool, float, float const*, unsigned long, unsigned long, unsigned long, unsigned long, int, int, int);
@@ -86,10 +82,6 @@ template __global__ void toutw90::toutW90Fp8K<512, false, false>(const __grid_co
 template __global__ void toutw90::toutW90Fp8K<512, false, true>(const __grid_constant__ toutw90::Params);
 template __global__ void toutw90::toutW90Fp8K<512, true, false>(const __grid_constant__ toutw90::Params);
 template __global__ void toutw90::toutW90Fp8K<512, true, true>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8V2K<320>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8V2K<384>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8V2K<448>(const __grid_constant__ toutw90::Params);
-template __global__ void toutw90::toutW90Fp8V2K<512>(const __grid_constant__ toutw90::Params);
 template __global__ void tr90::trans90K<0, false>(const __grid_constant__ tr90::Params);
 template __global__ void tr90::trans90K<0, true>(const __grid_constant__ tr90::Params);
 template __global__ void tr90::trans90K<1, false>(const __grid_constant__ tr90::Params);
@@ -111,16 +103,13 @@ template __global__ void tri90::transIn90SRK<1024, true>(const __grid_constant__
 template __global__ void tri90::transIn90SRK<512, false>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::transIn90SRK<512, true>(const __grid_constant__ tri90::TParams);
 template __global__ void tri90::triIn90K<false, false, false, tri90::InEdgeParams>(const __grid_constant__ tri90::InEdgeParams);
-template __global__ void tri90::triIn90K<false, false, false, tri90::Params>(const __grid_constant__ tri90::Params);
-template __global__ void tri90::triIn90K<false, false, true, tri90::Params>(const __grid_constant__ tri90::Params);
 template __global__ void tri90::triIn90K<false, true, false, tri90::Params>(const __grid_constant__ tri90::Params);
 template __global__ void tri90::triIn90K<false, true, true, tri90::Params>(const __grid_constant__ tri90::Params);
 template __global__ void tri90::triIn90K<true, false, false, tri90::Params>(const __grid_constant__ tri90::Params);
-template __global__ void tri90::triIn90K<true, false, true, tri90::Params>(const __grid_constant__ tri90::Params);
 template __global__ void tri90::triIn90K<true, true, false, tri90::Params>(const __grid_constant__ tri90::Params);
 template __global__ void tri90::triIn90K<true, true, true, tri90::Params>(const __grid_constant__ tri90::Params);
-template __global__ void tri90::triIn90W8K<false, tri90::InEdgeParams, false, true>(const __grid_constant__ tri90::InEdgeParams);
-template __global__ void tri90::triIn90W8K<false, tri90::InEdgeParams, true, true>(const __grid_constant__ tri90::InEdgeParams);
-template __global__ void tri90::triIn90W8K<false, tri90::Params, false, true>(const __grid_constant__ tri90::Params);
-template __global__ void tri90::triIn90W8K<false, tri90::Params, true, true>(const __grid_constant__ tri90::Params);
-template __global__ void tri90::triIn90W8K<true, tri90::Params, false, true>(const __grid_constant__ tri90::Params);
+template __global__ void tri90::triIn90W8K<false, tri90::InEdgeParams, false, true, false>(const __grid_constant__ tri90::InEdgeParams);
+template __global__ void tri90::triIn90W8K<false, tri90::InEdgeParams, true, true, false>(const __grid_constant__ tri90::InEdgeParams);
+template __global__ void tri90::triIn90W8K<false, tri90::Params, false, true, false>(const __grid_constant__ tri90::Params);
+template __global__ void tri90::triIn90W8K<false, tri90::Params, true, true, false>(const __grid_constant__ tri90::Params);
+template __global__ void tri90::triIn90W8K<true, tri90::Params, false, true, false>(const __grid_constant__ tri90::Params);
