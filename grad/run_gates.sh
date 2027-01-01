@@ -337,6 +337,10 @@ for fb in "model-af3-full-f32 af3" "model-boltz2-f32 boltz2" "model-protenix2-f3
     run grad/train-of3 "--bundle=$bundle" --family=$2 --examples=$ex/example.txt --steps=0 --check-batch=0 --sample-batch=8
     # the bf16 trunk's gradients against float32's, held to a TF32 control on the same example
     run grad/train-of3 "--bundle=$bundle" --family=$2 --examples=$ex/example.txt --steps=0 --batch=1 --check-bf16=0
+    # the chunked transitions against whole ones. --transition-chunk defaults to 64 M hidden elements
+    # (train_core.cuh:955), which never splits this example, so every run above takes the whole form's
+    # path; --check-chunk forces 1000-element chunks and holds every gradient to the whole form's.
+    run grad/train-of3-f64 "--bundle=$bundle" --family=$2 --examples=$ex/example.txt --steps=0 --batch=1 --check-chunk=0
     # the whole training step against central differences, in float64: the recipe's draws (both conditioning drops:
     # the default draws drop them, probability 1 keeps them), the structure losses and the confidence losses
     run grad/train-of3-f64 "--bundle=$bundle" --family=$2 --examples=$ex/example.txt --steps=0 --batch=1 --check-step=0
