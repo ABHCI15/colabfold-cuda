@@ -467,6 +467,15 @@ template <class T2> __device__ __forceinline__ void t2Dec4(G4<T2> w, float2& g01
 #ifndef LF_CHAI_PING_SM89
 #define LF_CHAI_PING_SM89 0
 #endif
+#ifndef LF_CHAI_PING_SM12
+#define LF_CHAI_PING_SM12 0
+#endif
+#if LF_CHAI_PING_SM12 != 0 && LF_CHAI_PING_SM12 != 1
+#error "LF_CHAI_PING_SM12 must be 0 or 1"
+#endif
+#if LF_CHAI_PING_SM12
+inline LF_TLS const float* TRI_RESIDUAL_FROM_SM12 = nullptr;
+#endif
 template <int C, int WARPS, class TT = float, int NC = 32, class TP = float, bool BIAS = false, class PT = float,
           int MINB = (C == 64 && WARPS == 4 && NC == 16 && !BIAS) ? OPUS_C64_MINB_OUT : (C <= 128 && WARPS == 4 && NC == 16) ? 4 : (C == 256 && WARPS == 4 && NC == 16) ? 3 : (C <= 128 && WARPS == 4) ? 2 : 1,
           class T2 = half, bool VST = false, bool LIVE = false>
@@ -858,7 +867,7 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
     static_assert(!BIAS && NC == 32 && std::is_same_v<PT, P16> && (std::is_same_v<T2, half> || std::is_same_v<T2, __nv_fp8_e4m3>), "the A100/Blackwell VST form");
     using G8 = std::conditional_t<sizeof(T2) == 1, uint2, uint4>;
     const PT* pr2[2]; const T2* gr2[2]; bool live[2];           // rows g and g + 8, columns 8 tig on
-#if LF_CHAI_PING_SM89 && defined(LF_AF3_MAIN_TU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if defined(LF_AF3_MAIN_TU) && defined(__CUDA_ARCH__) && ((LF_CHAI_PING_SM89 && __CUDA_ARCH__ == 890) || (LF_CHAI_PING_SM12 && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)))
     // VST has no bias. Chai's first update passes the input pair in that slot.
     const PT* src = reinterpret_cast<const PT*>(pair);
     if constexpr (C == 256 && !LIVE && std::is_same_v<T2, half>) {
@@ -879,7 +888,7 @@ triangleOutK(const TP* __restrict__ prod, const float* __restrict__ cnScale,
       for (int h = 0; h < 2; ++h)                                // (before the MMAs, which cover their latency)
         if (live[h]) {
           gw[h] = *reinterpret_cast<const G8*>(gr2[h] + n * NC);
-#if LF_CHAI_PING_SM89 && defined(LF_AF3_MAIN_TU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if defined(LF_AF3_MAIN_TU) && defined(__CUDA_ARCH__) && ((LF_CHAI_PING_SM89 && __CUDA_ARCH__ == 890) || (LF_CHAI_PING_SM12 && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1210)))
           pw[h] = *reinterpret_cast<const uint4*>(src + (pr2[h] - reinterpret_cast<const PT*>(pair)) + n * NC);
 #else
           pw[h] = *reinterpret_cast<const uint4*>(pr2[h] + n * NC);
@@ -2093,8 +2102,17 @@ void triangleOutRun(const TP* prod, const float* sc, const float* of, const half
         }
 #endif
         if (K < C) toutw90::zeroPlanes(const_cast<__nv_bfloat16*>(prod), rm.J ? (rm.stride ? rm.stride : rm.size) : (size_t)Lp * Lp, K, C);
+        const float* addSrc = nullptr;
+#if LF_CHAI_PING_SM12 && defined(LF_AF3_MAIN_TU)
+        if constexpr (C == 256 && std::is_same_v<T2, half>) {
+          if (TRI_RESIDUAL_FROM_SM12 && (ccOf() == 120 || ccOf() == 121) && (ptx == 120 || ptx == 121)) {
+            addSrc = TRI_RESIDUAL_FROM_SM12;
+            TRI_RESIDUAL_FROM_SM12 = nullptr;
+          }
+        }
+#endif
         kern<<<(unsigned)((rows + R12 - 1) / R12), 32 * W12, bytes, STREAM>>>(
-          prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, nullptr, rm, C, false);
+          prod, sc, of, triangleOutTiles(Wout, C, 32), t2, pair, L, Lp, addSrc, rm, C, false);
         return;
       }
     }
@@ -2397,3 +2415,22 @@ inline bool gridInSets(const float* pair, const float* lnS, const float* lnO, co
 #undef GRID_IN_SETS
   return false;
 }
+
+#if LF_CHAI_PING_SM12 && LF_TRIOUT_VST12 && !LF_REG_STAGES && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !(LF_TRIOUT80_F16_EXT & 2)
+inline bool chaiPingSm12Ready() {
+  static LF_TLS int state = -1;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { state = -1; TRI_RESIDUAL_FROM_SM12 = nullptr; });
+    hooked = true;
+  }
+  if (state < 0) {
+    if (capturingNow()) return false;
+    constexpr auto kern = triangleOutK<256, 4, __nv_bfloat16, 32, __nv_bfloat16, false, P16, 2, half, true, false>;
+    cudaFuncAttributes a{};
+    if (cudaFuncGetAttributes(&a, kern) != cudaSuccess) { (void)cudaGetLastError(); state = 0; }
+    else state = (a.ptxVersion == 120 || a.ptxVersion == 121) ? 1 : 0;
+  }
+  return state == 1;
+}
+#endif
