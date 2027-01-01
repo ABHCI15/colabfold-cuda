@@ -424,6 +424,11 @@ void tu_launchGoutTransBias(bool useEdge, bool use3, bool ab3, bool w1h, bool go
 #endif  // !LF_GOUT90_SPLIT_GIN && !LF_GOUT90_SPLIT_GIN_BIAS
 
 #if defined(LF_GOUT90_SPLIT_GIN) || defined(LF_GOUT90_SPLIT_GIN_BIAS)
+#if defined(AF3_GG_FAST) && !AF3_GG_FAST
+static constexpr bool GG_UNFOLDED = true;
+#else
+static constexpr bool GG_UNFOLDED = false;
+#endif
 // The tag also separates the per-specialization setSmemOnce flags.
 template <bool SEER, class PG, class PGE>
 static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool ggFold, bool useDyn, bool ggHacc, bool ggK136,
@@ -436,6 +441,12 @@ static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
   // its own SM=false form, and the independent QKV_E8 three-WG path stays.
   if (!ggSm || gg3wg) {
     fprintf(stderr, "tu_launchGoutGin: unsupported ggSm=%d gg3wg=%d\n", (int)ggSm, (int)gg3wg);
+    std::exit(1);
+  }
+  // The layer norm is folded into the weights except for K8 without Q8 (and in an AF3_GG_FAST=0 build). 16-bit sums need --approx
+  // (haccFlag(), and cf-af2's own rule at level 2), and --approx with folded weights always takes K136.
+  if ((!GG_UNFOLDED && !ggFold && !(k8 && !q8)) || (ggFold && ggHacc && !ggK136)) {
+    fprintf(stderr, "tu_launchGoutGin: no such form, k8=%d q8=%d ggFold=%d ggHacc=%d ggK136=%d\n", (int)k8, (int)q8, (int)ggFold, (int)ggHacc, (int)ggK136);
     std::exit(1);
   }
   if (useEdge) {
@@ -461,27 +472,23 @@ static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
         }
         if (useDyn) {
           if (ggK136) { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PGE, true, true, true, true, true, false, true>>(), a, LayGG::K136_SMEM, p); }
-          else        { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PGE, true, true, true, true, false, false, true>>(), a, LayGG::AF_O, p); }
         } else {
           if (ggK136) { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PGE, true, true, false, true, true, false, true>>(), a, LayGG::K136_SMEM, p); }
-          else        { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PGE, true, true, false, true, false, false, true>>(), a, LayGG::AF_O, p); }
         }
         return;
       }
       if (goE8 || gatherE8) { fprintf(stderr, "tu_launchGoutGin: goE8/gatherE8 requires ggFold && ggHacc\n"); exit(1); }
       if (useDyn && ggHacc) {
         if (ggK136) { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PGE, true, true, true, true, true>>(), a, LayGG::K136_SMEM, p); }
-        else        { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PGE, true, true, true, true>>(), a, LayGG::AF_O, p); }
       } else if (useDyn) {
         if (ggK136) { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PGE, true, true, true, false, true>>(), a, LayGG::K136_SMEM, p); }
         else        { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PGE, true, true, true, false>>(), a, LayGG::AF_O, p); }
       } else if (ggFold && ggHacc) {
         if (ggK136) { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PGE, true, true, false, true, true>>(), a, LayGG::K136_SMEM, p); }
-        else        { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PGE, true, true, false, true>>(), a, LayGG::AF_O, p); }
       } else if (ggFold) {
         if (ggK136) { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PGE, true, true, false, false, true>>(), a, LayGG::K136_SMEM, p); }
         else        { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PGE, true, true, false, false>>(), a, LayGG::AF_O, p); }
-      } else {
+      } else if constexpr (GG_UNFOLDED) {
         static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PGE, true, false, false, false>>(), a, LayGG::SMEM, p);
       }
     } else if (k8) {
@@ -500,17 +507,15 @@ static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
       if (goE8 || gatherE8) { fprintf(stderr, "tu_launchGoutGin: goE8/gatherE8 requires ggFold && ggHacc\n"); exit(1); }
       if (useDyn && ggHacc) {
         if (ggK136) { static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PGE, true, true, true, true, true>>(), a, LayGG::K136_SMEM, p); }
-        else        { static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PGE, true, true, true, true>>(), a, LayGG::AF_O, p); }
       } else if (useDyn) {
         if (ggK136) { static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PGE, true, true, true, false, true>>(), a, LayGG::K136_SMEM, p); }
         else        { static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PGE, true, true, true, false>>(), a, LayGG::AF_O, p); }
       } else if (ggFold && ggHacc) {
         if (ggK136) { static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PGE, true, true, false, true, true>>(), a, LayGG::K136_SMEM, p); }
-        else        { static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PGE, true, true, false, true>>(), a, LayGG::AF_O, p); }
       } else if (ggFold) {
         if (ggK136) { static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PGE, true, true, false, false, true>>(), a, LayGG::K136_SMEM, p); }
         else        { static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PGE, true, true, false, false>>(), a, LayGG::AF_O, p); }
-      } else {
+      } else if constexpr (GG_UNFOLDED) {
         static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PGE, true, false, false, false>>(), a, LayGG::SMEM, p);
       }
     }
@@ -565,6 +570,7 @@ static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
 #else
         go(goutHotK<FGG<false, false, PG, true, true, false, false, false, true>>(), a, LayGG::SMEM, p);
 #endif
+#if defined(AF3_GG_FAST) && !AF3_GG_FAST
       } else if (k8 && q8) {
         static LF_TLS bool a = false;
         go(goutHotK<FGG<true, true, PG, true, false, false, false, false, true, false, 2, false, false, false, false, SEER>>(), a, LayGG::SMEM, p);
@@ -574,6 +580,7 @@ static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
         go(goutHotK<FGG<false, false, PG, true, false, false, false, false, true, false, 2, false, false, false, false, SEER>>(), a, LayGG::SMEM, p);
 #else
         go(goutHotK<FGG<false, false, PG, true, false, false, false, false, true>>(), a, LayGG::SMEM, p);
+#endif
 #endif
       } else { fprintf(stderr, "biased goutgGin90K: packed K8 requires Q8\n"); std::exit(1); }
       return;
@@ -625,9 +632,6 @@ static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
       if (ggK136) {
         if (pk) { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PG, true, true, false, true, true, true, true, 2, false, false, false, false, SEER>>(), a, LayGG::K136_SMEM, p); }
         else    { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PG, true, true, false, true, true, false, true, 2>>(), a, LayGG::K136_SMEM, p); }
-      } else {
-        if (pk) { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PG, true, true, false, true, false, true, true, 2>>(), a, LayGG::AF_O, p); }
-        else    { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PG, true, true, false, true, false, false, true, 2>>(), a, LayGG::AF_O, p); }
       }
       return;
     }
@@ -636,9 +640,6 @@ static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
       if (ggK136) {
         if (pk) { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PG, true, true, false, true, true, true, false, 2, false, false, false, false, SEER>>(), a, LayGG::K136_SMEM, p); }
         else    { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PG, true, true, false, true, true, false>>(), a, LayGG::K136_SMEM, p); }
-      } else {
-        if (pk) { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PG, true, true, false, true, false, true>>(), a, LayGG::SMEM, p); }
-        else    { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PG, true, true, false, true, false, false>>(), a, LayGG::SMEM, p); }
       }
     } else if (ggFold) {
       if (pk) {
@@ -648,7 +649,7 @@ static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
         if (ggK136) { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PG, true, true, false, false, true>>(), a, LayGG::K136_SMEM, p); }
         else        { static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PG, true, true, false, false>>(), a, LayGG::SMEM, p); }
       }
-    } else {
+    } else if constexpr (GG_UNFOLDED) {
       static LF_TLS bool a=false; go(goutHotK<FGG<true, true, PG, true, false, false, false>>(), a, LayGG::SMEM, p);
     }
   } else if (k8) {
@@ -672,14 +673,11 @@ static void launchGoutGinMode(bool useEdge, bool k8, bool q8, bool ggSm, bool gg
           if (pk) { static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PG, true, true, false, true, true, true>>(), a, LayGG::K136_SMEM, p); }
           else    { static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PG, true, true, false, true, true, false>>(), a, LayGG::K136_SMEM, p); }
         }
-      } else {
-        if (pk) { static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PG, true, true, false, true, false, true>>(), a, LayGG::SMEM, p); }
-        else    { static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PG, true, true, false, true, false, false>>(), a, LayGG::SMEM, p); }
       }
     } else if (ggFold) {
       if (ggK136) { static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PG, true, true, false, false, true>>(), a, LayGG::K136_SMEM, p); }
       else        { static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PG, true, true, false, false>>(), a, LayGG::SMEM, p); }
-    } else {
+    } else if constexpr (GG_UNFOLDED) {
       static LF_TLS bool a=false; go(goutHotK<FGG<false, false, PG, true, false, false, false>>(), a, LayGG::SMEM, p);
     }
   }
