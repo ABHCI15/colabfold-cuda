@@ -12,12 +12,7 @@
 
 namespace fl90 {
 
-#ifndef LF_FL16_4X2_MIN_N
-#define LF_FL16_4X2_MIN_N 449
-#endif
-#ifndef LF_FL16_4X2_MAX_N
-#define LF_FL16_4X2_MAX_N 640
-#endif
+// LF_FL16_4X2_MIN_N / LF_FL16_4X2_MAX_N defaults live in flash90_long.h.
 
 struct Div4x2 {
   int items = 0, qtp = 0, rotMode = 0;

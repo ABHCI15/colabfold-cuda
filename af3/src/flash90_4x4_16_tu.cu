@@ -1901,6 +1901,16 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
         }
       }
       if constexpr (!BT) {
+        // When LF_FL16_4X2_BS covers 449..576 (and LF_AF2_SP=0, since Seer16 starts at 961 and sp128 at 4097),
+        // launchStreamRows16_4x2BsTU catches every ungated call with n < fl16QwgMinN (577), so !QWG is unreachable.
+        constexpr bool UNGATED_4X2_NOQWG =
+            !GATED && (LF_FL16_4X2_BS != 0) && (LF_FL16_4X2_MIN_N <= 449) &&
+            (LF_FL16_4X2_MAX_N >= 576) && (LF_AF2_SP == 0) &&
+            (fl16Qwg != 0) && (fl16Bs3 != 0) && (fl16QwgMinN <= 577);
+        if constexpr (UNGATED_4X2_NOQWG) {
+          fprintf(stderr, "flash90_4x4: unreachable ungated 16b approx !QWG (n=%d, last=%d)\n", p.n, LAST);
+          exit(1);
+        } else {
         // With BS3 enabled, useQwg implies useBs3 and that branch already
         // returned. Avoid instantiating the unreachable QWG-only kernels.
         if constexpr (!fl16Bs3) {
@@ -1924,6 +1934,7 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
         }
         fprintf(stderr, "flash90_4x4: unreachable 16b !useBs3 (n=%d)\n", p.n);
         exit(1);
+        }
       }
     } else {
       if constexpr (LF_FL16_4X4_OPT || LAST == 64 || LAST == 32) {
@@ -1962,6 +1973,17 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
           return;
         }
       }
+      // When LF_FL16_4X2_BS covers 449..576, launchStreamRows16_4x2BsTU catches every ungated call with n < 577,
+      // and use16dQwgP8 / use16dQwgG2 catch every n >= 577 under LF_FL16_4X4_OPT.
+      constexpr bool UNGATED_4X2_EXACT_NOQWG =
+          !GATED && (LF_FL16_4X2_BS != 0) && (LF_FL16_4X2_MIN_N <= 449) &&
+          (LF_FL16_4X2_MAX_N >= 576) && (LF_AF2_SP == 0) &&
+          (LF_FL16_4X4_OPT != 0) && (fl16Qwg16 > 0) && (fl16Qwg16G2 > 0) &&
+          (fl16Bs3 != 0) && (fl16QwgMinN <= 577);
+      if constexpr (UNGATED_4X2_EXACT_NOQWG) {
+        fprintf(stderr, "flash90_4x4: unreachable ungated 16b exact !QWG (n=%d, last=%d)\n", p.n, LAST);
+        exit(1);
+      } else {
       // (with LF_FL16_4X4_OPT use16dQwgP8 is usePair8 here, and that branch has returned)
       if constexpr (!(LF_FL16_4X4_OPT && fl16Qwg16 > 0 && fl16Bs3 != 0)) {
         if (!st.on && usePair8) {
@@ -1986,6 +2008,7 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
       }
       fprintf(stderr, "flash90_4x4: unreachable 16d plain fallback (n=%d, bt=%d)\n", p.n, (int)BT);
       exit(1);
+      }
     }
   };
   auto goSp = [&](auto apTag, auto trimTag) {

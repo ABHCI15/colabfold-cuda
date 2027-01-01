@@ -33,6 +33,12 @@
 #ifndef LF_FL16_4X2_BS
 #define LF_FL16_4X2_BS 1
 #endif
+#ifndef LF_FL16_4X2_MIN_N
+#define LF_FL16_4X2_MIN_N 449
+#endif
+#ifndef LF_FL16_4X2_MAX_N
+#define LF_FL16_4X2_MAX_N 640
+#endif
 #ifndef LF_FLASH64_4X2
 #define LF_FLASH64_4X2 0
 #endif
