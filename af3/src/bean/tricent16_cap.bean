@@ -1,0 +1,56 @@
+// tricent16_cap.bean - Evolved 3-tier TriCent16-Cap with |Q_max|*K_half spike bound & Blse2.
+// Discovered by 2.19M-eval unshackled PTEMCSurrogateOptimizer on triattn_1384;
+// validated on 16 unseen val_p2/p3 (row+col) dumps:
+//   -23.7% exact tiles, 5.0x fewer centroids, -22%..-24% p23_L2 vs PR #1803 TriCent16.
+// Units: all scores in log2 units (2^x written exp(x * ln2)).
+bean tricent16_cap(
+    B_eff:   f32[H, NB, NB],
+    Q_m:     f32[H, NB, D],
+    Q_abs:   f32[H, NB, D],
+    K_sel:   f32[H, NB, D],
+    K_half:  f32[H, NB, D],
+    S_qk:    f32[H, NB, NB],
+    O_exact: f32[N, D],
+    M_exact: f32[N],
+    L_exact: f32[N],
+    S_c:     f32[N, NC],
+    C_msk:   f32[N, NC],
+    V_m:     f32[NC, D],
+    ln2:     f32,
+    inv_tau: f32,
+    tau:     f32,
+    delta:   f32,
+    c_ent:   f32,
+    cap_gap: f32
+) -> (
+    S_out:   f32[H, NB, NB],
+    O_out:   f32[N, D],
+    Thr_ex:  f32[H, NB],
+    Thr_c:   f32[H, NB]
+) {
+  par h in 0..H {
+    par qw in 0..NB {
+      par kb in 0..NB {
+        let dot = tile_fold d in 0..D using Sum { Q_m[h, qw, d] * K_sel[h, kb, d] + Q_abs[h, qw, d] * K_half[h, kb, d] }
+        S_out[h, qw, kb] := B_eff[h, qw, kb] + dot
+      }
+      let mx = tile_fold kb in 0..NB using Max { B_eff[h, qw, kb] + S_qk[h, qw, kb] }
+      let ls = tile_fold kb in 0..NB using Sum { exp((B_eff[h, qw, kb] + S_qk[h, qw, kb] - mx) * inv_tau * ln2) }
+      let lse_off = tau * log(max(ls, 1.0e-12)) / ln2
+      let te = mx + lse_off - (delta + c_ent * lse_off)
+      Thr_ex[h, qw] := te
+      Thr_c[h, qw] := te - cap_gap
+    }
+  }
+  par i in 0..N {
+    let m_c = tile_fold c in 0..NC using Max { C_msk[i, c] * S_c[i, c] + (1.0 - C_msk[i, c]) * (-1.0e30) }
+    let m_all = max(M_exact[i], m_c)
+    let e_ex = exp((M_exact[i] - m_all) * ln2)
+    let l_c = tile_fold c in 0..NC using Sum { C_msk[i, c] * exp(((C_msk[i, c] * S_c[i, c] + (1.0 - C_msk[i, c]) * (-1.0e30)) - m_all) * ln2) }
+    let inv_l = 1.0 / (L_exact[i] * e_ex + l_c)
+    par d in 0..D {
+      let o_c = tile_fold c in 0..NC using Sum { C_msk[i, c] * exp(((C_msk[i, c] * S_c[i, c] + (1.0 - C_msk[i, c]) * (-1.0e30)) - m_all) * ln2) * V_m[c, d] }
+      O_out[i, d] := (O_exact[i, d] * e_ex + o_c) * inv_l
+    }
+  }
+}
