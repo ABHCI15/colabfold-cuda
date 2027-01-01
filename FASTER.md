@@ -2234,6 +2234,21 @@ In the first H100 run three `--spatt` rows read slower. Warm folds, old and new 
 | #2036 `LF_FG2R_PVSKIP` 0, off | CUBEANS, CODEX | RTX 30 series and A10 | With the option compiled in, dense requests now use the ordinary tile loop, including the last partial tile. Only a sparse request can skip tiles. |
 | `tok90.cuh` | CODEX | Hopper build | Stop compiling 20 unreachable token attention kernels. Earlier branches already handle their cases at 7, 19 and 22 query tiles. |
 
+Batch 68 and Batch 69 folded the same inputs, and the output files were compared. Only pairs where both builds succeeded count as the same or different.
+
+| Check | Same | Different | Failed on both |
+|---|---:|---:|---|
+| H100, 84 folds | 84 | 0 | none |
+| H100, `--f32`, low memory and ESMFold2 | 96 | 0 | 10: out of memory or a `--memory` limit too small for the model |
+| Two H100s, `--gpus=2` | 16 | 0 | none |
+| A10, folds and small programs | 35 | 4: Mol-1 with `--approx=2` at 200 and 400 tokens, the rounding of #2093 | none |
+| A10, BioEmu-2 | 8 | 0 | none |
+| A100, folds, BioEmu-2 and low memory | 85 | 0 | 1: Boltz-2 at 1,000 tokens with `--memory=8` |
+
+With `--max-parallel-samples`, three short 8-bit OpenBind-0 jobs that stopped in Batch 68 now finish, and four other settings give the same bytes.
+
+Seven H100 rows read slower in single cold folds. Warm folds at 400 and 1,000 tokens, old and new in both orders, were between 0.2% faster and 0.9% slower, with no repeatable slowdown.
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
