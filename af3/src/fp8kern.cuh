@@ -212,7 +212,9 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 8 ? 2 : 3) gridIn8K(const
     const float* __restrict__ lnOffset, const F8* __restrict__ W8, float alpha, half* __restrict__ out, int n, size_t q0,
     size_t rows, bool tr, const F8* __restrict__ Wb8, float alphaB, half* __restrict__ bias, int heads, int stride, bool swap,
     const float* __restrict__ qb, uint8_t* __restrict__ kv8, uint8_t* __restrict__ vt8, size_t wlo, size_t whi) {
-#if LF_P8_DEVICE
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  __trap();  // Both AF2 and AF3 require fp8Tensor(), which excludes 9.0.
+#elif LF_P8_DEVICE
   constexpr int C = 128, NQ = 512, NC = 64, R = 16 * WARPS, NTH = 32 * WARPS, LDW = NC + 8, KS = C / 32;
   extern __shared__ __align__(16) unsigned char smem[];
   unsigned char* Wst = smem;                                 // two stages of [NC n][C k] bytes
@@ -412,7 +414,9 @@ template <int WM, int WN, int MT, int NT2, int KC, int ST> constexpr int tp8Smem
 template <int WM, int WN, int MT, int NT2, int KC, int ST, int MINB>
 __global__ void __launch_bounds__(WM * WN * 32, MINB) triProd8K(const F8* __restrict__ a, const F8* __restrict__ b, __nv_bfloat16* __restrict__ p,
     int np, int ld, size_t csA, int ldC, size_t csC, float alpha, int tm, int tn, int tilesM, int tilesN) {
-#if LF_P8_DEVICE
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  __trap();  // triProd8Takes admits only 89, 120 and 121.
+#elif LF_P8_DEVICE
   constexpr int RA = WM * MT * 16, RB = WN * NT2 * 16, NTH = WM * WN * 32, CP = KC / 16, STAGE = (RA + RB) * KC;
   static_assert(CP == 2 || CP == 4 || CP == 8, "a stage row is 2, 4 or 8 pieces of 16 bytes");
   extern __shared__ __align__(16) unsigned char smem[];
@@ -501,7 +505,9 @@ __global__ void __launch_bounds__(128, 4) triIn8K(const float* __restrict__ pair
     const float* __restrict__ lnScale, const float* __restrict__ lnOffset, const F8* __restrict__ Wt8, float alpha,
     F8* __restrict__ a, F8* __restrict__ b, T2* __restrict__ t2, int n, int np, size_t cs,
     const float* __restrict__ bias, Rect rm) {
-#if LF_P8_DEVICE
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  __trap();  // Both AF2 and AF3 require fp8Tensor(), which excludes 9.0.
+#elif LF_P8_DEVICE
   constexpr int C = 128, WARPS = 4, MT = 2, NC = 16, CH = NC / 2, R = 16 * WARPS * MT, NTH = 32 * WARPS, KS = C / 32, LDT = R + 8;
   constexpr size_t STAGE = (size_t)2 * NC * C;        // two e4m3 tiles [16 n][C k]
   const unsigned pp = rm.J ? (unsigned)rm.size : (unsigned)np * (unsigned)np;
@@ -688,7 +694,9 @@ template <int WM, class PT, bool SWIGLU = false>
 __global__ void __launch_bounds__(WM * 64, WM == 4 ? 2 : 1) pairTransition8K(float* __restrict__ xf, const float* __restrict__ lnScale,
     const float* __restrict__ lnOffset, const F8* __restrict__ W1t, const void* __restrict__ W2p, size_t rows, int I,
     const float* __restrict__ b1, const float* __restrict__ b2, float s1, float s2) {
-#if LF_P8_DEVICE
+#if defined(__CUDA_ARCH_FEAT_SM90_ALL)
+  __trap();  // Both AF2 and AF3 require fp8Tensor(), which excludes 9.0.
+#elif LF_P8_DEVICE
   // SWIGLU (AF3's lineage): the HYBRID form - W1t [2 I][C] e4m3 (a's rows then b's), no biases, h = a sigmoid(a) b written
   // f16 and the second GEMM on f16 MMAs over W2 f16 as stored ([I][C], W2p, s2 1): the intermediate in e4m3 was the whole
   // of a 3x trunk deviation whatever its scale (dev/af3.md). Else (AlphaFold 2's) ReLU(a + b1) with b2, the intermediate
