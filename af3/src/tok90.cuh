@@ -8,6 +8,7 @@
 // and the row sum l in f32 ALU registers overlapped with P V (no mmaL or ONES buffer), freeing SMEM for NST = 4 stages.
 #pragma once
 #include "kshard.h"
+#include "tok90_vt8.h"
 #include <atomic>
 #if !defined(LF_TOK90_TU)
 #include "flash90.cuh"
@@ -9708,7 +9709,12 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
 #endif
 #if defined(LF_TOK90_TU) && !defined(LF_TOK90_SPLIT_VT8) && !defined(LF_TOK90_SPLIT_E8)
   if (tokVt8Takes(QT, rows, heads, sms, usePvHacc && approxOn)) {
+#if LF_TOK90_PV8T
     tu_run2x2_vt8(qkvg, bias, stride, out, n, heads, rows, scale, qBias, gStream, gPdl);
+#else
+    fprintf(stderr, "tok90: a VT8 caller requires --define=LF_TOK90_PV8T=1\n");
+    lfExit(1);
+#endif
     return;
   }
   if (TOK90_E8 > 0.f) {
