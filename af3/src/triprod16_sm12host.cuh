@@ -3,11 +3,26 @@
 #pragma once
 #include "triprod16_sm12.h"
 #if LF_TRIPROD16_SM12 && defined(LF_AF3_MAIN_TU)
+#if LF_TRIPROD16_SM12_ENV
+#include <cstdlib>
+#endif
 
 namespace triprod16sm12 {
 
+inline bool runtimeEnabled() {
+#if LF_TRIPROD16_SM12_ENV
+  static const bool on = [] {
+    const char* v = std::getenv("LF_TRIPROD16_SM12");
+    return (!v || !*v) ? true : (std::atoi(v) != 0);
+  }();
+  return on;
+#else
+  return true;
+#endif
+}
+
 inline void warmIfNeeded() {
-  if (capturingNow()) return;
+  if (!runtimeEnabled() || capturingNow()) return;
   const int cc = ccOf();
   if (cc != 120 && cc != 121) return;
   int dev = 0;
@@ -18,6 +33,7 @@ inline void warmIfNeeded() {
 
 inline bool tryContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int C, float alpha,
                           const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p, cudaStream_t stream) {
+  if (!runtimeEnabled() || (np & 15) != 0 || alpha == 0.f) return false;
   const int cc = ccOf();
   if (cc != 120 && cc != 121) return false;
   warmIfNeeded();
@@ -26,6 +42,7 @@ inline bool tryContractTN(int np, int ldA, size_t csA, int ldC, size_t csC, int 
 
 inline bool tryContractBf16(bool outgoing, int np, size_t cs, int C, float alpha,
                             const __nv_bfloat16* a, const __nv_bfloat16* b, __nv_bfloat16* p, cudaStream_t stream) {
+  if (!runtimeEnabled() || (np & 15) != 0 || alpha == 0.f) return false;
   const int cc = ccOf();
   if (cc != 120 && cc != 121) return false;
   warmIfNeeded();

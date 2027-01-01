@@ -10,7 +10,9 @@
 //       ST=3, zero-SMEM 4-lane butterfly epilogue.
 //       Tiles: 128x128x32 (4 warps, 2 CTAs/SM, 50,048 B) for np <= 640; 128x256x32 (8 warps, 1 CTA/SM, 74 KB) for np > 640.
 //   - Exact sequential k=0..np-1 accumulation via mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32
-//     (zero Split-K, TMA hardware OOB zero-fill -> 0-ULP bit-identical to cuBLASLt BF16).
+//     (zero Split-K, TMA hardware OOB zero-fill -> 0-ULP bit-identical to cuBLASLt BF16 for all np % 16 == 0;
+//     for unpadded np % 16 != 0, CUTLASS orders the k_residue slice differently giving <=1 BF16 ULP diff
+//     where both are equally accurate vs FP64).
 //   - Strictly arch-guarded by __CUDA_ARCH_FEAT_SM120_ALL || __CUDA_ARCH_FEAT_SM121_ALL so non-Blackwell
 //     and plain sm_120 builds compile to clean empty stubs with 0 warnings, 0 B stack, and 0 B spills.
 #include "triprod16_sm12.h"

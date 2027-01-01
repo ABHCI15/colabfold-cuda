@@ -1,5 +1,7 @@
 // triprod16_sm12.h - Blackwell (sm_120a / sm_121a: RTX PRO 6000, RTX 5090, DGX Spark GB10)
-// 0-ULP bit-exact 3D TMA BF16 batched triangle contraction (both TN outgoing and NT incoming).
+// 3D TMA BF16 batched triangle contraction (both TN outgoing and NT incoming).
+// Bit-exact (0-ULP) to cuBLASLt BF16 for all np % 16 == 0 (100% of AF3 n >= 200 shapes via triPlane16);
+// AF3 host dispatch (triprod16_sm12host.cuh) gates on (np & 15) == 0 && alpha != 0.f.
 //
 // Dedicated translation unit (triprod16_sm12_tu.cu) so non-Blackwell builds and
 // --define=LF_TRIPROD16_SM12=0 emit 0 symbols and leave af3.o SASS untouched.
@@ -12,11 +14,20 @@
 #include <cstddef>
 #include <cstdint>
 
+// Default OFF (LF_TRIPROD16_SM12=0) per CLAUDE.md until timed on a second >=150-SM Blackwell card.
+// Build with --define=LF_TRIPROD16_SM12=1 to opt in; when enabled, runtime LF_TRIPROD16_SM12=0/1
+// selects cuBLASLt vs triprod16_sm12 in the same binary (disable getenv with --define=LF_TRIPROD16_SM12_ENV=0).
 #ifndef LF_TRIPROD16_SM12
-#define LF_TRIPROD16_SM12 1
+#define LF_TRIPROD16_SM12 0
 #endif
 #if LF_TRIPROD16_SM12 != 0 && LF_TRIPROD16_SM12 != 1
 #error "LF_TRIPROD16_SM12 must be 0 or 1"
+#endif
+#ifndef LF_TRIPROD16_SM12_ENV
+#define LF_TRIPROD16_SM12_ENV LF_TRIPROD16_SM12
+#endif
+#if LF_TRIPROD16_SM12_ENV != 0 && LF_TRIPROD16_SM12_ENV != 1
+#error "LF_TRIPROD16_SM12_ENV must be 0 or 1"
 #endif
 #ifndef LF_TRIPROD16_SM12_MIN_SMS
 #define LF_TRIPROD16_SM12_MIN_SMS 150
