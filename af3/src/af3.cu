@@ -2913,9 +2913,23 @@ static int foldMain(int argc, char** argv) {
       matrixjson::Task<ContactReady>& f;
       ~WaitContact() { if (f.valid()) f.wait(); }
     } waitContact{contactFuture};
-    if (!sharded(t) && needContact) {
+#if LF_CONTACT_OVERLAP
+    // Only a resident pair with an ordinary distogram and enough room for both
+    // its full logits and the diffusion preparation. shortPair also gates parking.
+    const bool deferContacts = needContact && mg::WORLD == 1 && !sharded(t) && keptLo < 0 &&
+        !loadEmbeddings && !savePair && !saveDisto && framesDir.empty() && !STAGES &&
+        !LF_DISTO_CONTACT_FUSED && !M.flag("trunk.dialect.structuralTokens") &&
+        M.has("batch.contactClasses") && t.pair && t.pairMask && t.C == 128 && t.n <= 1024 &&
+        !hasW("trunk.distogram.hidden") && M.meta("trunk.distogram.bins") == 64 &&
+        !SCRATCH_NS && !SCRATCH_TALLY && !shortPair(pairs, t.C) && !capturingNow() &&
+        roomFor((size_t)8 << 30);
+#else
+    constexpr bool deferContacts = false;
+#endif
+    auto requestContacts = [&] {
+      if (sharded(t) || !needContact) return;
       size_t cPairs = 0;
-      if (!M.flag("trunk.dialect.structuralTokens") && contactProbabilitiesAsync(t, contactAsyncBuf, cPairs)) {
+      if (!M.flag("trunk.dialect.structuralTokens") && contactProbabilitiesAsync(t, contactAsyncBuf, cPairs, deferContacts)) {
         cudaEvent_t ev = contactAsyncBuf.ev;
         const float* pin = contactAsyncBuf.pin;
         contactFuture = matrixjson::spawn([ev, pin, cPairs, detailContacts, n = t.n]() -> ContactReady {
@@ -2928,7 +2942,8 @@ static int foldMain(int argc, char** argv) {
       } else {
         contact = contactProbabilities(t);
       }
-    }
+    };
+    if (!deferContacts) requestContacts();
     // ...and their text, the same in every sample's file: rendered once, on a thread beside the diffusion (each sample's
     // writer rendered its own, half of what the fold waited for after its last confidence head)
     std::shared_future<std::vector<std::string>> contactText;
@@ -2946,7 +2961,7 @@ static int foldMain(int argc, char** argv) {
       if (detailContacts && !contact.empty() && !contactText.valid())
         contactText = matrixjson::spawn([&contact, n = t.n] { return matrixText2(contact.data(), n); }).share();
     };
-    if (!contactFuture.valid()) renderContacts();
+    if (!deferContacts && !contactFuture.valid()) renderContacts();
     // --save-embeddings / --save-distogram: what AF3's --save_embeddings and --save_distogram write -
     // the trunk's final single (tokens x 384) and pair (tokens x tokens x 128) representations, and
     // the distogram head's probabilities (tokens x tokens x bins) - as .npy files beside the structure
@@ -3157,6 +3172,26 @@ static int foldMain(int argc, char** argv) {
     DiffusionFold& df = *dfPtr;
     AtExit dfGuard{ [&df] { diffdrv::destroyGraph(df, true); } };
     const bool pairParked = !structural && dP == nullptr;
+#if LF_CONTACT_OVERLAP
+    // After the trunk scratch barrier, before the first prepare(). The pair and
+    // mask stay read-only through the join. Prefixes bypass shared scratch slots.
+    if (deferContacts) {
+      if (pairParked || dP != t.pair) lfFailJob("output contacts lost their resident pair");
+      (void)Idev("batch.contactClasses");
+      SideStream& streams = sideStream();
+      CK(cudaEventRecord(streams.ev[0], STREAM));
+      Side side(streams.ev[0], streams.ev[1]);
+      {
+        const char* prev = SCRATCH_NS;
+        AtExit restore{ [prev] { SCRATCH_NS = prev; } };
+        SCRATCH_NS = "@contact.";
+        requestContacts();
+      }
+      side.join(LF_CONTACT_OVERLAP == 2);
+      if (proc().mem) fprintf(stderr, "  output contacts on side stream (%s)\n",
+                               LF_CONTACT_OVERLAP == 1 ? "overlap" : "joined control");
+    }
+#endif
     auto prepare = [&] {
     diffdrv::prepare(df, dS, dP, dTf, dSeq, nD, structural ? st.pair16 : TRUNK_PAIR16, low16);
     // (several GPUs, the diffusion run whole on each: the gathered pair is read by nothing past its preparation - the
@@ -3170,7 +3205,13 @@ static int foldMain(int argc, char** argv) {
     // ...and the encoder's per-token-pair projection and its pair MLP's temporaries, which only its preparation
     // reads (folded into the atom pairs' conditioning): held through every step they were 8.8 GB of the
     // sampler's peak at 10761 tokens (branch tier2-host-pair)
+#if LF_CONTACT_OVERLAP
+    // The normal preparation cleanup drains the device before freeing matched
+    // buffers. It also joins the contact copy before any later pair parking.
+    releaseScratch({ "dt.pn", "dt.flat", "enc.tpln", "enc.tp", "enc.h1", "enc.h2", "@contact." });
+#else
     releaseScratch({ "dt.pn", "dt.flat", "enc.tpln", "enc.tp", "enc.h1", "enc.h2" });
+#endif
     // ...and on a card short of room the conditioning pair itself: the steps read the precomputed
     // single conditioning, the prepared encoder and the cached logits, never the pair (DCACHE stays
     // ready - its single base is what a later batch's precompute reads)

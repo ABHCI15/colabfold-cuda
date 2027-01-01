@@ -6031,17 +6031,25 @@ inline std::vector<float> contactProbabilities(Trunk& t) {
 }
 // Async contact probabilities: enqueue the device result, pinned D2H and event without
 // blocking the host thread so prepareDiffusion can start immediately and host JSON rendering runs behind diffusion.
+// Output contacts only (AHMED). 1 overlaps the side stream with preparation.
+// 2 submits the same work on the same stream, but inserts a wait for comparison.
+#ifndef LF_CONTACT_OVERLAP
+#define LF_CONTACT_OVERLAP 0
+#endif
+#if LF_CONTACT_OVERLAP < 0 || LF_CONTACT_OVERLAP > 2
+#error "LF_CONTACT_OVERLAP must be 0, 1 or 2"
+#endif
 struct ContactAsyncBuf {
   float* pin = nullptr;
   size_t cap = 0;
   cudaEvent_t ev = nullptr;
   bool recorded = false;
 };
-inline bool contactProbabilitiesAsync(Trunk& t, ContactAsyncBuf& buf, size_t& outPairs) {
+inline bool contactProbabilitiesAsync(Trunk& t, ContactAsyncBuf& buf, size_t& outPairs, bool pinFirst = false) {
   outPairs = 0;
   if (!M.has("batch.contactClasses")) return false;
   const size_t pairs = (size_t)t.n * t.n;
-  float* out = contactProbabilitiesDevice(t, pairs);
+  float* out = pinFirst ? nullptr : contactProbabilitiesDevice(t, pairs);
   if (buf.recorded && buf.ev) CK(cudaEventSynchronize(buf.ev));
   if (buf.cap < pairs) {
     if (buf.pin) CK(cudaFreeHost(buf.pin));
@@ -6049,6 +6057,8 @@ inline bool contactProbabilitiesAsync(Trunk& t, ContactAsyncBuf& buf, size_t& ou
     buf.cap = pairs;
   }
   if (!buf.ev) CK(cudaEventCreateWithFlags(&buf.ev, cudaEventDisableTiming));
+  // On the side stream allocate the pinned destination before queuing the projection.
+  if (pinFirst) out = contactProbabilitiesDevice(t, pairs);
   CK(cudaMemcpyAsync(buf.pin, out, pairs * sizeof(float), cudaMemcpyDeviceToHost, STREAM));
   CK(cudaEventRecord(buf.ev, STREAM));
   buf.recorded = true;
