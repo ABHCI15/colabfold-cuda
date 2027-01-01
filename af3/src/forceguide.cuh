@@ -1115,8 +1115,8 @@ inline const float* guideContacts(const float* d, size_t atoms, int step, int st
       // the planar double bonds: a flat bottom on |phi| with no lower bound, two impropers a bond
       if (planarIt)
         for (size_t k = 0; k + 5 < pl.six.size(); k += 6)
-          lf::pxproject::planarGradient(&pl.six[k], x, upd.data(), G.planarBuffer, G.planarWeight,
-                                        grad.data());
+          if (lf::pxproject::planarGradient(&pl.six[k], x, upd.data(), G.planarBuffer, G.planarWeight, grad.data()) < 0)
+            lfFailJob("non-finite planar bond gradient during refinement");
 #endif
       // the inter-chain bonds first: each pair on its own, no grouping, weight applied here
       if (connIt)
