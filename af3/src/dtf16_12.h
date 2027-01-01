@@ -12,11 +12,29 @@
 #ifndef LF_DT_F16_UP_SM12
 #define LF_DT_F16_UP_SM12 0  // 1: native sm_120a TMA FP16-F32 fused 2-way & 3-way SwiGLU; 0: off (single-card opt-in)
 #endif
+#if LF_DT_F16_UP_SM12 != 0 && LF_DT_F16_UP_SM12 != 1
+#error "LF_DT_F16_UP_SM12 must be 0 or 1"
+#endif
+#ifndef LF_DT_F16_UP_SM12_TEST_ENV
+#define LF_DT_F16_UP_SM12_TEST_ENV 0  // 1: allow LF_DT_F16_UP_SM12 env kill-switch; 0: zero getenv()
+#endif
+#if LF_DT_F16_UP_SM12_TEST_ENV != 0 && LF_DT_F16_UP_SM12_TEST_ENV != 1
+#error "LF_DT_F16_UP_SM12_TEST_ENV must be 0 or 1"
+#endif
 #ifndef LF_DT_F16_BN192_SM12
 #define LF_DT_F16_BN192_SM12 0  // 1: 64x192 2-CTA ST=3 TMA tile on >=170 SMs; 0: off (single-card opt-in)
 #endif
+#if LF_DT_F16_BN192_SM12 != 0 && LF_DT_F16_BN192_SM12 != 1
+#error "LF_DT_F16_BN192_SM12 must be 0 or 1"
+#endif
+#ifndef LF_DT_F16_BN192_SM12_TEST_ENV
+#define LF_DT_F16_BN192_SM12_TEST_ENV 0  // 1: allow LF_DT_F16_BN192_SM12 env kill-switch; 0: zero getenv()
+#endif
+#if LF_DT_F16_BN192_SM12_TEST_ENV != 0 && LF_DT_F16_BN192_SM12_TEST_ENV != 1
+#error "LF_DT_F16_BN192_SM12_TEST_ENV must be 0 or 1"
+#endif
 #if LF_DT_F16_SM12
-#if LF_DT_F16_UP_SM12 || LF_DT_F16_BN192_SM12
+#if (LF_DT_F16_UP_SM12 && LF_DT_F16_UP_SM12_TEST_ENV) || (LF_DT_F16_BN192_SM12 && LF_DT_F16_BN192_SM12_TEST_ENV)
 #include <cstdlib>
 #endif
 #include <cuda_fp16.h>
@@ -27,20 +45,28 @@ namespace dtf16_12 {
 
 #if LF_DT_F16_UP_SM12
 inline bool upRuntimeOn() {
+#if LF_DT_F16_UP_SM12_TEST_ENV
   static const bool on = [] {
     const char* s = std::getenv("LF_DT_F16_UP_SM12");
     return !s || std::atoi(s) != 0;
   }();
   return on;
+#else
+  return true;
+#endif
 }
 #endif
 #if LF_DT_F16_BN192_SM12
 inline bool bn192RuntimeOn() {
+#if LF_DT_F16_BN192_SM12_TEST_ENV
   static const bool on = [] {
     const char* s = std::getenv("LF_DT_F16_BN192_SM12");
     return !s || std::atoi(s) != 0;
   }();
   return on;
+#else
+  return true;
+#endif
 }
 // Returns true iff 64x192 BN192 tile is runtime-enabled and prepared on the current device.
 LF_SM120_FALSE(bool bn192Ready());

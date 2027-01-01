@@ -540,8 +540,9 @@ bool launchGemm(const half* X, const half* Wt, half* Y, int M, int N, int K, int
   const int t3 = ((M + 127) / 128) * ((N + 127) / 128);
 
 #if LF_DT_F16_WAVE12
-  // Recalibrated sm_120a wave costs (ST=2 3-CTA 64x128/96x96 vs ST=3 2-CTA 96x128/128x128),
-  // gated to high-SM sm_120 (sms >= 170: RTX 5090 / PRO 6000); sms == 70 and 148 keep stock weights.
+  // Recalibrated sm_120a wave costs (ST=2 3-CTA 64x128/96x96 vs ST=3 2-CTA 96x128/128x128;
+  // upstream commits 9abde05a4 / 9d9e84e89), gated to high-SM sm_120 (sms >= 170: RTX 5090 /
+  // PRO 6000); sms == 70 and 148 keep stock weights.
   const bool wave12 = (sms >= 170);
   const int c0 = wave12 ? waveCost3(sms, t0, 155, 240, 340) : waveCost3(sms, t0, 155, 238, 318);
   const int c1 = wave12 ? waveCost2(sms, t1, 150, 260)      : waveCost2(sms, t1, 150, 285);
@@ -559,6 +560,9 @@ bool launchGemm(const half* X, const half* Wt, half* Y, int M, int N, int K, int
   if (c2 < best) { pick = 2; best = c2; }
   if (c3 < best) { pick = 3; best = c3; }
 #if LF_DT_F16_BN192_SM12
+  // 64x192 2-CTA ST=3 wave costs (170, 305) measured on NVIDIA RTX PRO 6000 Blackwell Server
+  // (sm_120a, 188 SMs, 300 W SW cap, CUDA 12.9.86) on M=1000..5000, N=768/1536/3072/4608, K=768
+  // relative to the existing upstream wave12 scale (150/260 for 96x128, 185/315 for 128x128).
   int t4 = 0;
   if (bn192Ready() && sms >= 170 && N >= 192 && (N % 192) == 0) {
     t4 = ((M + 63) / 64) * (N / 192);
@@ -628,6 +632,8 @@ bool launchUpSwiglu2(const half* X, const half* Wt, half* Y, int M, int I, int K
   const int t1 = ((M + 95) / 96) * nTiles;
   const int t2 = ((M + 127) / 128) * nTiles;
   const int t3 = ((M + 159) / 160) * nTiles;
+  // 2-way fused SwiGLU inherits upstream wave12 tile costs (64x128/96x128/128x128); 160x128 ST=2
+  // costs (200, 370) measured on RTX PRO 6000 (188 SMs, 300 W SW cap, CUDA 12.9.86) at I=1536, K=768.
   const bool wave12 = (sms >= 170);
   const int c0 = wave12 ? waveCost3(sms, t0, 145, 215, 335) : waveCost3(sms, t0, 135, 205, 280);
   const int c1 = wave12 ? waveCost2(sms, t1, 150, 260)      : waveCost2(sms, t1, 150, 285);
@@ -686,6 +692,9 @@ bool launchUpSwiglu3(const half* X, const half* Wt, half* Y, int M, int I, int K
   if (sms <= 0) return false;
   const int t0 = ((M + 95) / 96) * (I / 32);
   if (t0 < (sms * 2) / 3) return false;
+  // 3-way fused SwiGLU (Boltz-2) tile costs (96x96 3C vs 64/96/128x192 2C) measured on
+  // NVIDIA RTX PRO 6000 Blackwell Server (188 SMs, 300 W SW cap, CUDA 12.9.86) at M=1000..5000,
+  // I=1536 (N=4608), K=768 on the same relative unit scale as upstream wave12.
   int pick = 0, best = waveCost3(sms, t0, 150, 235, 340);
   int t1 = 0, t2 = 0, t3 = 0;
   if ((I & 63) == 0) {
