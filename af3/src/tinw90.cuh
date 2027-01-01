@@ -3056,9 +3056,16 @@ static void launchRun8Impl(int mode, bool t2E8, bool e8, bool usePP, bool pairBf
   if (mode == 2) {
     using LR = LayR<C>;
     const unsigned gridR = (unsigned)std::min(p.rowTiles, sms);
+    // triInGemm hands run() the pair at 320 and 448 channels always, at 384 and 512 only with 8-bit planes; and 8-bit planes
+    // with the pair are mode 3's (use256). So here the fused layer norm means 320 or 448 channels and 16-bit planes.
+    constexpr bool LN = C == 320 || C == 448;
+    if (pairBf != LN || (e8 && LN)) {
+      fprintf(stderr, "tinw90::tu_launchRun8: no such form, C=%d e8=%d pairBf=%d\n", C, (int)e8, (int)pairBf);
+      exit(1);
+    }
     if (dp) {
       constexpr size_t bytes = LR::SMEM + 2 * LR::OUT_B;
-      if (pairBf) {
+      if constexpr (LN) {
         static LF_TLS bool a = false;
         lf_tu::setSmemOnce((tinw90RK<C, false, PlaneParams, true>), a, bytes, "tinw90RK<direct,LN>");
         tinw90RK<C, false, PlaneParams, true><<<gridR, 256, bytes, stream>>>(*dp);
@@ -3069,26 +3076,18 @@ static void launchRun8Impl(int mode, bool t2E8, bool e8, bool usePP, bool pairBf
       }
       return;
     }
-    if (e8) {
-      if (pairBf) {
-        static LF_TLS bool a = false;
-        lf_tu::setSmemOnce((tinw90RK<C, true, Params, true>), a, (size_t)LR::SMEM, "tinw90::tinw90RK<e4m3,LN>");
-        tinw90RK<C, true, Params, true><<<gridR, 256, LR::SMEM, stream>>>(p);
-      } else {
-        static LF_TLS bool a = false;
-        lf_tu::setSmemOnce((tinw90RK<C, true, Params, false>), a, (size_t)LR::SMEM, "tinw90::tinw90RK<e4m3>");
-        tinw90RK<C, true, Params, false><<<gridR, 256, LR::SMEM, stream>>>(p);
-      }
+    if constexpr (LN) {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((tinw90RK<C, false, Params, true>), a, (size_t)LR::SMEM, "tinw90::tinw90RK<LN>");
+      tinw90RK<C, false, Params, true><<<gridR, 256, LR::SMEM, stream>>>(p);
+    } else if (e8) {
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((tinw90RK<C, true, Params, false>), a, (size_t)LR::SMEM, "tinw90::tinw90RK<e4m3>");
+      tinw90RK<C, true, Params, false><<<gridR, 256, LR::SMEM, stream>>>(p);
     } else {
-      if (pairBf) {
-        static LF_TLS bool a = false;
-        lf_tu::setSmemOnce((tinw90RK<C, false, Params, true>), a, (size_t)LR::SMEM, "tinw90::tinw90RK<LN>");
-        tinw90RK<C, false, Params, true><<<gridR, 256, LR::SMEM, stream>>>(p);
-      } else {
-        static LF_TLS bool a = false;
-        lf_tu::setSmemOnce((tinw90RK<C, false, Params, false>), a, (size_t)LR::SMEM, "tinw90::tinw90RK");
-        tinw90RK<C, false, Params, false><<<gridR, 256, LR::SMEM, stream>>>(p);
-      }
+      static LF_TLS bool a = false;
+      lf_tu::setSmemOnce((tinw90RK<C, false, Params, false>), a, (size_t)LR::SMEM, "tinw90::tinw90RK");
+      tinw90RK<C, false, Params, false><<<gridR, 256, LR::SMEM, stream>>>(p);
     }
     return;
   }

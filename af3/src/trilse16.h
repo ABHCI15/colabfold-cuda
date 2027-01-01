@@ -36,6 +36,93 @@
 #if LF_TRILSE16_SKIP_CONF < -1
 #error "LF_TRILSE16_SKIP_CONF must be >= -1"
 #endif
+// TriCent16-Cap (opt-in 3-tier exact / capped centroid / drop with |Q_max|*K_half + Blse2).
+// Discovered by 2.19M-eval unshackled PTEMCSurrogateOptimizer (EVO_cent16_cap@0.207 no_dist cap=4.0).
+// Default OFF (LF_TRICENT16_CAP=0 -> 0-byte exact parity with TriCent16 #1803).
+#ifndef LF_TRICENT16
+#define LF_TRICENT16 0
+#endif
+#ifndef LF_TRICENT16_CAP
+#define LF_TRICENT16_CAP 0
+#endif
+#if LF_TRICENT16_CAP != 0 && LF_TRICENT16_CAP != 1
+#error "LF_TRICENT16_CAP must be 0 or 1"
+#endif
+#if LF_TRICENT16_CAP && !LF_TRICENT16
+#error "LF_TRICENT16_CAP=1 requires LF_TRICENT16=1"
+#endif
+#if LF_TRICENT16_CAP
+#ifndef LF_TRILSE16_DELTA_MILLI
+#define LF_TRILSE16_DELTA_MILLI 16000
+#endif
+#ifndef LF_TRILSE16_TAU_MILLI
+#define LF_TRILSE16_TAU_MILLI 2406
+#endif
+#ifndef LF_TRILSE16_ALPHA_MILLI
+#define LF_TRILSE16_ALPHA_MILLI 128
+#endif
+#ifndef LF_TRILSE16_BLSE_MILLI
+#define LF_TRILSE16_BLSE_MILLI 1967
+#endif
+#ifndef LF_TRILSE16_BLSE2_MILLI
+#define LF_TRILSE16_BLSE2_MILLI -185
+#endif
+#ifndef LF_TRILSE16_BMEAN_MILLI
+#define LF_TRILSE16_BMEAN_MILLI 1196
+#endif
+#ifndef LF_TRILSE16_BSTD_MILLI
+#define LF_TRILSE16_BSTD_MILLI 326
+#endif
+#ifndef LF_TRILSE16_BQMAX_MILLI
+#define LF_TRILSE16_BQMAX_MILLI -691
+#endif
+#ifndef LF_TRILSE16_BKMAX_MILLI
+#define LF_TRILSE16_BKMAX_MILLI -536
+#endif
+#ifndef LF_TRILSE16_CENT_MILLI
+#define LF_TRILSE16_CENT_MILLI -423
+#endif
+#ifndef LF_TRICENT16_CAPGAP_MILLI
+#define LF_TRICENT16_CAPGAP_MILLI 4000
+#endif
+#ifndef LF_TRICENT16_KM_SEL_MILLI
+#define LF_TRICENT16_KM_SEL_MILLI 1064
+#endif
+#ifndef LF_TRICENT16_KMID_SEL_MILLI
+#define LF_TRICENT16_KMID_SEL_MILLI 370
+#endif
+#ifndef LF_TRICENT16_QMAXH_MILLI
+#define LF_TRICENT16_QMAXH_MILLI 379
+#endif
+#ifndef LF_TRICENT16_CKM_MILLI
+#define LF_TRICENT16_CKM_MILLI 831
+#endif
+#ifndef LF_TRICENT16_CKMID_MILLI
+#define LF_TRICENT16_CKMID_MILLI 684
+#endif
+#ifndef LF_TRICENT16_CBLSE_MILLI
+#define LF_TRICENT16_CBLSE_MILLI 726
+#endif
+#ifndef LF_TRICENT16_CBMEAN_MILLI
+#define LF_TRICENT16_CBMEAN_MILLI 685
+#endif
+#ifndef LF_TRICENT16_CBSTD_MILLI
+#define LF_TRICENT16_CBSTD_MILLI 0
+#endif
+#ifndef LF_TRICENT16_CBMAX_MILLI
+#define LF_TRICENT16_CBMAX_MILLI 0
+#endif
+#ifndef LF_TRICENT16_CLOGK_MILLI
+#define LF_TRICENT16_CLOGK_MILLI 0
+#endif
+#ifndef LF_TRICENT16_CBIAS_MILLI
+#define LF_TRICENT16_CBIAS_MILLI 5154
+#endif
+#ifndef LF_TRICENT16_CTAU_MILLI
+#define LF_TRICENT16_CTAU_MILLI 1453
+#endif
+#endif
+
 #ifndef LF_TRILSE16_DELTA_MILLI
 #define LF_TRILSE16_DELTA_MILLI 8600
 #endif
@@ -71,13 +158,13 @@
 #if LF_TRILSE16_SUB != 0 && LF_TRILSE16_SUB != 1
 #error "LF_TRILSE16_SUB must be 0 or 1"
 #endif
+#if LF_TRICENT16_CAP && LF_TRILSE16_SUB
+#error "LF_TRICENT16_CAP and LF_TRILSE16_SUB are mutually exclusive"
+#endif
 
 // TriCent16 (opt-in exact-token + true-Q tile-centroid hybrid softmax inside TriLSE16).
 // Default OFF (LF_TRICENT16=0 -> 0-byte exact parity with TriLSE16 #1591/#1707).
 // Evolved defaults when LF_TRICENT16=1 are pure-linear ID=53 (M1/Q64).
-#ifndef LF_TRICENT16
-#define LF_TRICENT16 0
-#endif
 #ifndef LF_TRICENT16_CKM_MILLI
 #define LF_TRICENT16_CKM_MILLI 306
 #endif
@@ -192,6 +279,10 @@ struct WorkLayout {
   size_t offKCent;
   size_t offVMean;
 #endif
+#if LF_TRICENT16_CAP
+  size_t offQAbs;
+  size_t offCentMask;
+#endif
   size_t totalBytes;
 };
 
@@ -221,6 +312,10 @@ inline WorkLayout layout(int n, int heads, size_t rows) {
   w.offKCent  = cur; cur = align16(cur + qkBytes);
   w.offVMean  = cur; cur = align16(cur + qkBytes);
 #endif
+#if LF_TRICENT16_CAP
+  w.offQAbs     = cur; cur = align16(cur + qkBytes);
+  w.offCentMask = cur; cur = align16(cur + maskBytes(n, heads, rows));
+#endif
   w.totalBytes = cur;
   return w;
 }
@@ -249,7 +344,10 @@ inline size_t bytesPerRow(int n, int heads) {
 #if LF_TRILSE16_SUB && !LF_TRICENT16
   mask /= 2;
 #endif
-#if LF_TRICENT16
+#if LF_TRICENT16_CAP
+  const size_t qkMult = 6u;
+  mask *= 2u;
+#elif LF_TRICENT16
   const size_t qkMult = 5u;
 #else
   const size_t qkMult = 3u;

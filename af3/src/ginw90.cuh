@@ -11,6 +11,9 @@
 #ifndef LF_MOL1_SHORT320
 #define LF_MOL1_SHORT320 0   // Mol-1 narrow trunk, Hopper 16-bit 193..256 only (ginw90_short320.cuh)
 #endif
+#if !defined(LF_GINW3)
+#define LF_GINW3 1                       // (ginw90many.cuh; 0: ginw90K256 at every size)
+#endif
 #ifndef LF_GINW16_RS             // (here, above the LF_GINW90_TU guard: ginw90_tu.cu and the main unit must agree)
 #define LF_GINW16_RS 1             // 384-ch 16-bit RS-WGMMA input projection in ginw90pp.cuh; 0: ginw90F16TurnK / ginw90F16K256
 #endif
@@ -2396,7 +2399,16 @@ GW90_API void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Par
   auto go = [&](auto cTag) {
     constexpr int CC = decltype(cTag)::value;
     constexpr int sm = smemBytes8_256<CC>();
+    // (run() sends 8-bit queries and keys to ginw90ManyK at every size up to 320 channels)
+    constexpr bool K8 = !(LF_GINW3 && CC <= 320);
+    if constexpr (!K8) {
+      if (p.kvPack || k8q8) {
+        fprintf(stderr, "ginw90::launchE4_256TU: C=%d with 8-bit queries and keys is ginw90ManyK's\n", CC);
+        exit(1);
+      }
+    }
     if (p.kvPack) {
+      if constexpr (K8)
       dispatchPackV(p, [&](auto tag) {
         constexpr bool VBIAS = decltype(tag)::value;
         static LF_TLS bool ak = false;
@@ -2404,6 +2416,7 @@ GW90_API void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Par
         ginw90K256<CC, true, true, true, VBIAS><<<grid, NTHR, sm, stream>>>(p);
       });
     } else if (k8q8) {
+      if constexpr (K8) {
       if (!pp) {
         fprintf(stderr, "ginw90::launchE4_256TU: pp=false disabled\n");
         exit(1);
@@ -2411,6 +2424,7 @@ GW90_API void launchE4_256TU(int C, unsigned grid, bool k8q8, bool pp, const Par
       static LF_TLS bool ap = false;
       lf_tu::setSmemOnce((ginw90K256<CC, true, true>), ap, (size_t)sm, "ginw90::ginw90K256<C,1,PP>");
       ginw90K256<CC, true, true><<<grid, NTHR, sm, stream>>>(p);
+      }
     } else {
       static LF_TLS bool a = false;
       lf_tu::setSmemOnce((ginw90K256<CC, false, false>), a, (size_t)sm, "ginw90::ginw90K256<C,0>");
@@ -2491,9 +2505,6 @@ inline const uint8_t* getColWres320(const uint8_t* w8) {
 }
 #endif
 
-#if !defined(LF_GINW3)
-#define LF_GINW3 1                       // (ginw90many.cuh; 0: ginw90K256 at every size)
-#endif
 #if !defined(LF_GINW3_384_WAVE)
 #define LF_GINW3_384_WAVE 1              // (384-ch wave-parity gate below 400*400; 0: keep 400*400 cutoff)
 #endif

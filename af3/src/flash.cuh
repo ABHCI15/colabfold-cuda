@@ -512,6 +512,10 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
     int qlo = 0, int qhi = 0, int biasRows = 0)
 #if LF_OWN(4)
 {
+  // flashGridHalfAt and flashStridedAt stage in registers only on ccMajor() < 8.
+  // Only flashGridHalfLaunch asks for two warps at D48, if four warps do not fit.
+  if constexpr (LF_NEVER_PRE_AMPERE && (REG || (!STRIDED && D == 48 && WARPS == 2 && BK == 48 &&
+      2 * faStage<48, 4, 48>() <= 48 * 1024))) LF_TRAP
   // [qlo, qhi): the queries this launch computes (qhi 0: all n) - several GPUs, each its own query rows; biasRows: the
   // rows a head's bias plane holds (0: n), its first being query qlo's
   constexpr int BQ = 16 * WARPS, LDK = fa2Ldk<D>(), LDB = BK + 8, NT = WARPS * 32;
@@ -5549,7 +5553,7 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
     }
   }
 #endif
-#if LF_FLASH8H_BFW_SM12 && defined(LF_AF3_MAIN_TU)
+#if LF_FLASH8H_BFW_SM12 && (defined(LF_AF3_MAIN_TU) || LF_AF2_FLASH8H_BFW_SM12)
   if (((ccOf() == 120 && gemm16Sms() >= LF_FLASH8H_BFW_SM12_SMS) || (LF_FLASH8H_BFW_SM121 && ccOf() == 121)) &&
       !qBias && heads > 0 && (NK & 63) == 0 && fitsSmem(flash8_ada::SMEM_H16)) {
     const int q64 = (n + 63) >> 6;

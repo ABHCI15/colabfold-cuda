@@ -18,6 +18,7 @@ atomFfnFew12K(float* __restrict__ act, const half* __restrict__ y, const float* 
               const float* __restrict__ tg, const float* __restrict__ postMask, half* __restrict__ act16Out, int A, int q1, int I, int roundOut)
 #if LF_OWN(0)
 {
+  if constexpr (LF_ON_SM90A) LF_TRAP      // atom80.cuh: only cc 120 or cc 89 with fewer than 114 SMs
   constexpr int BM = MW * 16, NT = MW * 128, NC = 32, ST = MW == 2 ? 3 : 2, STG = 24576;
   constexpr bool EARLY = ST == 3;      // (stage 0 is free while the attention's output is projected)
   extern __shared__ __align__(16) uint8_t smem[];

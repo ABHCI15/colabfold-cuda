@@ -962,6 +962,9 @@ for port in "${ports[@]}"; do
     # The grid and triangle dispatchers reference explicit instantiations in the two hot units.
     # Keep the sources hashed for the ready check and the sources linked into cf-af2 in sync.
     af2_hopper=("$here"/af3/src/flash90*.cu "$here"/af3/src/opmfused90_tu.cu "$here"/af3/src/tout90{,_hot}_tu.cu "$here"/af3/src/gout90*_tu.cu)
+    case " ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in
+      *"-DLF_AF2_FLASH8H_BFW_SM12=1 "*|*"-DLF_AF2_FLASH8H_BFW_SM12 "*) af2_hopper+=("$here/af3/src/flash8_ada_tu.cu") ;;
+    esac
     extra=("${af2_hopper[@]}" "$here"/omm/relax/*.h "$here"/omm/relax/*.cuh "$here"/omm/relax/relax_lib.cu "$here"/cpp/relax/*.h "$here"/cpp/relax/*.inc "$here"/cpp/relax/lbfgs/*)
   fi
   # Standalone cf-af2 prunes Hopper forms AF2 cannot reach (LF_AF2_ONLY=1); joint af3+af2 builds
@@ -1166,10 +1169,10 @@ for port in "${ports[@]}"; do
         af3:mx8wide12_tu.cu|\
         af3:dtf16_12_tu.cu|af3:f8l2_tu.cu|af3:fg2r64_sm12_tu.cu|af3:goutgin12_tu.cu|af3:goutgin8h12_tu.cu|\
         af3:toutgin8h12_tu.cu|af3:triprod8w12_tu.cu|\
-        af2:af2fp8gemm12_tu.cu|af2:af2msatr12_tu.cu|af2:af2opm12_tu.cu|af2:af2pairtr12_tu.cu|\
+        af2:af2_msa8_12_tu.cu|af2:af2fp8gemm12_tu.cu|af2:af2msatr12_tu.cu|af2:af2opm12_tu.cu|af2:af2pairtr12_tu.cu|\
         ef2:ef2mx8_tu.cu|rfd4p:triin8_12_tu.cu)
           [ -z "$omit_sm120" ] || continue ;;
-        af3:f8l128_tu.cu|af3:gin8h12_tu.cu|af3:flash8_ada_tu.cu|af3:gout_trans8h_ada_tu.cu|\
+        af3:f8l128_tu.cu|af3:gin8h12_tu.cu|af[23]:flash8_ada_tu.cu|af3:gout_trans8h_ada_tu.cu|\
         af2:af2_msa_ada_tu.cu|af2:af2_opm_ada_tu.cu|af2:af2flash8_12_tu.cu|af2:af2grid12_tu.cu|\
         ef2:ef2trans12_tu.cu)
           [ -z "$omit_sm89_120" ] || continue ;;

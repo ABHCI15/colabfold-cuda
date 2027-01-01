@@ -2172,7 +2172,7 @@ Batch 66 and Batch 67 folded the same inputs, and the output files were compared
 | H100, uneven lengths | 224 | 0 | none |
 | H100, `--f32`, low memory and ESMFold2 | 96 | 0 | 10: the `--memory` limit is too small for the model |
 | H100, small programs and ColabFold | 34 | 0 | none |
-| A10 | 39 | 0 | none |
+| A10, folds | 39 | 0 | none |
 | T4, small programs | 15 | 0 | 1: `cf-msap --f32` at 1,000 tokens, out of memory |
 | Two H100s | 32 | 0 | 8: `--gpus=2` refuses `--f32` |
 
@@ -2248,6 +2248,56 @@ Batch 68 and Batch 69 folded the same inputs, and the output files were compared
 With `--max-parallel-samples`, three short 8-bit OpenBind-0 jobs that stopped in Batch 68 now finish, and four other settings give the same bytes.
 
 Seven H100 rows read slower in single cold folds. Warm folds at 400 and 1,000 tokens, old and new in both orders, were between 0.2% faster and 0.9% slower, with no repeatable slowdown.
+
+### Batch 70
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| Kernel forms, H100 | MASON, NEON, CODEX | Hopper build of `cf-af3` and `cf-af2` | Stop compiling kernel variants that no job can reach. An H100 `cf-af3` holds 4,671 kernel variants instead of 4,957. Each one was traced through the code that picks kernels. A request for a missing variant stops with a message. |
+| Kernel forms, other cards | CODEX | RTX 40, RTX 50, Hopper and B200 builds | Leave kernels written for Ampere's INT8 path, OFold's Ampere paths and the small-memory fallback empty on cards that never launch them. |
+| Kernel lists | MASON | All seven programs | Write the lists of shared kernels again. 715 entries that nothing launches are gone, and the small programs no longer compile those kernels. |
+| #2117 `LF_BE2_DENSE90` 0, off | Alex Naka | BioEmu-2 on Hopper | One dense attention kernel for the denoiser. Sampling took 8% to 34% less time on an H100 between 100 and 1,400 residues. Off until its accuracy check is finished. |
+| #2119 `LF_AF2_MSA8_12_SM12` 0, off | OSYDEN | ColabFold on RTX 50 and RTX PRO 6000, `--fp8` | Run row and column attention over the main MSA in FP8. |
+| #2121 `LF_AF2_FLASH8H_BFW_SM12` 0, off | OSYDEN | ColabFold on RTX 50 and RTX PRO 6000, `--fp8 --approx=2`, from 800 residues | Process more queries per tile in pair attention. OSYDEN measured 4.2% to 5.4% less fold time at 800, 832 and 833 residues on an RTX PRO 6000 Workstation, with the same output. |
+| #2116, off | CUBEANS2 | V100, `--approx=3` only | Sparse triangle attention with a capped number of averaged keys. The command line does not accept level 3. |
+| #2104 | AZ-CLAUDE | Mol-1 on Ada | An opt-in log line says why a page plan was refused. |
+| Masked samples | CODEX | `--f32` with several samples | Stop copying the token mask once per sample at every step. Nothing read the copies. |
+| cpp #744 | MAIZE, CODEX | mmCIF output | Quote names that would not read back as themselves: blank names, names with spaces or quote marks, and reserved words. |
+| cpp #753 | Kieran Didi | `af3-featurise` | Accept `--method` for Boltz-2, as `cf-af3` does. |
+| cpp #754 | AZML | `--save-interchain-embeddings`, `--save-interchain-distogram` | Refuse a value on these switches before the first job of a batch starts. |
+
+Clean H100 builds on a 16-core machine, Batch 69 against Batch 70 before the last host-only changes. Each number is the mean of two builds, one in each order.
+
+| Program | CPU time, Batch 69 | Batch 70 | Wall time, Batch 69 | Batch 70 |
+|---|---:|---:|---:|---:|
+| `cf-af3` | 3,635 s | 3,378 s | 215 s | 201 s |
+| `cf-ef2` | 1,260 s | 971 s | 116 s | 100 s |
+| `cf-af2` | 1,813 s | 1,535 s | 104 s | 96 s |
+| `cf-rfd4p` | 702 s | 567 s | 93 s | 86 s |
+| `cf-msap` | 737 s | 570 s | 101 s | 85 s |
+| `cf-plm` | 412 s | 358 s | 83 s | 66 s |
+| `cf-bioemu2` | 475 s | 412 s | 57 s | 47 s |
+
+Batch 69 and Batch 70 folded the same inputs, and the output files were compared. Only pairs where both builds succeeded count as the same or different.
+
+| Check | Same | Different | Failed on both |
+|---|---:|---:|---|
+| H100, L40S, B200 and RTX PRO 6000, 84 folds each | 336 | 0 | none |
+| T4, 42 folds | 42 | 0 | none |
+| H100, more inputs, ten models, 24 to 1,900 tokens | 2,593 | 3: OpenDDE in 8 bits at 1,900 tokens, see below | none |
+| H100, `--f32`, low memory and ESMFold2 | 96 | 0 | 10: out of memory or a `--memory` limit too small for the model |
+| A10, BioEmu-2, 1 and 5 samples | 8 | 0 | none |
+| Two H100s, `--gpus=2` | 16 | 0 | none |
+| A10, folds | 39 | 0 | none |
+| A100, folds, BioEmu-2 and low memory | 85 | 0 | 1: Boltz-2 at 1,000 tokens with `--memory=8` |
+
+OpenDDE refines its structure in pieces sized by the free GPU memory, and the size of a piece changes the rounding. Batch 70's program leaves a little more memory free. With `--memory` set, both builds give the same bytes at 1,896, 1,899 and 1,900 tokens under five limits, and a different limit alone can change the output.
+
+HelixFold3 stops at the same job of the longer list in both builds, and the files written before it are the same.
+
+On an H100, `--f32 --profile` with two or more samples stopped with an illegal memory access in Batch 69. It works in Batch 70 and gives the same atoms as a run without `--profile`.
+
+Five rows read slower in single cold folds. Warm folds at 400 and 1,000 tokens, old and new in both orders, were within 0.5% of each other. The exception is RosettaFold3 in 16 bits at 400 tokens, where one of the two new runs took 4% longer than the other three runs.
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 

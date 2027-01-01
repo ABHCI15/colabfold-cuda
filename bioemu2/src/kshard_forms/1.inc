@@ -37,7 +37,6 @@ template __global__ void tri90::triOutG90K<1, tri90::GEdgeParams, 2, false>(cons
 template __global__ void tri90::triOutG90K<1, tri90::GParams, 2, false>(const __grid_constant__ tri90::GParams);
 template __global__ void tri90::triOutG90K<1, tri90::GParams, 3, false>(const __grid_constant__ tri90::GParams);
 template __global__ void tri90::triOutG90K<1, tri90::GResidualParams, 3, false>(const __grid_constant__ tri90::GResidualParams);
-template __global__ void tri90::triOutG90K<2, tri90::GParams, 2, false>(const __grid_constant__ tri90::GParams);
 template __global__ void tri90::triOutG90K<3, tri90::GEdgeParams, 2, false>(const __grid_constant__ tri90::GEdgeParams);
 template __global__ void tri90::triOutG90K<3, tri90::GParams, 2, false>(const __grid_constant__ tri90::GParams);
 template __global__ void tri90::triOutG90K<3, tri90::GParams, 4, false>(const __grid_constant__ tri90::GParams);

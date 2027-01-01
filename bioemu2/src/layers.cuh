@@ -7,6 +7,9 @@
 #pragma once
 #include "../../af3/src/kshard.h"
 #include "net.cuh"
+#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+#include "tokattn90.h"
+#endif
 
 namespace be2 {
 
@@ -409,6 +412,100 @@ inline void tokenBiasAll(const float* z, const float* normWAll, const float* pro
       tokenBiasBatchK<<<blocks(r * LH), 256, 0, STREAM>>>(proj, out, P2, LH, r0, r);
   }
 }
+
+#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+// [rows, LH] FP32 -> [LH, T, stride] FP16 (pre-multiplied by LOG2E with NaN-preserving clampHalf,
+// padded columns [T, stride) zeroed) for Hopper sm_90a TMA SW128 token attention.
+__global__ void __launch_bounds__(256, 4)
+tokenBiasToHalf16K(const float* __restrict__ proj, half* __restrict__ out,
+                   int T, int stride, int LH, size_t r0, size_t rows)
+#if LF_OWN(0)
+{
+  __shared__ float tile[32][33];
+  const int tx = threadIdx.x, ty = threadIdx.y;
+  const size_t row0 = (size_t)blockIdx.x * 32;
+  const int lh0 = blockIdx.y * 32;
+  #pragma unroll
+  for (int j = 0; j < 32; j += 8) {
+    const size_t row = row0 + ty + j;
+    const int lh = lh0 + tx;
+    if (row < rows && lh < LH) tile[ty + j][tx] = __ldg(proj + row * LH + lh);
+  }
+  __syncthreads();
+  #pragma unroll
+  for (int j = 0; j < 32; j += 8) {
+    const size_t row = row0 + tx;
+    const int lh = lh0 + ty + j;
+    if (row < rows && lh < LH) {
+      const size_t ij = r0 + row;
+      const int qi = (int)(ij / (size_t)T);
+      const int kj = (int)(ij - (size_t)qi * (size_t)T);
+      half* dst = out + ((size_t)lh * (size_t)T + (size_t)qi) * (size_t)stride;
+      dst[kj] = __float2half_rn(clampHalf(tile[tx][ty + j] * LOG2E));
+      if (kj == T - 1) {
+        for (int p = T; p < stride; ++p) dst[p] = __float2half(0.f);
+      }
+    }
+  }
+}
+#else
+;
+#endif
+
+// Per-layer FP16*LOG2E token bias [H, T, stride] (used by both LF_BE2_LONG_TBIAS=1 staging and per-layer fallback
+// so both paths produce bit-exact bias16 bytes).
+inline void tokenBias16(const float* z, const float* normW, const float* projZ, half* out,
+                        int T, int C, int H, int stride) {
+  const size_t P2 = (size_t)T * (size_t)T;
+  if (P2 == 0 || H <= 0) return;
+  const size_t chunk = std::min<size_t>(P2, (size_t)256 << 10);
+  float* zn = scratch<float>("be2.tb.zn", chunk * C);
+  float* proj = scratch<float>("be2.tb.proj", chunk * H);
+  for (size_t r0 = 0; r0 < P2; r0 += chunk) {
+    const size_t r = std::min(chunk, P2 - r0);
+    layerNorm(z + r0 * C, zn, r, C, normW, nullptr);
+    linear(zn, projZ, proj, r, C, H);
+    tokenBiasToHalf16K<<<dim3((unsigned)((r + 31) / 32), (unsigned)((H + 31) / 32)),
+                         dim3(32, 8), 0, STREAM>>>(proj, out, T, stride, H, r0, r);
+  }
+}
+
+// Fused multi-layer FP16*LOG2E token bias [layers, H, T, stride] under GEMM_HALF.
+inline void tokenBiasAll16(const float* z, const float* normWAll, const float* projZAll,
+                           half* out, int T, int C, int H, int layers, int stride) {
+  const size_t P2 = (size_t)T * (size_t)T;
+  if (P2 == 0 || H <= 0 || layers <= 0) return;
+  if (!GEMM_HALF) {
+    const size_t tbn16 = (size_t)H * (size_t)T * (size_t)stride;
+    for (int l = 0; l < layers; ++l) {
+      tokenBias16(z, normWAll + (size_t)l * C, projZAll + (size_t)l * H * C,
+                  out + (size_t)l * tbn16, T, C, H, stride);
+    }
+    return;
+  }
+  const int LH = layers * H;
+  static std::map<const float*, half*> wCache16;
+  half* wh = nullptr;
+  auto it = wCache16.find(projZAll);
+  if (it != wCache16.end()) {
+    wh = it->second;
+  } else {
+    wh = wpool<half>((size_t)LH * C);
+    tokenBiasScaleProjHalfK<<<blocks((size_t)LH * C), 256, 0, STREAM>>>(normWAll, projZAll, wh, layers, H, C);
+    wCache16[projZAll] = wh;
+  }
+  const size_t chunk = std::min<size_t>(P2, (size_t)256 << 10);
+  half* znh = scratch<half>("be2.tb.znh", chunk * C);
+  float* proj = scratch<float>("be2.tb.projAll", chunk * LH);
+  for (size_t r0 = 0; r0 < P2; r0 += chunk) {
+    const size_t r = std::min(chunk, P2 - r0);
+    lnTo<half>(z + r0 * C, znh, r, C, nullptr, nullptr);
+    linearPre<half>(znh, wh, proj, r, C, LH);
+    tokenBiasToHalf16K<<<dim3((unsigned)((r + 31) / 32), (unsigned)((LH + 31) / 32)),
+                         dim3(32, 8), 0, STREAM>>>(proj, out, T, stride, LH, r0, r);
+  }
+}
+#endif
 
 
 }  // namespace be2
