@@ -19,6 +19,7 @@
 // (and their companions) after the step. Neither is implemented here; a null hook is the plain sampler.
 #pragma once
 #include "../../af3/src/kshard.h"
+#include <cfenv>
 #include <random>
 #include "denoise_call.cuh"
 #include "../../af3/src/rigid_part.cuh"
@@ -826,43 +827,54 @@ inline void writePdb(const std::string& templatePath, const std::string& out, co
   PdbTemplate owned;
   const PdbTemplate& tpl = (cached && cached->loaded) ? *cached : (owned = loadPdbTemplate(templatePath));
   const uint64_t nAtoms = x.size() / 3;
+  const bool useFast = (std::fegetround() == FE_TONEAREST);
   std::string body = tpl.text;
   char* base = body.data();
-  bool needWide = false;
-  for (const auto& s : tpl.slots) {
+  size_t wideAt = tpl.slots.size();
+  for (size_t i = 0; i < tpl.slots.size(); ++i) {
+    const auto& s = tpl.slots[i];
     if (s.atom < 0 || (uint64_t)s.atom >= nAtoms)
       lfFailJob("BioEmu2: pdb.template references atom " + std::to_string(s.atom) + " outside [0, " + std::to_string(nAtoms) + ")");
     const size_t idx = (size_t)s.atom * 3;
     const double x0 = x[idx], x1 = x[idx + 1], x2 = x[idx + 2];
     char* p = base + s.offset;
-    if (!formatFixed3InPlace(p, x0) || !formatFixed3InPlace(p + 8, x1) || !formatFixed3InPlace(p + 16, x2)) {
+    if (!useFast || !formatFixed3InPlace(p, x0) || !formatFixed3InPlace(p + 8, x1) || !formatFixed3InPlace(p + 16, x2)) {
       char coords[256];
       const int n = snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f", x0, x1, x2);
       if (n < 0 || (size_t)n >= sizeof coords) lfFailJob("BioEmu2: PDB coordinate formatting failed");
       if (n == 24) {
         std::memcpy(p, coords, 24);
       } else {
-        needWide = true;
+        wideAt = i;
         break;
       }
     }
   }
-  if (needWide) {
-    body.clear();
-    body.reserve(tpl.text.size() + 256);
-    size_t pos = 0;
-    for (const auto& s : tpl.slots) {
+  if (wideAt < tpl.slots.size()) {
+    std::string wide;
+    wide.reserve(body.size() + 256);
+    size_t pos = tpl.slots[wideAt].offset;
+    wide.append(body, 0, pos);
+    for (size_t i = wideAt; i < tpl.slots.size(); ++i) {
+      const auto& s = tpl.slots[i];
       if (s.atom < 0 || (uint64_t)s.atom >= nAtoms)
         lfFailJob("BioEmu2: pdb.template references atom " + std::to_string(s.atom) + " outside [0, " + std::to_string(nAtoms) + ")");
-      body.append(tpl.text, pos, s.offset - pos);
+      wide.append(tpl.text, pos, s.offset - pos);
       const size_t idx = (size_t)s.atom * 3;
-      char coords[256];
-      const int n = snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f", (double)x[idx], (double)x[idx + 1], (double)x[idx + 2]);
-      if (n < 0 || (size_t)n >= sizeof coords) lfFailJob("BioEmu2: PDB coordinate formatting failed");
-      body.append(coords, (size_t)n);
+      const double x0 = x[idx], x1 = x[idx + 1], x2 = x[idx + 2];
+      char fast[24];
+      if (useFast && formatFixed3InPlace(fast, x0) && formatFixed3InPlace(fast + 8, x1) && formatFixed3InPlace(fast + 16, x2)) {
+        wide.append(fast, 24);
+      } else {
+        char coords[256];
+        const int n = snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f", x0, x1, x2);
+        if (n < 0 || (size_t)n >= sizeof coords) lfFailJob("BioEmu2: PDB coordinate formatting failed");
+        wide.append(coords, (size_t)n);
+      }
       pos = s.offset + 24;
     }
-    body.append(tpl.text, pos, tpl.text.size() - pos);
+    wide.append(tpl.text, pos, tpl.text.size() - pos);
+    body = std::move(wide);
   }
   FILE* f = openOut(out, "w");
   if (!body.empty()) fwrite(body.data(), 1, body.size(), f);
