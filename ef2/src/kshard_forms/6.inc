@@ -363,7 +363,6 @@ template __global__ void upsw90::upSwigluF16ExactCtK<3, 144, 5>(const __grid_con
 template __global__ void upsw90::upSwigluF16ExactCtK<4, 224, 3>(const __grid_constant__ upsw90::ExactCtParams);
 template __global__ void upsw90::upSwigluF16Pers1K<128, 4, false, 0>(const __grid_constant__ upsw90::PParams);
 template __global__ void upsw90::upSwigluF16Pers1K<128, 4, true, 0>(const __grid_constant__ upsw90::PParams);
-template __global__ void upsw90::upSwigluF16Pers1K<128, 4, true, 1>(const __grid_constant__ upsw90::PParams);
 template __global__ void upsw90::upSwigluF16Pers1K<192, 3, false, 0>(const __grid_constant__ upsw90::PParams);
 template __global__ void upsw90::upSwigluF16_128x256WsPersistK<4, 768>(const __grid_constant__ upsw90::PParams);
 template __global__ void upsw90::upSwigluF16_192x256WsPersistK<4, 768>(const __grid_constant__ upsw90::PParams);

@@ -140,11 +140,9 @@ template __global__ void upsw90::upSwigluF16ZeroYK<0, true, true, 0, 3, 192>(con
 template __global__ void upsw90::upSwigluF16ZeroYK<768, true, false, 0, 2, 192>(const __grid_constant__ upsw90::CtParams);
 template __global__ void upsw90::upSwigluF16ZeroYK<768, true, false, 0, 3, 192>(const __grid_constant__ upsw90::CtParams);
 template __global__ void upsw90::upSwigluF16ZeroYK<768, true, false, 0, 3, 256>(const __grid_constant__ upsw90::CtParams);
-template __global__ void upsw90::upSwigluF16ZeroYK<768, true, false, 1, 3, 192>(const __grid_constant__ upsw90::CtParams);
 template __global__ void upsw90::upSwigluF16ZeroYK<768, true, true, 0, 2, 192>(const __grid_constant__ upsw90::CtParams);
 template __global__ void upsw90::upSwigluF16ZeroYK<768, true, true, 0, 3, 192>(const __grid_constant__ upsw90::CtParams);
 template __global__ void upsw90::upSwigluF16ZeroYK<768, true, true, 0, 3, 256>(const __grid_constant__ upsw90::CtParams);
-template __global__ void upsw90::upSwigluF16ZeroYK<768, true, true, 1, 3, 192>(const __grid_constant__ upsw90::CtParams);
 template __global__ void widegemm80::triInBlockedGemm80K<320, __nv_bfloat16, false, false>(__half const*, float const*, __half const*, __nv_bfloat16*, __half*, int, int, int, int, int, unsigned long, unsigned long, unsigned long, int, int, int, unsigned long, unsigned int*);
 template __global__ void widegemm80::triInBlockedGemm80K<320, __nv_bfloat16, true, false>(__half const*, float const*, __half const*, __nv_bfloat16*, __half*, int, int, int, int, int, unsigned long, unsigned long, unsigned long, int, int, int, unsigned long, unsigned int*);
 template __global__ void widegemm80::triInBlockedGemm80K<320, __nv_fp8_e4m3, false, false>(__half const*, float const*, __half const*, __nv_fp8_e4m3*, __half*, int, int, int, int, int, unsigned long, unsigned long, unsigned long, int, int, int, unsigned long, unsigned int*);
