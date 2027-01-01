@@ -37,7 +37,7 @@ void ldsm4x_t(uint32_t (&out)[4], uint32_t address) { recordLoad(out, address, t
 #define FL90_DEVI inline
 #include "terminal_bias.inc"
 
-template <int Width, bool Last, bool Transpose>
+template <int Width, bool Last, bool Transpose, int Span>
 int check(int tile, int live, int lane, int stage, int query) {
   constexpr uint32_t base = 0x150;
   const auto panel = [](int i) {
@@ -47,14 +47,16 @@ int check(int tile, int live, int lane, int stage, int query) {
   };
   const int tokens = tile * BK + live;
   int checked = 0;
-  for (int path = 0; path < (Width == BK ? 3 : 2); ++path) {
+  for (int path = 0; path < (Width == BK && Span == 16 ? 3 : 2); ++path) {
     uint32_t bias[16];
     std::fill_n(bias, 16, Poison);
     loadsUsed = 0;
     if (path == 0) {
-      loadBiasMaskXor4x4<Width, Last, StageBytes, Transpose>(tile, query, stage, tokens, lane, base, bias);
+      loadBiasMaskXor4x4<Width, Last, StageBytes, Transpose, Span == 64, Span == 32>(
+          tile, query, stage, tokens, lane, base, bias);
     } else if (path == 1) {
-      loadBiasMask4x4<Width, Last, StageBytes, Transpose>(tile, query, stage, tokens, lane,
+      loadBiasMask4x4<Width, Last, StageBytes, Transpose, false, Span == 64, Span == 32>(
+          tile, query, stage, tokens, lane,
           panel(0), panel(1), panel(2), panel(3), bias);
     } else {
       loadBiasMask4x4<Width, Last, StageBytes, Transpose, true>(tile, query, stage, tokens, lane,
@@ -82,17 +84,17 @@ int check(int tile, int live, int lane, int stage, int query) {
   return checked;
 }
 
-template <int Width>
+template <int Width, int Span = 16>
 int checkBucket() {
   int checked = 0;
-  for (int live = Width - 15; live <= Width; ++live) {
+  for (int live = Width - Span + 1; live <= Width; ++live) {
     for (int tile : {0, 15, 63}) {
       for (int lane = 0; lane < 4; ++lane) {
-        checked += check<Width, true, false>(tile, live, lane, 2, 0);
-        checked += check<Width, true, true>(tile, live, lane, 1, 3);
+        checked += check<Width, true, false, Span>(tile, live, lane, 2, 0);
+        checked += check<Width, true, true, Span>(tile, live, lane, 1, 3);
         // Keep the same boundary input to test the masking-disabled specialization.
-        checked += check<Width, false, false>(tile, live, lane, 0, 1);
-        checked += check<Width, false, true>(tile, live, lane, 2, 3);
+        checked += check<Width, false, false, Span>(tile, live, lane, 0, 1);
+        checked += check<Width, false, true, Span>(tile, live, lane, 2, 3);
       }
     }
   }
@@ -100,6 +102,8 @@ int checkBucket() {
 }
 
 int main() {
-  const int checked = checkBucket<16>() + checkBucket<32>() + checkBucket<48>() + checkBucket<64>();
+  int checked = checkBucket<16>() + checkBucket<32>() + checkBucket<48>() + checkBucket<64>();
+  // Grouped widths can mask more than the final 16 keys. Check every live count.
+  checked += checkBucket<32, 32>() + checkBucket<64, 32>() + checkBucket<64, 64>();
   std::printf("Hopper16 terminal bias: %d exact register-word checks across live widths 1–64\n", checked);
 }

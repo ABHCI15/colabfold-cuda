@@ -19,6 +19,7 @@ struct Counts {
 
 template <int LAST, bool Quad, bool USE_4P>
 void checkConsumer(int tiles, int nAct, Counts& checks) {
+  constexpr int expectedWidth = LAST == 0 ? KeysPerTile : LAST;
   int u = 0;
   const auto step = [&](int tile, bool first, int width, bool terminal, bool hasNext,
                         int nextWidth, bool nextTerminal) {
@@ -26,12 +27,12 @@ void checkConsumer(int tiles, int nAct, Counts& checks) {
     assert(first == (u == 0));
     const bool last = u + 1 == nAct;
     assert(terminal == last && hasNext == !last);
-    assert(width == (last && !USE_4P ? LAST : KeysPerTile));
+    assert(width == (last && !USE_4P ? expectedWidth : KeysPerTile));
     if (last) assert(tile == tiles - 1);
     if (hasNext) {
       const bool lastPrefetch = u + 2 == nAct;
       assert(nextTerminal == lastPrefetch);
-      assert(nextWidth == (lastPrefetch ? LAST : KeysPerTile));
+      assert(nextWidth == (lastPrefetch ? expectedWidth : KeysPerTile));
       if (lastPrefetch) assert(tile + 1 == tiles - 1);
     }
     ++checks.stages;
@@ -93,7 +94,7 @@ void checkBucket(Counts& checks) {
   for (int tiles : {3, 7, 16, 17, 32, 33, 63, 64}) {
     const uint64_t all = tiles == 64 ? ~uint64_t{0} : (uint64_t{1} << tiles) - 1;
     const uint64_t three = tiles > 3 ? 0x7u : all;
-    for (int live = LAST - 15; live <= LAST; ++live) {
+    for (int live = LAST ? LAST - 15 : 1; live <= (LAST ? LAST : KeysPerTile); ++live) {
       const std::array<uint64_t, 4> masks{all, (all >> 1) | three, (0x8421200842120084ull & all) | three, three};
       for (uint64_t mask : masks) {
         checkHandoff<LAST, 0, false>(tiles, live, mask, checks);
@@ -111,6 +112,7 @@ int main() {
   checkBucket<32>(checks);
   checkBucket<48>(checks);
   checkBucket<64>(checks);
+  checkBucket<0>(checks);  // One full-width specialization for every partial tile.
   // This partial item begins at key 2 rather than key 0.
   checkHandoff<64, 2, true>(22, 56, 0x154ull, checks);
   std::printf("Hopper16 sparse terminal: %d count handoffs and %d consumer stages checked\n",

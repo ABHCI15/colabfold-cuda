@@ -19,6 +19,7 @@ def main():
         source = (args.repo / "af3/src/flash90_4x4_16_tu.cu").read_text()
         producer = excerpt(source, "        uint64_t spRem = 0ull;\n        uint32_t spCount = 0;",
                            "*reinterpret_cast<volatile uint32_t*>(spMeta) = spCount;")
+        width = excerpt(source, "  constexpr int LAST_W =", ";")
         trip = excerpt(source, "        STEP3_16_BS(0, true, 64, false, true, 64, false);", "#undef STEP3_16_BS")
         quad = excerpt(source, "      STEP4_16_QWG(0, true, 64, false, true, 64, false);", "#undef STEP4_16_QWG")
         compiler = compiler_command()
@@ -31,8 +32,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hopper16-terminal-schedule-") as directory:
         work = Path(directory)
         (work / "producer.inc").write_text(producer + "\n        }\n")
-        (work / "triplet.inc").write_text(trip + "\n")
-        (work / "quad.inc").write_text(quad + "\n")
+        (work / "triplet.inc").write_text(width + "\n" + trip + "\n")
+        (work / "quad.inc").write_text(width + "\n" + quad + "\n")
         binary = work / "terminal_schedule"
         subprocess.run([*compiler, *flags, "-std=c++17", "-O2", f"-I{work}",
                         str(HERE / "hopper16_sparse_terminal_schedule_cases.cpp"), "-o", str(binary)],
