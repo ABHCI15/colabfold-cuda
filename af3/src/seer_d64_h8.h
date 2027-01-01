@@ -52,10 +52,20 @@ inline constexpr bool dynTicketEnabled() { return LF_FL64_SP_DYN != 0; }
 // The counter is consumed only together with this mask. Give both the
 // lifetime of the same allocation, including capture and failed jobs.
 LF_D64_HD constexpr size_t ticketOffset(int maxRg4, int heads) {
-  return bMaxElems(heads) * sizeof(float) + spBufBytes(maxRg4, heads);
+  const size_t bMax = bMaxElems(heads);
+  const size_t spBytes = spBufBytes(maxRg4, heads);
+  if (bMax == 0u || spBytes == 0u) return 0u;
+  if (bMax > (~(size_t)0) / sizeof(float)) return 0u;
+  const size_t bMaxBytes = bMax * sizeof(float);
+  if (bMaxBytes > (~(size_t)0) - spBytes) return 0u;
+  return bMaxBytes + spBytes;
 }
 LF_D64_HD constexpr size_t metaTotalBytes(int maxRg4, int heads) {
-  return ticketOffset(maxRg4, heads) + (LF_FL64_SP_DYN ? sizeof(uint32_t) : 0u);
+  const size_t off = ticketOffset(maxRg4, heads);
+  if (off == 0u) return 0u;
+  constexpr size_t kDynBytes = LF_FL64_SP_DYN ? sizeof(uint32_t) : 0u;
+  if (kDynBytes != 0u && off > (~(size_t)0) - kDynBytes) return 0u;
+  return off + kDynBytes;
 }
 
 // Align chunk budget R strictly DOWN to selector row group (4 rows).
