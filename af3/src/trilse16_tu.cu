@@ -1034,6 +1034,7 @@ __global__ void __launch_bounds__(128, 4) triLse16AttnK(
   auto prefetchAny = [&](int it) {
 #if LF_TRICENT16
     const int nTiles = (int)sKb[MAX_NK16];
+    const int nk16L  = nk16;
     const int q0L    = q0;
     const size_t WDL = WD;
     const size_t W4L = W4;
