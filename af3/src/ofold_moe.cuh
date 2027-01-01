@@ -24,12 +24,7 @@
 #warning "LF_OFOLD_MOE80_FS_H16_ADD=1 has no effect without LF_OFOLD_MOE80_FS_H16=1"
 #endif
 #include "ofold_ops.cuh"
-#if defined(LF_OFOLD_MOE90) && LF_OFOLD_MOE90 != 0 && LF_OFOLD_MOE90 != 1
-#error "LF_OFOLD_MOE90 must be 0 or 1"
-#endif
-#if defined(LF_OFOLD_MOE90) && LF_OFOLD_MOE90
 #include "ofold_moe90.h"
-#endif
 #include <atomic>
 #include <mma.h>
 #if defined(LF_OFOLD_MOE120_MX8) && LF_OFOLD_MOE120_MX8 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
@@ -6210,7 +6205,7 @@ inline bool ready80() {
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(STREAM, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) return false;
   }
-#if defined(LF_OFOLD_MOE90) && LF_OFOLD_MOE90
+#if LF_OFOLD_MOE90
   if (ok) (void)moe90::ready();
 #endif
   state[dev].store(ok ? 1 : -1, std::memory_order_release);
@@ -6492,7 +6487,7 @@ inline bool moeSwiglu80V3(const L& ff, const float* x, float* out, size_t P, int
   if (fixed >= cap || perRow > cap - fixed) return false;
   const size_t maxByL2 = fusedSmall ? (size_t)65536 : (size_t)16384;
   const size_t page = std::max<size_t>(1, std::min<size_t>(P, std::min(maxByL2, (cap - fixed) / perRow)));
-#if defined(LF_OFOLD_MOE90) && LF_OFOLD_MOE90
+#if LF_OFOLD_MOE90
   const bool useMoe90 = !fusedSmall && moe90::active();
   const int maxBm = useMoe90 ? moe90::chooseBM(page, C, Hd) : chooseBM80(page, C, Hd);
 #else
@@ -6541,7 +6536,7 @@ inline bool moeSwiglu80V3(const L& ff, const float* x, float* out, size_t P, int
     const float* xp = x + p0 * C;
     float* op = out + p0 * C;
     const float* vp = valid ? valid + p0 : nullptr;
-#if defined(LF_OFOLD_MOE90) && LF_OFOLD_MOE90
+#if LF_OFOLD_MOE90
     const int bm = useMoe90 ? moe90::chooseBM(np, C, Hd) : chooseBM80(np, C, Hd);
 #else
     const int bm = chooseBM80(np, C, Hd);
@@ -6578,7 +6573,7 @@ inline bool moeSwiglu80V3(const L& ff, const float* x, float* out, size_t P, int
       swigluToHalfK<<<blocks((np * (size_t)Hd) >> 2, 256), 256, 0, STREAM>>>(sg, sv, Hb, (np * (size_t)Hd) >> 2);
       gemm(Hb, sw3, op, np, Hd, C);
     } else {
-#if defined(LF_OFOLD_MOE90) && LF_OFOLD_MOE90
+#if LF_OFOLD_MOE90
       const int sbm = useMoe90 ? moe90::chooseSharedBM(np, C, Hd) : chooseSharedBM80(np, C, Hd);
       const unsigned sTiles = (unsigned)((np + (size_t)sbm - 1u) / (size_t)sbm);
       if (!useMoe90 || !moe90::tryGroupedUp(sbm, true, xph, nullptr, sw1.h, sw2.h, 0,
@@ -6664,7 +6659,7 @@ inline bool moeSwiglu80V3(const L& ff, const float* x, float* out, size_t P, int
           groupedFusedSmall80K<64, 32><<<tiles, 128, 0, STREAM>>>(xph, slotPos, w1.h, w2.h, w3.h, tileExpert, nTiles, Yb);
       }
     } else {
-#if defined(LF_OFOLD_MOE90) && LF_OFOLD_MOE90
+#if LF_OFOLD_MOE90
       if (!useMoe90 || !moe90::tryGroupedUp(bm, false, xph, slotPos, w1.h, w2.h, (long long)Hd * C,
                                             Hd, C, tileExpert, nTiles, 0, tiles, Hb, STREAM)) {
         if (bm == 16) {
@@ -6991,7 +6986,7 @@ inline bool moeSwiglu80V2(const L& ff, const float* x, float* out, size_t P, int
   if (fixed >= cap || perRow > cap - fixed) return false;
   const size_t maxByL2 = fusedSmall ? (size_t)65536 : (size_t)16384;
   const size_t page = std::max<size_t>(1, std::min<size_t>(P, std::min(maxByL2, (cap - fixed) / perRow)));
-#if defined(LF_OFOLD_MOE90) && LF_OFOLD_MOE90
+#if LF_OFOLD_MOE90
   const bool useMoe90 = !fusedSmall && moe90::active();
   const int maxBm = useMoe90 ? moe90::chooseBM(page, C, Hd) : chooseBM80(page, C, Hd);
 #else
@@ -7813,7 +7808,7 @@ inline bool moeSwiglu80F16Half(const L& ff, const half* xH, float* out, size_t P
   if (fixed >= cap || perRow > cap - fixed) return false;
   const size_t maxByL2 = useS16 ? (size_t)32768 : (size_t)16384;
   const size_t page = std::max<size_t>(1, std::min<size_t>(P, std::min(maxByL2, (cap - fixed) / perRow)));
-#if defined(LF_OFOLD_MOE90) && LF_OFOLD_MOE90
+#if LF_OFOLD_MOE90
   const bool useMoe90 = !useS16 && moe90::active();
   const int maxBm = useMoe90 ? moe90::chooseBM(page, C, Hd) : chooseBM80(page, C, Hd);
 #else
@@ -7856,7 +7851,7 @@ inline bool moeSwiglu80F16Half(const L& ff, const half* xH, float* out, size_t P
     const half* xpH = xH + p0 * (size_t)C;
     float* op = out + p0 * (size_t)C;
     const float* vp = valid ? valid + p0 : nullptr;
-#if defined(LF_OFOLD_MOE90) && LF_OFOLD_MOE90
+#if LF_OFOLD_MOE90
     const int bm = useMoe90 ? moe90::chooseBM(np, C, Hd) : chooseBM80(np, C, Hd);
 #else
     const int bm = chooseBM80(np, C, Hd);
@@ -7875,7 +7870,7 @@ inline bool moeSwiglu80F16Half(const L& ff, const half* xH, float* out, size_t P
     scan80V2K<<<1, 256, 0, STREAM>>>(counts, offset, cursor, tileExpert, nTiles, slotPos, bmShiftOf(bm));
     assign80K<<<blocks(np * TOPK, 128), 128, 0, STREAM>>>(sel, offset, cursor, slotPos, (uint32_t)(np * TOPK));
 
-#if defined(LF_OFOLD_MOE90) && LF_OFOLD_MOE90
+#if LF_OFOLD_MOE90
     const int sbm = useMoe90 ? moe90::chooseSharedBM(np, C, Hd) : chooseSharedBM80(np, C, Hd);
 #else
     const int sbm = chooseSharedBM80(np, C, Hd);
@@ -7912,7 +7907,7 @@ inline bool moeSwiglu80F16Half(const L& ff, const half* xH, float* out, size_t P
       continue;
     }
 #endif
-#if defined(LF_OFOLD_MOE90) && LF_OFOLD_MOE90
+#if LF_OFOLD_MOE90
     if (!useMoe90 || !moe90::tryGroupedUp(sbm, true, xpH, nullptr, sw1.h, sw2.h, 0,
                                           Hd, C, nullptr, nullptr, np, sTiles, Hb, STREAM)) {
       if (sbm == 128) groupedUp80V3K<128, 64, 3, true><<<dim3((unsigned)((Hd + 63) / 64), sTiles), 256, 49152, STREAM>>>(xpH, nullptr, sw1.h, sw2.h, 0, Hd, C, nullptr, nullptr, np, Hb);

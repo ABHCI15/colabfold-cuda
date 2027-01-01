@@ -255,7 +255,7 @@ __global__ void eulerK(float* x, const float* noisy, const float* denoised, floa
 #define LF_DIFF_LOW16_LOOP 0
 #endif
 #ifndef LF_B2_REALIGN_GRAPH
-#define LF_B2_REALIGN_GRAPH 0
+#define LF_B2_REALIGN_GRAPH 1
 #endif
 #if LF_B2_REALIGN_GRAPH != 0 && LF_B2_REALIGN_GRAPH != 1
 #error "LF_B2_REALIGN_GRAPH must be 0 or 1"

@@ -1,13 +1,18 @@
 // Standalone Hopper (sm_90a) WGMMA grouped MoE accelerator interface for OFold (Wave-12C).
-// Default-OFF: --define=LF_OFOLD_MOE90=1 compiles ofold_moe90_tu.cu and enables Hopper WGMMA Up/Down kernels.
+// On by default: the same bytes as the Ampere kernels, which stay for the other cards. --define=LF_OFOLD_MOE90=0 leaves it out, and so does
+// a build without an sm_90 image.
 #pragma once
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cstddef>
 #include <cstdint>
 
-#ifndef LF_OFOLD_MOE90
+#if defined(LF_BUILD_NO_H90_ATTN)
+#undef LF_OFOLD_MOE90
 #define LF_OFOLD_MOE90 0
+#endif
+#ifndef LF_OFOLD_MOE90
+#define LF_OFOLD_MOE90 1
 #endif
 #if LF_OFOLD_MOE90 != 0 && LF_OFOLD_MOE90 != 1
 #error "LF_OFOLD_MOE90 must be 0 or 1"
