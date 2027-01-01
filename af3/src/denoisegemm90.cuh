@@ -1887,8 +1887,10 @@ inline int zyCl12Mask() {
   static const int m = 10;
   return m;
 }
+// Both shards pass F16Zy192P here, but STREAM and pdlOn() belong to this shard.
+// Keep both wrappers local so the linker cannot select the other copy and its last stream.
 template <class... KA, class... A>
-inline void clusterLaunch2D(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, int clX, int clY, bool usePdl, A&&... args) {
+DG90_IMPL void clusterLaunch2D(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, int clX, int clY, bool usePdl, A&&... args) {
   cudaLaunchAttribute at[2]{};
   int nAt = 0;
   if ((clX > 1 || clY > 1) && (grid.x % (unsigned)clX) == 0 && (grid.y % (unsigned)clY) == 0) {
@@ -1917,7 +1919,7 @@ inline void clusterLaunch2D(void (*k)(KA...), dim3 grid, dim3 block, size_t smem
   CK(cudaLaunchKernelEx(&cfg, k, std::forward<A>(args)...));
 }
 template <class... KA, class... A>
-inline void clusterLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, int clX, bool usePdl, A&&... args) {
+DG90_IMPL void clusterLaunch(void (*k)(KA...), dim3 grid, dim3 block, size_t smem, int clX, bool usePdl, A&&... args) {
   clusterLaunch2D(k, grid, block, smem, clX, 1, usePdl, std::forward<A>(args)...);
 }
 
