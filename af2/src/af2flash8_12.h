@@ -13,6 +13,12 @@
 #ifndef LF_AF2_FLASH8_12
 #define LF_AF2_FLASH8_12 1
 #endif
+#ifndef LF_AF2_FLASH8_128_SM12
+#define LF_AF2_FLASH8_128_SM12 0
+#endif
+#if LF_AF2_FLASH8_128_SM12 < 0 || LF_AF2_FLASH8_128_SM12 > 1
+#error "LF_AF2_FLASH8_128_SM12 must be 0 or 1"
+#endif
 #include "af2grid12.h"  // shared Ada switch and kernel attribute checks
 #include <cuda_fp16.h>
 #include <cstddef>
@@ -24,6 +30,11 @@ constexpr int BQ      = 64;
 constexpr int BK      = 64;
 constexpr int RR      = 4;
 constexpr size_t SMEM = (size_t)2 * (BQ * BK * 2 + RR * (BK * D_HEAD + D_HEAD * BK));  // 49,152 B (2 CTAs/SM in 100 KB)
+#if LF_AF2_FLASH8_128_SM12
+constexpr int BQ_128      = 128;
+constexpr int MIN_N_128   = 800;
+constexpr size_t SMEM_128 = (size_t)2 * (BQ_128 * BK * 2 + RR * (BK * D_HEAD + D_HEAD * BK));  // 65,536 B (1 CTA/SM = 16 warps/SM)
+#endif
 
 #if LF_AF2_FLASH8_12
 #if defined(LF_BUILD_NO_SM89_120) && LF_BUILD_NO_SM89_120
@@ -31,11 +42,23 @@ inline bool ready(int cc) { return false; }
 inline void launch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
             const half* bias, int biasStride, half* out,
             int n, int NK, int heads, size_t rows, int sw, bool spec, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_89 or sm_120a/sm_121a image\n", __func__); std::exit(1); }
+#if LF_AF2_FLASH8_128_SM12
+inline bool ready128(int cc) { (void)cc; return false; }
+inline void launch128(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
+            const half* bias, int biasStride, half* out,
+            int n, int NK, int heads, size_t rows, int sw, bool spec, cudaStream_t stream) { std::fprintf(stderr, "%s requires an sm_120a/sm_121a image\n", __func__); std::exit(1); }
+#endif
 #else
 bool ready(int cc);
 void launch(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
             const half* bias, int biasStride, half* out,
             int n, int NK, int heads, size_t rows, int sw, bool spec, cudaStream_t stream);
+#if LF_AF2_FLASH8_128_SM12
+bool ready128(int cc);
+void launch128(const half* qkvg, const uint8_t* K8, const uint8_t* Vt8,
+            const half* bias, int biasStride, half* out,
+            int n, int NK, int heads, size_t rows, int sw, bool spec, cudaStream_t stream);
+#endif
 #endif
 #endif
 }  // namespace af2flash8
