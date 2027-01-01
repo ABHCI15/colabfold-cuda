@@ -1765,7 +1765,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #1885 `LF_OFOLD_TOKBIAS_ALL24` 0, off | rdk, CODEX | OFold token attention | Share one normalisation across the bias projections for all blocks. Fold the scale into FP16 weights and retain the paged path. |
 | #1887 `LF_OFOLD_PWA_LN_BIAS_TC` 0, off | rdk, CODEX | OFold MSA | Compute the pair normalisation and projection together for 512 channels and up to 16 heads with FP16 weights. |
 | #1950 `LF_BIAS_STRIDE32_SM89` 0, off | rdk | Ada | Round eligible grid and diffusion bias rows to a multiple of 32 half values. Count the padding in both memory estimates. |
-| #1880 `LF_BE2_ATTN_SM80` 0, off | CubeJerry | BioEmu-2, `sm_80` | Try the 16-bit denoiser attention kernel on supported shapes. Keep the existing path on other cards. |
+| #1880 `LF_BE2_ATTN_SM80` 2, on for `sm_80` | CubeJerry | BioEmu-2, `sm_80` | A 16-bit denoiser attention kernel: on an A100 the sampler takes 3% less time at 100 residues, 7% at 400, 12% at 1,000 and 21% at 1,400 (warm, 5 samples), same atoms in 55 of 55 comparisons. Other cards keep the existing path. |
 | #1877 `LF_TRIB8_HOPPER` 0 and `LF_CONF_VIA_HOST` 0, both off | gabo515 | Long inputs | `LF_TRIB8_HOPPER` stores the second operand of blocked Hopper triangle multiplication in E4M3. `LF_CONF_VIA_HOST` lets confidence reuse a parked host copy between samples, avoiding two simultaneous device pairs. |
 
 The new options marked off in batch 59 have no batch 59 speed or accuracy results yet.

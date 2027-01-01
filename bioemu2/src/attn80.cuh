@@ -4,13 +4,13 @@
 //   - windowAttentionSm80K:  sm_80 FP32 bias SMEM + RR-sample sharing (RR=4 / RR=2 / RR=1)
 //     for HD=32, WQ=32, WK=128 sliding-window atom attention.
 //
-// LF_BE2_ATTN_SM80: 0 keeps the baseline, 1 opts in across Ampere, 2 selects only sm_80.
+// LF_BE2_ATTN_SM80: 2 (the default) takes them on sm_80 alone, 1 on every Ampere card, 0 nowhere.
 #pragma once
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #ifndef LF_BE2_ATTN_SM80
-#define LF_BE2_ATTN_SM80 0
+#define LF_BE2_ATTN_SM80 2
 #endif
 #if LF_BE2_ATTN_SM80 < 0 || LF_BE2_ATTN_SM80 > 2
 #error "LF_BE2_ATTN_SM80 must be 0, 1 or 2"
