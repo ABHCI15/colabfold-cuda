@@ -181,10 +181,15 @@ inline constexpr int sp128JStride()   {
 //   buf[5] = rows
 // Payload (buf + 16): uint64_t mask[2] per (rg4, h, qt), stride MAX_TILES * 2 = 256 u64 per (rg4, h).
 LF_SP128_HD constexpr size_t spBufBytes(int maxRows, int heads) {
-  if (heads <= 0) return 0u;
+  if (maxRows < 0 || heads <= 0) return 0u;
+  constexpr size_t kMaxSize = ~size_t(0);
+  constexpr size_t kHeaderBytes = (size_t)HEADER_U32 * sizeof(uint32_t);
+  constexpr size_t kBytesPerGroupHead = (size_t)MAX_TILES * 2u * sizeof(uint64_t);
   const size_t rg4 = (maxRows > 0) ? (((size_t)maxRows - 1u) / 4u + 1u) : 0u;
-  return (size_t)HEADER_U32 * sizeof(uint32_t) +
-         rg4 * (size_t)heads * (size_t)MAX_TILES * 2u * sizeof(uint64_t);
+  if (rg4 == 0u) return kHeaderBytes;
+  const size_t h = (size_t)heads;
+  if (rg4 > (kMaxSize - kHeaderBytes) / kBytesPerGroupHead / h) return 0u;
+  return kHeaderBytes + rg4 * h * kBytesPerGroupHead;
 }
 LF_SP128_HD constexpr size_t spBuf128Bytes(int maxRows, int heads) {
   return spBufBytes(maxRows, heads);
@@ -192,9 +197,21 @@ LF_SP128_HD constexpr size_t spBuf128Bytes(int maxRows, int heads) {
 
 LF_SP128_HD constexpr size_t scratchAllocBytes(int n, int maxH) {
   if (n <= 0 || maxH <= 0) return 0u;
-  const size_t scores = (size_t)maxH * (size_t)MAX_TILES * (size_t)MAX_TILES;
-  const size_t badWords = ((size_t)maxH + 3u) & ~size_t(3);
-  return scores * 2u * sizeof(float) + badWords * sizeof(uint32_t) + spBufBytes(n, maxH);
+  constexpr size_t kMaxSize = ~size_t(0);
+  constexpr size_t kScoreBytesPerHead = (size_t)MAX_TILES * (size_t)MAX_TILES * 2u * sizeof(float);
+  const size_t h = (size_t)maxH;
+  if (h > kMaxSize / kScoreBytesPerHead) return 0u;
+  const size_t scoreBytes = h * kScoreBytesPerHead;
+  if (h > kMaxSize - 3u) return 0u;
+  const size_t badWords = (h + 3u) & ~size_t(3);
+  if (badWords > kMaxSize / sizeof(uint32_t)) return 0u;
+  const size_t badBytes = badWords * sizeof(uint32_t);
+  const size_t spBytes = spBufBytes(n, maxH);
+  if (spBytes == 0u) return 0u;
+  if (scoreBytes > kMaxSize - badBytes) return 0u;
+  const size_t prefixBytes = scoreBytes + badBytes;
+  if (prefixBytes > kMaxSize - spBytes) return 0u;
+  return prefixBytes + spBytes;
 }
 
 LF_SP128_HD constexpr size_t mask128Index(int g, int h, int qt, int heads) {
@@ -281,12 +298,16 @@ LF_SP128_HD constexpr bool testTile(const Mask128& m, int t) {
 }
 
 LF_SP128_HD void chunkRowTileBounds(int chunkRow0, int rows, int row0, int nRowsItem, int tiles, int& rtFirst, int& rtLast) {
-  const int r0 = chunkRow0 + row0;
-  const int r1 = chunkRow0 + ((row0 + nRowsItem < rows) ? (row0 + nRowsItem) : rows) - 1;
-  rtFirst = r0 >> 6;
-  rtLast  = r1 >> 6;
-  if (rtFirst < 0) rtFirst = 0;
-  if (rtLast >= tiles) rtLast = tiles - 1;
+  const int64_t r0 = (int64_t)chunkRow0 + (int64_t)row0;
+  const int64_t rowEnd = (int64_t)row0 + (int64_t)nRowsItem;
+  const int64_t localEnd = (rowEnd < (int64_t)rows) ? rowEnd : (int64_t)rows;
+  const int64_t r1 = (int64_t)chunkRow0 + localEnd - 1;
+  int64_t first = (r0 >= 0) ? (r0 / 64) : ((r0 - 63) / 64);
+  int64_t last  = (r1 >= 0) ? (r1 / 64) : ((r1 - 63) / 64);
+  if (first < 0) first = 0;
+  if (last >= (int64_t)tiles) last = (int64_t)tiles - 1;
+  rtFirst = (int)first;
+  rtLast  = (int)last;
 }
 
 LF_SP128_HD void applyDiag128(Mask128& m, int qt, int chunkRow0, int row0, int nRowsItem, int rows, int tiles, uint32_t spDiag) {
@@ -316,7 +337,7 @@ LF_SP128_HD Mask128 readConsumerMask(
   if (!buf || n < MIN_N || n > MAX_N || rows <= 0 || rows > n || nq <= 0 ||
       tiles < MIN_TILES || tiles > MAX_TILES || heads < MIN_H || heads > MAX_H ||
       (unsigned)row0 >= (unsigned)rows || (unsigned)h >= (unsigned)heads ||
-      (unsigned)qt0 >= (unsigned)tiles ||
+      (unsigned)qt0 >= (unsigned)tiles || qt1 <= qt0 ||
       buf[0] != TAG || buf[2] != (uint32_t)tiles || buf[3] != (uint32_t)heads ||
       (buf[4] & 3u) != 0u || (uint64_t)buf[4] + (uint64_t)rows > (uint64_t)n ||
       (buf[5] == 0u ? (rows != n) : (buf[5] != (uint32_t)rows))) {
