@@ -18,9 +18,9 @@ static __device__ __forceinline__ uint32_t ex2h2(uint32_t x) {
 #include "flash90_kern.cuh"
 #include "flash90_long.h"
 #include "q16bytes.h"
-// Opt-in 8-bit 4x4 2-bucket LAST unification ({16,32}->32, {48,64}->64 on V8T==2 & V8T==0 approx; default 0).
+// 8-bit 4x4: a last block of 16 or 32 keys takes the form for 32, one of 48 or 64 that for 64 (V8T==2, and V8T==0 with --approx).
 #ifndef LF_FL8_4X4_UNIFIED
-#define LF_FL8_4X4_UNIFIED 0
+#define LF_FL8_4X4_UNIFIED 1
 #endif
 #include <algorithm>
 #include <cstdio>
