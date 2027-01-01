@@ -3551,6 +3551,9 @@ A registered 128-SM check of `LF_SEER_SM89` against stock, both arms from B66 `3
 | 51 alone | **+0.0344** | [-0.0280, +0.1250] |
 | 52 alone | -0.0175 | [-0.0453, +0.0004] |
 | 50, 51, 52 | -0.0124 | [-0.0277, -0.0014] |
+| 53 alone | -0.0155 | [-0.0470, +0.0118] |
+| 54 alone | **+0.0443** | [-0.0070, +0.1308] |
+| all five | **-0.0017** | [-0.0193, +0.0175] |
 
 **Single seeds land from -0.054 to +0.034 on the same two builds**, and the sign is not stable. The
 pooled point estimate is four times smaller than the first seed's and its interval is an eighth as
@@ -3587,6 +3590,22 @@ is an arbitrary pick among ties -- worth knowing before using that target for an
 with modes this far apart deserves to be named in a report rather than averaged in silently: it
 widens an interval far more than it shifts a mean.
 
-None of this says a small real difference cannot exist. Over 18 targets and 132 interface pairs the
-pooled interval excludes zero while straddling the -0.02 limit, which is an honest "undecided", not a
-pass and not a failure.
+The screen ran to five seeds on a precommitted stopping point, and the pooled estimate walked
+-0.0541, then -0.0124, then -0.0017. At three seeds the interval excluded zero, which reads as a
+small real effect; at five it straddles zero and mean DockQ sits inside the -0.02 margin. **The
+apparent effect at three seeds was itself the draw.** Share acceptable still misses its own margin at
+-0.91 [-2.41, +0.00], so the screen ends marginal rather than clean, which is why the option stays
+off.
+
+The per-target claims dissolved twice, the same way. `8wt6-assembly1` looked like a destroyed target
+at one seed. Then `8ivx-assembly1` was negative on all three of the first seeds, which made it "the
+one candidate for a real effect rather than a draw" -- and seeds 53 and 54 returned +0.030 and +0.002.
+**A target is the unit that keeps dissolving here**, so per-target signs want five seeds before they
+are worth saying out loud, and the interval over targets is the thing to read.
+
+What survived five seeds is one row: `8v52-assembly1`, negative on four of five with the fifth at
++0.008, mean -0.0665 over ten entries, on a target the reference folds at about 0.77 rather than one
+that fails in both arms. That is a row to look at first if anyone extends the screen, not a finding.
+
+None of this says a small real difference cannot exist. It says the instrument needs more seeds than
+feel necessary: single seeds here spanned -0.054 to +0.044, both signs, on the same two builds.
