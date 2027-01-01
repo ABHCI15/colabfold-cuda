@@ -3549,10 +3549,13 @@ matters when dating a driver change against a run.
 ## Seer on the RTX 4090 across lengths and seeds
 
 HOMIE compared OpenBind-0 on a 128-SM RTX 4090 with and without `LF_SEER_SM89=1`.
-Both builds used Batch 66 (`32f55d8e4`) with `--fp8 --approx=2 --spatt`.
-The 128-channel path accepts eligible Ada inputs of 900 to 4,096 tokens.
-It has no SM-count cutoff. The separate `LF_FLASH8_ADA_BFW_LT128` switch
-requires 58 to 127 SMs and cannot contribute on this card.
+Both builds used Batch 66 (`32f55d8e4`). The command included `--fast --approx=2 --spatt`.
+The retired `--fast` flag was ignored. FP8 attention was on by default.
+Use `--fp8 --approx=2 --spatt` to make that choice explicit.
+The 128-channel path accepts eligible Ada inputs of 900 to 4,096 tokens
+without an SM-count cutoff. The separate BFW path already accepts cards
+with at least 128 SMs. `LF_FLASH8_ADA_BFW_LT128` extends eligibility to
+58–127 SMs and makes no difference on this card.
 
 In [#2102](https://github.com/sokrypton/colabfold-cuda/pull/2102) each job
 ran in ABBA order, twice per build. These are trunk timings. The target,
@@ -3580,7 +3583,11 @@ to mean DockQ. The intervals below group all seeds of a target together.
 
 The five individual mean changes were −0.0541, +0.0344, −0.0175, −0.0155
 and +0.0443. On 8wt6 both builds shifted between higher and lower scores
-across seeds. Five samples of a single seed missed that variation.
+across seeds. At seed 50 the five Seer samples alone spanned 0.347 to 0.735.
+The highest ranking score selected sample 1 (zero-based), with the lowest
+DockQ of the five, 0.347. The baseline selected sample 3, with DockQ 0.819.
+The choice is deterministic. Five samples from one seed still miss the
+variation across seeds.
 For a [reproducible comparison](https://github.com/sokrypton/colabfold-agents/issues/106#issuecomment-8270430759),
 use the score sources in `pool.FILES`, take the top-ranked sample per target
 and seed, and pair interfaces. The detail JSON files alone omit interfaces.
