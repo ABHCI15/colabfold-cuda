@@ -403,11 +403,15 @@ static std::atomic<int> sInit[64]{};  // 0 = uninit, 1 = ready, -1 = ineligible
 static std::mutex sMu;
 
 bool envDisabled() {
+#if LF_AF2_QKVG12_TEST_ENV
   static const bool off = [] {
     const char* v = std::getenv("LF_AF2_QKVG12");
     return v && *v && std::atoi(v) == 0;
   }();
   return off;
+#else
+  return false;
+#endif
 }
 
 bool probeOk(cudaError_t status) {
