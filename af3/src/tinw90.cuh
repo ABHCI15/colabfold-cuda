@@ -2218,6 +2218,8 @@ __global__ void __launch_bounds__(384, 1) tinw90Fp8K256PP(const __grid_constant_
 #if LF_OWN(4)
 {
 #if LF_GIN90
+  // gateBytes512() selects both the readiness probe and the launch.
+  if constexpr (C == 512 && T2_E8 && !LF_TINW90_FP8_C512_T2_E8) LF_TRAP
   using namespace tr90;
   using L = Lay8_256<C>;
   constexpr int KC = L::KC, NT = L::NT, N256 = L::N256, W_STG = L::W_STG, NSL64 = C / 64;
