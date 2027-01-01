@@ -486,6 +486,8 @@ __global__ void __launch_bounds__(WARPS * 32) triInK(const float* __restrict__ p
     size_t cs, const float* __restrict__ bias = nullptr)
 #if LF_OWN(5)
 {
+  // triF16Ab requires cc70 and TRI_F16_AB_T4 requires cc75. EF2 also calls triInK with half at C=256. Keep that width.
+  if constexpr (LF_NEVER_PRE_AMPERE && !BIAS && C == 128 && std::is_same_v<TA, half>) LF_TRAP
   // rows are the PADDED pair space (np x np, np a multiple of 8, which is what the contraction's
   // GEMM wants); a padding row maps to no pair and writes zeros
   const size_t pp = (size_t)np * np;
@@ -804,6 +806,8 @@ __global__ void __launch_bounds__(WARPS * 32) triOutPK(const TP* __restrict__ pr
     float* __restrict__ pair, int n, int np, size_t cs, TriOutAux<TP, BIAS> __restrict__ aux)
 #if LF_OWN(1)
 {
+  // triF16Ab requires cc70 and TRI_F16_AB_T4 requires cc75. The same half operands give triangleFused128 a half product.
+  if constexpr (LF_NEVER_PRE_AMPERE && !BIAS && C == 128 && std::is_same_v<TP, half>) LF_TRAP
   const size_t pp = (size_t)np * np;
   constexpr int PV = 16 / sizeof(TP);
   constexpr float divisor = (float)(1u << SCL);
