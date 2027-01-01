@@ -3538,3 +3538,45 @@ Two smaller instrument notes from the same day. A CIF carries `--out`'s basename
 `_entry.id`, so two folds written to different paths always differ: write both arms to one path, or
 normalise before hashing. And a package file's mtime is its build date, not its install date, which
 matters when dating a driver change against a run.
+
+## One seed is not a verdict: what three seeds did to a FoldBench comparison (2026-12-31)
+
+A registered 128-SM check of `LF_SEER_SM89` against stock, both arms from B66 `32f55d8e4`, OpenBind-0,
+`--fp8 --approx=2 --spatt`, the 21 inputs of the frozen 150 that fall inside the 900..4096 token gate,
+`compare.py` over the same three seeds on each side:
+
+| seeds | mean DockQ | 95% interval |
+|---|---:|---|
+| 50 alone | -0.0541 | [-0.1669, +0.0072] |
+| 51 alone | **+0.0344** | [-0.0280, +0.1250] |
+| 52 alone | -0.0175 | [-0.0453, +0.0004] |
+| 50, 51, 52 | -0.0124 | [-0.0277, -0.0014] |
+
+**Single seeds land from -0.054 to +0.034 on the same two builds**, and the sign is not stable. The
+pooled point estimate is four times smaller than the first seed's and its interval is an eighth as
+wide. Read one seed and you will publish the draw.
+
+The mechanism here was one bimodal target. `8wt6-assembly1`, 1,838 tokens, scores either about
+0.78..0.85 or about 0.29..0.51, **and the whole seed moves together** -- all five samples, in both
+arms:
+
+```
+base  seed 50   0.749 0.849 0.830 0.819 0.708        base  seed 51   0.348 0.414 0.431 0.287 0.426
+seer  seed 50   0.483 0.347 0.356 0.735 0.617        seer  seed 51   0.796 0.817 0.763 0.783 0.801
+```
+
+At seed 50 that reads as the candidate destroying a target, 0.8194 against 0.3473 on the top-ranked
+sample. The base arm does the same thing one seed later. Over three seeds the target comes out
++0.0450 in the candidate's favour. A per-sample mean does not rescue a single seed here, because the
+modes are seed-level rather than sample-level, so five samples of one seed are one observation of the
+thing that varies.
+
+Two practical notes. `8wt6-assembly1` is also the only target in either arm whose ranking scores go
+degenerate, five samples at about -99.3 with its DockQ unaffected, so "the top-ranked sample" there
+is an arbitrary pick among ties -- worth knowing before using that target for anything. And a target
+with modes this far apart deserves to be named in a report rather than averaged in silently: it
+widens an interval far more than it shifts a mean.
+
+None of this says a small real difference cannot exist. Over 18 targets and 132 interface pairs the
+pooled interval excludes zero while straddling the -0.02 limit, which is an honest "undecided", not a
+pass and not a failure.
