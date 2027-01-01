@@ -5271,6 +5271,12 @@ void scheduleSingleTrack(float* pair, float* single, const float* seqMask, int n
         M.meta(B + ".singleAttention.dimension") == 24 && plBytes <= cardBytes() / 16)
       return true;
 #endif
+#if LF_CHAI_PING_SM12
+    if (stForkLong && std::is_same_v<T, half> && M.flag("trunk.dialect.parallelPairformer") &&
+        !extraBias && !TIGHT_STACK && (ccOf() == 120 || ccOf() == 121) && n <= 4096 &&
+        M.meta(B + ".singleAttention.dimension") == 24 && plBytes <= cardBytes() / 16)
+      return true;
+#endif
 #ifndef LF_ST_FORK_LONG_SM89
 #define LF_ST_FORK_LONG_SM89 0
 #endif
@@ -6387,6 +6393,55 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
 #endif
         std::swap(src, dst);
       }
+    }
+#endif
+#if LF_CHAI_PING_SM12 && LF_TRIOUT_VST12 && !LF_REG_STAGES && defined(LF_AF3_MAIN_TU) && !LF_PAIR_FP16 && !(LF_TRIOUT80_F16_EXT & 2)
+    // Blackwell (sm_120a / sm_121a): 0-ULP ping-pong + side-stream singleTrack overlap for Chai-1 parallel pairformer.
+    if (k == 0 && blocks_ >= 2 && (ccOf() == 120 || ccOf() == 121) && M.flag("trunk.dialect.parallelPairformer") &&
+        t.C == 256 && PAIR16 && fp8Tensor() && !sharded(t) && !TIGHT_STACK && !shortPair(pairs, t.C) &&
+        t.n >= FUSED_WIDE_MIN_TOKENS && fitsSmem(wideTriFitsSmem(t.C)) &&
+        fitsSmem(triangleOutSmem<256, 4, __nv_bfloat16, 16, __nv_bfloat16>())) {
+      const int n = t.n;
+      constexpr int C = 256;
+      float* src = t.pair;
+      float* dst = scratch<float>("par.base", pairs * C / 2);
+      struct PingGuard {
+        ~PingGuard() { TRI_RESIDUAL_FROM_SM12 = nullptr; RESIDUAL_INTO = nullptr; RESIDUAL_UNTRANSPOSED = false; }
+      } pingGuard;
+      for (; k < (blocks_ & ~1); ++k) {
+        const std::string B = "trunk.pairformerBlocks." + std::to_string(k);
+        const std::string pre = B + ".triangleMultiplicationOutgoing";
+#if LF_PAIR_MLA
+        pair_mla::beginBlock(t.pass - 1, k);
+#endif
+        scheduleSingleTrack<T>(src, t.single, t.seqMask, n, C, t.Cs, B, nullptr);
+        if (isDeadTriangle(pre) || triangleBiased(pre) || lenW(pre + ".projection") != (size_t)2 * C * C || live::planes(pre, C) != C) {
+          CK(cudaMemcpyAsync(dst, src, pairs * C * sizeof(P16), cudaMemcpyDeviceToDevice, STREAM));
+          triangle<T>(dst, t.pairMask, n, C, pre, true, t.divide);
+        } else {
+          RESIDUAL_INTO = dst;
+          RESIDUAL_UNTRANSPOSED = false;
+          TRI_RESIDUAL_FROM_SM12 = src;
+          triangle<T>(src, t.pairMask, n, C, pre, true, t.divide);
+          if (TRI_RESIDUAL_FROM_SM12) {
+            TRI_RESIDUAL_FROM_SM12 = nullptr;
+            RESIDUAL_INTO = nullptr;
+            lfFailJob("LF_CHAI_PING_SM12: triangleOutK<VST> did not consume TRI_RESIDUAL_FROM_SM12");
+          }
+        }
+        RESIDUAL_INTO = dst;
+        for (auto u : {PairUpdate::TriIn, PairUpdate::GridRow, PairUpdate::GridCol, PairUpdate::Transition}) {
+          RESIDUAL_UNTRANSPOSED = u == PairUpdate::GridCol;
+          runPairUpdate<T>(u, src, t.pairMask, n, C, B, t.swap, t.divide, 4);
+        }
+        RESIDUAL_INTO = nullptr;
+        RESIDUAL_UNTRANSPOSED = false;
+#if LF_PAIR_MLA
+        pair_mla::endBlock();
+#endif
+        std::swap(src, dst);
+      }
+      singleTrackJoin();
     }
 #endif
     // Chai-1 reads the block input five times. Preserve it until singleTrack
