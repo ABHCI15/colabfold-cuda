@@ -47,30 +47,37 @@ inK(const float* __restrict__ msa, const float* __restrict__ lnS, const float* _
   }
   cpWait<0>();
   __syncthreads();
-  float acc[NC / 8][4];
-#pragma unroll
-  for (int nt = 0; nt < NC / 8; ++nt) { acc[nt][0] = 0.f; acc[nt][1] = 0.f; acc[nt][2] = 0.f; acc[nt][3] = 0.f; }
   const int kl = ((lane >> 3) & 1) * 8 + (lane & 7), cl = (lane >> 4) * 8;
-#pragma unroll
-  for (int ks = 0; ks < CM / 16; ++ks) {
-    uint32_t a[4];
-    ldsm4(a, As + (warp * 16 + (lane & 15)) * LDA + ks * 32 + (lane >> 4) * 16);
-#pragma unroll
-    for (int nt = 0; nt < NC / 8; nt += 2) {
-      uint32_t vb[4];
-      ldsm4t(vb, Bs + (ks * 16 + kl) * LDB + (nt * 8 + cl) * 2);
-      mma16816(acc[nt], a, vb[0], vb[1]); mma16816(acc[nt + 1], a, vb[2], vb[3]);
-    }
-  }
   const size_t ra = row0 + warp * 16 + g, rb = ra + 8;
   const float ma = ra < rows ? __ldg(mask + ra) : 0.f, mb = rb < rows ? __ldg(mask + rb) : 0.f;
+  // When O > 32 (NC = 128), split the output tiles in two halves so accumulators take 32 regs instead of 64 (0-ULP).
+  constexpr int H = O > 32 ? 2 : 1;
+  constexpr int NT_H = (NC / 8) / H;
+#pragma unroll 1
+  for (int hf = 0; hf < H; ++hf) {
+    float acc[NT_H][4];
 #pragma unroll
-  for (int nt = 0; nt < NC / 8; ++nt) {
-    const int c = nt * 8 + tig * 2, cc = c & (O - 1);
-    half* dst = (c < O ? Lg : Rg) + (GROUPED ? (size_t)(cc / K) * rows * K + (cc % K) : (size_t)cc);
-    constexpr int LD = GROUPED ? K : O;
-    if (ra < rows) *reinterpret_cast<half2*>(dst + ra * LD) = __floats2half2_rn(acc[nt][0] * ma, acc[nt][1] * ma);
-    if (rb < rows) *reinterpret_cast<half2*>(dst + rb * LD) = __floats2half2_rn(acc[nt][2] * mb, acc[nt][3] * mb);
+    for (int nt = 0; nt < NT_H; ++nt) { acc[nt][0] = 0.f; acc[nt][1] = 0.f; acc[nt][2] = 0.f; acc[nt][3] = 0.f; }
+#pragma unroll 1
+    for (int ks = 0; ks < CM / 16; ++ks) {
+      uint32_t a[4];
+      ldsm4(a, As + (warp * 16 + (lane & 15)) * LDA + ks * 32 + (lane >> 4) * 16);
+#pragma unroll
+      for (int nt = 0; nt < NT_H; nt += 2) {
+        const int gnt = hf * NT_H + nt;
+        uint32_t vb[4];
+        ldsm4t(vb, Bs + (ks * 16 + kl) * LDB + (gnt * 8 + cl) * 2);
+        mma16816(acc[nt], a, vb[0], vb[1]); mma16816(acc[nt + 1], a, vb[2], vb[3]);
+      }
+    }
+#pragma unroll
+    for (int nt = 0; nt < NT_H; ++nt) {
+      const int c = (hf * NT_H + nt) * 8 + tig * 2, cc = c & (O - 1);
+      half* dst = (c < O ? Lg : Rg) + (GROUPED ? (size_t)(cc / K) * rows * K + (cc % K) : (size_t)cc);
+      constexpr int LD = GROUPED ? K : O;
+      if (ra < rows) *reinterpret_cast<half2*>(dst + ra * LD) = __floats2half2_rn(acc[nt][0] * ma, acc[nt][1] * ma);
+      if (rb < rows) *reinterpret_cast<half2*>(dst + rb * LD) = __floats2half2_rn(acc[nt][2] * mb, acc[nt][3] * mb);
+    }
   }
 }
 inline bool has(int Cm, int o, int k) { return ccMajor() >= 8 && Cm == CM && o == 64 && k == K; }

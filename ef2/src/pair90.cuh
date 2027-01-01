@@ -852,7 +852,8 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P 
   constexpr bool E8G = E8M & 1, E8P = E8M & 2, DBL_O = E8G && SLOTS == 2;
   // With one output stage, the ring fits three mixed or four FP8 weight pairs.
   constexpr bool SEPARATE = std::is_same_v<P, GResidualParams>;
-  constexpr bool EARLY = E8M == 0 && (EDGE || SEPARATE);
+  // Run gate(0) before normalizing X and overlap gate(b+1) with store(b) for every form (cuts live regs, 0-ULP).
+  constexpr bool EARLY = true;
   static_assert(SLOTS == 2 || (SLOTS == 3 && E8M == 1) || (SLOTS == 4 && E8M == 3));
   constexpr int WG_BYTES = E8G ? 8192 : 16384, WP_BYTES = E8P ? 8192 : 16384, PAIR_BYTES = WG_BYTES + WP_BYTES;
   constexpr int O_SLOTS = DBL_O ? 2 : 1;
@@ -981,9 +982,8 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P 
     } else {
       ln_frag(fz, sZ_u, rho0, sGi, sBi, lane, p.eps);     // LN_in(z): the gate's operand
     }
-    // For BF16 edge and separate residual tiles, consume the packed gate operand before
-    // normalizing the product. This keeps both norms' FP32 temporaries
-    // from overlapping and spilling to local memory.
+    // Consume the packed gate operand before normalizing the product so both norms'
+    // FP32 temporaries do not overlap and spill to local memory.
     float ag[16];
     auto gate = [&](uint32_t slot) {
       const int sw = slot % SLOTS;
@@ -1021,7 +1021,7 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P 
       if constexpr (E8P) ln_regs8(ex, fx, sGo, sBo, lane, p.eps); else ln_regs(fx, sGo, sBo, lane, p.eps);
     }
     (void)vA; (void)vB;
-#pragma unroll 1
+#pragma unroll
     for (int b = 0; b < 8; ++b, ++w) {
       const int sw = w % SLOTS;
       float ap[16];
@@ -1040,27 +1040,27 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P 
         ldsm_x4(r4, sZ_u + (uint32_t)(col >> 6) * CHUNK_BYTES + swz128((uint32_t)row, (uint32_t)((col & 63) * 2)));
         rA[2 * h] = r4[0]; rB[2 * h] = r4[1]; rA[2 * h + 1] = r4[2]; rB[2 * h + 1] = r4[3];
       }
-      if (!EARLY && SLOTS == 2 && p.dst) {                                        // (the residual is another pair's: its values straight from memory, zeros past the grid)
-        const bool okA = i < p.nr && jA < p.nc, okB = i < p.nr && jB < p.nc;
+      if constexpr (!EDGE && !SEPARATE) {
+        if (SLOTS == 2 && p.dst) {                                      // (the residual is another pair's: its values straight from memory, zeros past the grid)
+          const bool okA = i < p.nr && jA < p.nc, okB = i < p.nr && jB < p.nc;
 #pragma unroll
-        for (int c = 0; c < 4; ++c) {
-          const int col = 32 * b + 8 * c + 2 * q;
-          rA[c] = okA ? *reinterpret_cast<const uint32_t*>(p.dst + ((size_t)i * p.nc + jA) * CZ + col) : 0u;
-          rB[c] = okB ? *reinterpret_cast<const uint32_t*>(p.dst + ((size_t)i * p.nc + jB) * CZ + col) : 0u;
+          for (int c = 0; c < 4; ++c) {
+            const int col = 32 * b + 8 * c + 2 * q;
+            rA[c] = okA ? *reinterpret_cast<const uint32_t*>(p.dst + ((size_t)i * p.nc + jA) * CZ + col) : 0u;
+            rB[c] = okB ? *reinterpret_cast<const uint32_t*>(p.dst + ((size_t)i * p.nc + jB) * CZ + col) : 0u;
+          }
         }
       }
       wgmma_wait1();
       fence_regs(ag);
-      float activated[16];
       const float hinvG = E8G ? 0.5f * p.invG : 0.5f;
       const float halfScale = E8P ? 0.5f * p.invP : 0.5f;
 #pragma unroll
-      for (int e = 0; e < 16; ++e) activated[e] = fmaf(halfScale, tanhf_(ag[e] * hinvG), halfScale);
+      for (int e = 0; e < 16; ++e) ag[e] = fmaf(halfScale, tanhf_(ag[e] * hinvG), halfScale);
       wgmma_wait0();
       fence_regs(ap);
       __syncwarp();
       if (lane == 0) mbar_arrive(wEmpty + sw);
-      if constexpr (EARLY) if (b < 7) gate(w + 1);  // overlap the next gate with this store
       if (b & 1) {                                        // chunk b / 2's last residual read: the producer may refill it
         fence_proxy_async();
         __syncwarp();
@@ -1072,17 +1072,28 @@ __global__ void __launch_bounds__(NTHR, 1) triOutG90K(const __grid_constant__ P 
         if (lane == 0) { if constexpr (DBL_O) tma_wait_read1(); else tma_wait_read0(); }
         __syncwarp();
       }
-      storeGated32(ob_u, b, lane, rA, rB, ap, activated);
+      storeGated32(ob_u, b, lane, rA, rB, ap, ag);
+      if constexpr (EARLY) if (b < 7) { __syncwarp(); gate(w + 1); }  // 2-deep WGMMA overlap (no loop-header PHI)
       if (b & 1) {                                        // the pair's 64 channels of this warp's 16 tokens, one bulk store
         fence_proxy_async();
         __syncwarp();
         if (lane == 0) { tma_store_3d(&p.tm_o, ob, 64 * (b >> 1), j, i); tma_commit(); }
       }
     }
+    if constexpr (!E8G) {
 #pragma unroll
-    for (int ks = 0; ks < KS; ++ks) { fence_regs(fz[ks]); fence_regs(fx[ks]); }
+      for (int ks = 0; ks < KS; ++ks) fence_regs(fz[ks]);
+    } else {
 #pragma unroll
-    for (int ks = 0; ks < KS / 2; ++ks) { fence_regs(ez[ks]); fence_regs(ex[ks]); }
+      for (int ks = 0; ks < KS / 2; ++ks) fence_regs(ez[ks]);
+    }
+    if constexpr (!E8P && !P8) {
+#pragma unroll
+      for (int ks = 0; ks < KS; ++ks) fence_regs(fx[ks]);
+    } else {
+#pragma unroll
+      for (int ks = 0; ks < KS / 2; ++ks) fence_regs(ex[ks]);
+    }
   }
   if (lane == 0) tma_wait_all();
 #else
