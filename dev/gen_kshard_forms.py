@@ -7,7 +7,7 @@
 The kernels of a part are the same on every card. A list that lacks a form does not break a build: build.sh compiles that part
 the full way and says so in its log.
 """
-import glob, os, re, subprocess, sys
+import glob, os, re, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'dev', 'fastcc'))
@@ -40,14 +40,17 @@ def declarations():
     name = re.compile(r'(\w+)\s*\(')
     files = [f for d in ('*/src/', 'cpp/*/src/') for e in ('*.cuh', '*.cu', '*.h') for f in glob.glob(os.path.join(ROOT, d + e))]
     for f in files:
-        with open(f, errors='replace') as h:
-            t = re.sub(r'//[^\n]*', '', h.read())
+        with open(f, encoding='utf-8', errors='replace') as h:
+            t = re.sub(r'/\*.*?\*/|//[^\n]*', '', h.read(), flags=re.S)
         for m in re.finditer(r'__global__', t):
             k = name.search(t, m.end())
             while k and k[1] in ('__launch_bounds__', '__attribute__', '__maxnreg__'):
                 k = name.search(t, end_of_list(t, k.end()))
             if k:
-                a = split(t[k.end():end_of_list(t, k.end()) - 1])
+                end = end_of_list(t, k.end())
+                if end <= k.end() or t[end - 1] != ')':
+                    continue
+                a = split(t[k.end():end - 1])
                 s = frozenset(i for i, x in enumerate(a) if '__grid_constant__' in x)
                 if s:
                     marked.setdefault(k[1], set()).add((len(a), s))
@@ -64,39 +67,64 @@ def forms(obj):
         if not m:
             continue                           # not a template: its definition is enough
         i, depth = m.end(), 1
-        while depth:
+        while depth and i < len(x):
             depth += (x[i] == '<') - (x[i] == '>')
             i += 1
-        name, targs, args = m[2], split(x[m.end():i - 1]), split(x[i + 1:x.rindex(')')])
+        if depth != 0:
+            raise ValueError(f'unbalanced template arguments in demangled symbol: {x!r}')
+        if i >= len(x) or x[i] != '(':
+            raise ValueError(f'missing parameter list in demangled symbol: {x!r}')
+        close = x.rfind(')')
+        if close <= i:
+            raise ValueError(f'unclosed parameter list in demangled symbol: {x!r}')
+        name, targs, args = m[2], split(x[m.end():i - 1]), split(x[i + 1:close])
+        if any(not a for a in args):
+            raise ValueError(f'empty parameter in demangled symbol: {x!r}')
         for k, a in enumerate(args):
             if 'is_same_v' in a:               # TriOutAux<TP, BIAS> of af3/src/fusedtriangle.cuh: the symbol leaves out what is compared
-                assert name in ('triOutK', 'triOutPK'), x
+                if name not in ('triOutK', 'triOutPK'):
+                    raise ValueError(f'unexpected is_same_v parameter in {name}: {x!r}')
                 args[k] = 'unsigned int*' if targs[2:4] == ['__half', 'false'] else 'float const*'
         if name in marked:
             same = [s for n, s in marked[name] if n == len(args)]
             # (no declaration of that length: an #if stands inside the list. The structs passed by value among the marked places)
-            at = same[0] if same else {k for n, s in marked[name] for k in s if k < len(args) and args[k][-1] != '*' and '_' in args[k]}
+            at = same[0] if same else {k for n, s in marked[name] for k in s if k < len(args) and args[k] and args[k][-1] != '*' and '_' in args[k]}
             args = ['const __grid_constant__ ' * (k in at) + a for k, a in enumerate(args)]
         out.add(f'template __global__ {x[:i]}({", ".join(args)});')
     return sorted(out)
 
 
-def main():
-    check = sys.argv[1] == '--check'
-    port, n, obj = sys.argv[1 + check:]
+def main(argv=None):
+    cli = sys.argv[1:] if argv is None else list(argv)
+    check = bool(cli) and cli[0] == '--check'
+    rest = cli[1:] if check else cli
+    if len(rest) != 3 or any(not a for a in rest) or any(a.startswith('-') for a in rest[:2]):
+        print('usage: dev/gen_kshard_forms.py [--check] <port> <N> <object>', file=sys.stderr)
+        sys.exit(2)
+    port, n, obj = rest
     path = os.path.join(ROOT, port, 'src', 'kshard_forms', n + '.inc')
     text = f'// The kernels of kshard{n}_tu.cu. Written by dev/gen_kshard_forms.py.\n' + ''.join(f + '\n' for f in forms(obj))
     if check:
-        with open(path) as f:
+        with open(path, encoding='utf-8') as f:
             old, new = set(f.read().splitlines()), set(text.splitlines())
         for l in sorted(new - old):
             print('missing ', l)
         for l in sorted(old - new):
             print('not in the object ', l)
         sys.exit(old != new)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, 'w') as f:
-        f.write(text)
+    out_dir = os.path.dirname(path)
+    os.makedirs(out_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=f'.{os.path.basename(path)}.', suffix='.tmp', dir=out_dir)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(text)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
     print(f'{port} part {n}: {text.count(chr(10)) - 1} forms')
 
 
