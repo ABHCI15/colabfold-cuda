@@ -734,27 +734,130 @@ inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const Samp
     return out;
   }
 }
-// the template's records (pdb.template, from ef2-featurise / export_input.mjs) with these coordinates
-inline void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x,
-                     const std::vector<float>* bfactor = nullptr) {
+struct Ef2PdbTemplateSlot {
+  size_t offset;
+  int64_t atom;
+};
+
+struct Ef2PdbTemplate {
+  std::string text;
+  std::vector<Ef2PdbTemplateSlot> slots;
+  bool loaded = false;
+};
+
+inline bool ef2PdbIndexField(const std::string& field, double& v) {
+  char* end = nullptr;
+  v = std::strtod(field.c_str(), &end);
+  if (end == field.c_str()) return false;
+  while (*end && std::isspace((unsigned char)*end)) ++end;
+  return !*end && std::isfinite(v) && std::fabs(v) <= 1e9;
+}
+
+inline Ef2PdbTemplate loadEf2PdbTemplate(const std::string& templatePath) {
   std::ifstream in(templatePath);
   if (!in) lfFailJob("no " + templatePath + " (cpp/featurise/ef2-featurise writes it)");
-  FILE* f = openOut(out, "w");
+  Ef2PdbTemplate t;
   std::string line;
   while (std::getline(in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
-      int atom = (int)lround(atof(line.substr(30, 8).c_str())) * 1000 + (int)lround(atof(line.substr(38, 8).c_str()));
-      if (atom < 0 || (size_t)atom * 3 + 2 >= x.size() || (bfactor && (size_t)atom >= bfactor->size())) {
-        fclose(f);
-        lfFailJob("pdb.template atom index " + std::to_string(atom) + " out of range (" + std::to_string(x.size() / 3) + ")");
-      }
-      char coords[64];
-      snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f  1.00%6.2f", x[(size_t)atom * 3], x[(size_t)atom * 3 + 1],
-               x[(size_t)atom * 3 + 2], bfactor ? (*bfactor)[(size_t)atom] : 0.0);
-      line = line.substr(0, 30) + coords + line.substr(66);
+      double hi = 0, lo = 0;
+      if (!ef2PdbIndexField(line.substr(30, 8), hi) || !ef2PdbIndexField(line.substr(38, 8), lo))
+        lfFailJob("pdb.template has non-finite or out-of-range atom index");
+      const int64_t atom = (int64_t)llround(hi) * 1000LL + (int64_t)llround(lo);
+      t.slots.push_back({t.text.size() + 30, atom});
     }
-    fprintf(f, "%s\n", line.c_str());
+    t.text.append(line);
+    t.text.push_back('\n');
   }
+  if (in.bad()) lfFailJob("error reading " + templatePath);
+  t.loaded = true;
+  return t;
+}
+
+// Fast printf-exact fixed-width formatter (%8.3f or %6.2f): falls back to snprintf near half-way ties,
+// for non-finite values, or when the formatted width exceeds `width`.
+inline bool formatEf2FixedInPlace(char* dst, double v, int width, int digits, double scale, double maxAbs) noexcept {
+  if (!std::isfinite(v)) return false;
+  const bool neg = std::signbit(v);
+  const double a = std::fabs(v);
+  if (a >= maxAbs) return false;
+  const double scaled = a * scale;
+  const double fl = std::floor(scaled);
+  const double rem = scaled - fl;
+  if (std::fabs(rem - 0.5) <= 1e-5) return false;
+  int64_t val = (int64_t)fl + (rem >= 0.5 ? 1 : 0);
+  char tmp[16];
+  int n = 0;
+  for (int d = 0; d < digits; ++d) {
+    tmp[n++] = (char)('0' + (val % 10));
+    val /= 10;
+  }
+  tmp[n++] = '.';
+  do {
+    tmp[n++] = (char)('0' + (val % 10));
+    val /= 10;
+  } while (val > 0);
+  if (neg) tmp[n++] = '-';
+  if (n > width) return false;
+  const int pad = width - n;
+  for (int i = 0; i < pad; ++i) dst[i] = ' ';
+  for (int i = 0; i < n; ++i) dst[pad + i] = tmp[n - 1 - i];
+  return true;
+}
+
+// the template's records (pdb.template, from ef2-featurise / export_input.mjs) with these coordinates
+inline void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x,
+                     const std::vector<float>* bfactor = nullptr, const Ef2PdbTemplate* cached = nullptr) {
+  Ef2PdbTemplate owned;
+  const Ef2PdbTemplate& tpl = (cached && cached->loaded) ? *cached : (owned = loadEf2PdbTemplate(templatePath));
+  const uint64_t nAtoms = x.size() / 3;
+  std::string body = tpl.text;
+  char* base = body.data();
+  bool needWide = false;
+  for (const auto& s : tpl.slots) {
+    if (s.atom < 0 || (uint64_t)s.atom >= nAtoms || (bfactor && (uint64_t)s.atom >= bfactor->size()))
+      lfFailJob("pdb.template atom index " + std::to_string(s.atom) + " out of range (" + std::to_string(nAtoms) + ")");
+    const size_t idx = (size_t)s.atom * 3;
+    const double x0 = x[idx], x1 = x[idx + 1], x2 = x[idx + 2];
+    const double bf = bfactor ? (double)(*bfactor)[(size_t)s.atom] : 0.0;
+    char* p = base + s.offset;
+    if (formatEf2FixedInPlace(p,      x0, 8, 3, 1000.0, 9999.0) &&
+        formatEf2FixedInPlace(p + 8,  x1, 8, 3, 1000.0, 9999.0) &&
+        formatEf2FixedInPlace(p + 16, x2, 8, 3, 1000.0, 9999.0) &&
+        formatEf2FixedInPlace(p + 30, bf, 6, 2,  100.0,  999.0)) {
+      std::memcpy(p + 24, "  1.00", 6);
+    } else {
+      char coords[256];
+      const int n = snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f  1.00%6.2f", x0, x1, x2, bf);
+      if (n < 0 || (size_t)n >= sizeof coords) lfFailJob("PDB coordinate formatting failed");
+      if (n == 36) {
+        std::memcpy(p, coords, 36);
+      } else {
+        needWide = true;
+        break;
+      }
+    }
+  }
+  if (needWide) {
+    body.clear();
+    body.reserve(tpl.text.size() + 256);
+    size_t pos = 0;
+    for (const auto& s : tpl.slots) {
+      if (s.atom < 0 || (uint64_t)s.atom >= nAtoms || (bfactor && (uint64_t)s.atom >= bfactor->size()))
+        lfFailJob("pdb.template atom index " + std::to_string(s.atom) + " out of range (" + std::to_string(nAtoms) + ")");
+      body.append(tpl.text, pos, s.offset - pos);
+      const size_t idx = (size_t)s.atom * 3;
+      const double bf = bfactor ? (double)(*bfactor)[(size_t)s.atom] : 0.0;
+      char coords[256];
+      const int n = snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f  1.00%6.2f", (double)x[idx], (double)x[idx + 1], (double)x[idx + 2], bf);
+      if (n < 0 || (size_t)n >= sizeof coords) lfFailJob("PDB coordinate formatting failed");
+      body.append(coords, (size_t)n);
+      pos = s.offset + 36;
+    }
+    body.append(tpl.text, pos, tpl.text.size() - pos);
+  }
+  FILE* f = openOut(out, "w");
+  if (!body.empty()) fwrite(body.data(), 1, body.size(), f);
   closeOut(f, out);
 }
 
@@ -813,8 +916,9 @@ inline std::vector<ScoreAtom> structureAtoms(const std::string& dir, const Outpu
   return atoms;
 }
 inline void writeStructure(const std::string& dir, const std::string& out, const std::vector<float>& x,
-                           const std::vector<float>& bfactor, const OutputFeatures& ft) {
-  if (!cifPath(out)) { writePdb(dir + "/pdb.template", out, x, &bfactor); return; }
+                           const std::vector<float>& bfactor, const OutputFeatures& ft,
+                           const Ef2PdbTemplate* pdbCache = nullptr) {
+  if (!cifPath(out)) { writePdb(dir + "/pdb.template", out, x, &bfactor, pdbCache); return; }
   auto atoms = structureAtoms(dir, ft);
   try { writeCif(out, x, bfactor.data(), atoms, pdbLinks(dir + "/pdb.template")); }   // (a file it cannot write: named, and the job ends - #6)
   catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
