@@ -79,6 +79,19 @@ inline bool ensureReady(bool nb, int n, int heads, bool pair) {
   return st == 1;
 }
 
+#if LF_AF2_FLASH16_RR4_SM12
+inline bool ensureReadyRr4() {
+  static LF_TLS int st = -1;
+  if (st < 0) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(STREAM, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) return false;
+    const int cc = ccOf();
+    st = ((cc == 120 || cc == 121) && fitsSmem(SMEM_BIAS_4) && readyRr4(cc)) ? 1 : 0;
+  }
+  return st == 1;
+}
+#endif
+
 template <bool NB, class OT>
 inline bool runMsa(const half* qkvg, const half* bias, int stride, OT* out,
                    int n, int heads, size_t rows, float scale,
@@ -109,6 +122,14 @@ inline bool runMsa(const half* qkvg, const half* bias, int stride, OT* out,
       else
         launchNoBiasHalf(qkvg, out, n, heads, scale, rows, rowStride, posStride, outRowStride, outPosStride, sw, STREAM);
     } else {
+#if LF_AF2_FLASH16_RR4_SM12
+      if (n >= MIN_N_RR4 && rows >= 16 && ensureReadyRr4()) {
+        if constexpr (std::is_same_v<OT, __nv_bfloat16>)
+          launchBiasBf16Rr4(qkvg, bias, stride, out, n, heads, scale, rows, rowStride, posStride, outRowStride, outPosStride, sw, STREAM);
+        else
+          launchBiasHalfRr4(false, qkvg, bias, stride, out, n, heads, scale, rows, rowStride, posStride, outRowStride, outPosStride, sw, STREAM);
+      } else
+#endif
       if constexpr (std::is_same_v<OT, __nv_bfloat16>)
         launchBiasBf16(qkvg, bias, stride, out, n, heads, scale, rows, rowStride, posStride, outRowStride, outPosStride, sw, STREAM);
       else
@@ -132,6 +153,11 @@ inline bool runPair(const half* qkvg, const half* bias, int stride, const float*
   bool nogate = false;
 #if LF_GATE_OUT_SM12
   if (go12::GATE_OUT12.in) nogate = true;
+#endif
+#if LF_AF2_FLASH16_RR4_SM12
+  if (n >= MIN_N_RR4 && rows >= 16 && ensureReadyRr4())
+    launchBiasHalfRr4(nogate, qkvg, bias, stride, out, n, heads, scale, rows, rs, ps, ors, ops, sw, STREAM);
+  else
 #endif
   launchBiasHalf(nogate, qkvg, bias, stride, out, n, heads, scale, rows, rs, ps, ors, ops, sw, STREAM);
 #if LF_GATE_OUT_SM12
