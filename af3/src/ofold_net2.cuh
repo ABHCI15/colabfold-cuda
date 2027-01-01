@@ -1436,16 +1436,32 @@ inline void msaTrunk(const Ctx& c, const MsaPass& mp, PT* z, const float* emb, i
     pairWeightedAverage(lp.sub("msa_update/msa_pair_weighted_averaging"), m, z, c.pairMask, S, T, Cm, Cz);
     moeTransition(lp.sub("msa_update/transition"), m, R, Cm, mp.groups, mp.valid);
 #if LF_OFOLD_PAIRFUSE80
-    if (!pairfuse80::tryPairUpdate(lp.sub("triangle_pair_update"), z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask))
+    if (!pairfuse80::tryPairUpdate(lp.sub("triangle_pair_update"), z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask
+#if LF_OFOLD_FLASH90
+                                   , c.allTokLive
 #endif
-      pairUpdate(lp.sub("triangle_pair_update"), z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask);
+                                   ))
+#endif
+      pairUpdate(lp.sub("triangle_pair_update"), z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask
+#if LF_OFOLD_FLASH90
+                 , c.allTokLive
+#endif
+                 );
   }
   const L fp = p.sub("final_pair_update");
   opm(fp.sub("outer_product_mean"), m, mm, count, z, S, T, Cm, Cz);
 #if LF_OFOLD_PAIRFUSE80
-  if (!pairfuse80::tryPairUpdate(fp.sub("triangle_pair_update"), z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask))
+  if (!pairfuse80::tryPairUpdate(fp.sub("triangle_pair_update"), z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask
+#if LF_OFOLD_FLASH90
+                                 , c.allTokLive
 #endif
-    pairUpdate(fp.sub("triangle_pair_update"), z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask);
+                                 ))
+#endif
+    pairUpdate(fp.sub("triangle_pair_update"), z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask
+#if LF_OFOLD_FLASH90
+               , c.allTokLive
+#endif
+               );
   fr(m); fr(score); fr(root); fr(mm); fr(count);
 }
 

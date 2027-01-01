@@ -51,10 +51,17 @@ struct TrunkGraphKey {
   void* z = nullptr;
   const float* mask2T = nullptr;
   bool z16 = false, exact = false;
+#if LF_OFOLD_FLASH90
+  bool allTokLive = false;
+  int flash90Mode = 0;
+#endif
   uint64_t arenaEpoch = 0, memGen = 0;
   bool operator==(const TrunkGraphKey& o) const {
     return ctx == o.ctx && T == o.T && Cs == o.Cs && Cz == o.Cz && s == o.s && sInit == o.sInit &&
            z == o.z && mask2T == o.mask2T && z16 == o.z16 && exact == o.exact &&
+#if LF_OFOLD_FLASH90
+           allTokLive == o.allTokLive && flash90Mode == o.flash90Mode &&
+#endif
            arenaEpoch == o.arenaEpoch && memGen == o.memGen;
   }
 };
@@ -127,7 +134,11 @@ inline void trunkPassT(const Ctx& c, Trunk& t, const MsaPass& mp, const float* m
 #if LF_OFOLD_GRAPH
   if (graphsEnabled() && !STAGES && !taps) {
     auto& gc = trunkGraphCache();
-    TrunkGraphKey cur{&c, c.T, t.Cs, t.Cz, t.s, t.sInit, t.z, mask2T, t.z16, EXACT, tempArena().epoch, MEM_GEN};
+    TrunkGraphKey cur{&c, c.T, t.Cs, t.Cz, t.s, t.sInit, t.z, mask2T, t.z16, EXACT,
+#if LF_OFOLD_FLASH90
+                      c.allTokLive, ofo::flash90::modeMask(),
+#endif
+                      tempArena().epoch, MEM_GEN};
     if (!(cur == gc.key)) { gc.destroy(); gc.key = cur; }
     if (!gc.warmed) {
       runSingleAndPairformer();
@@ -1079,7 +1090,11 @@ inline void tokenAttention(const L& a, const Ctx& c, const DenoiseCtx& d, int b,
       toHalfRowsK<TX><<<blocks(rows * d.Ct), 256, 0, STREAM>>>(x, converted, rows, d.Ct, d.Ct);
       xh = converted;
     }
-    const bool ok = mhaHalf80(a, xh, xh, NS, c.T, c.T, d.Ct, d.Ct, d.Htok, p, upd);
+    const bool ok = mhaHalf80(a, xh, xh, NS, c.T, c.T, d.Ct, d.Ct, d.Htok, p, upd
+#if LF_OFOLD_FLASH90
+                              , c.allTokLive, true
+#endif
+                              );
     fr(converted);
     if (ok) return;
     unpacked = tmpf(n);
@@ -1520,6 +1535,10 @@ struct DenoiseGraphKey {
   int tokBiasStride = 0;
 #endif
   bool exact = false;
+#if LF_OFOLD_FLASH90
+  bool allTokLive = false;
+  int flash90Mode = 0;
+#endif
   uint64_t arenaEpoch = 0, memGen = 0;
   bool operator==(const DenoiseGraphKey& o) const {
     return ctx == o.ctx && T == o.T && AP == o.AP && NW == o.NW && NS == o.NS &&
@@ -1528,7 +1547,11 @@ struct DenoiseGraphKey {
 #if LF_OFOLD_FLASH80_V2
            encBiasH == o.encBiasH && decBiasH == o.decBiasH && tokBiasStride == o.tokBiasStride &&
 #endif
-           exact == o.exact && arenaEpoch == o.arenaEpoch && memGen == o.memGen;
+           exact == o.exact &&
+#if LF_OFOLD_FLASH90
+           allTokLive == o.allTokLive && flash90Mode == o.flash90Mode &&
+#endif
+           arenaEpoch == o.arenaEpoch && memGen == o.memGen;
   }
 };
 struct DenoiseGraphCache {
@@ -1756,7 +1779,11 @@ inline void denoise(const Ctx& c, DenoiseCtx& d, const float* xIn, float sigma, 
 #if LF_OFOLD_FLASH80_V2
                       d.encBiasH, d.decBiasH, d.tokBiasStride,
 #endif
-                      EXACT, tempArena().epoch, MEM_GEN};
+                      EXACT,
+#if LF_OFOLD_FLASH90
+                      c.allTokLive, ofo::flash90::modeMask(),
+#endif
+                      tempArena().epoch, MEM_GEN};
   if (!(cur == gc.key)) { gc.destroyGraphs(); gc.key = cur; }
   if (!gc.warmed[hi]) {
     denoiseCore(c, d, xIn, hi != 0, gc.dParams, out, NS);
