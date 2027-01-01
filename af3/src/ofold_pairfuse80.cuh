@@ -146,6 +146,10 @@
 namespace ofo {
 namespace pairfuse80 {
 
+// The pair stack, canUsePairI8 and canPreQuantI8 all test pairI8Enabled().
+// Keep MX8 builds, which also pass bytes through pairTransitionFused80.
+static constexpr bool skipPairI8 = LF_NEVER_CC8 && LF_OFOLD_RUNTIME_FP8 && !LF_OFOLD_PAIRFUSE80_I8 && !PF80_HAS_MX8;
+
 inline bool pairI8Enabled() {
 #if LF_OFOLD_RUNTIME_FP8
   return useOfoldRuntimeI8();
@@ -1591,6 +1595,7 @@ lnBf16ToI8_512K(const __nv_bfloat16* __restrict__ x, int8_t* __restrict__ xI8, f
                 const float* __restrict__ w, const float* __restrict__ b, float eps) 
 #if LF_OFOLD_OWN(8)
 {
+  if constexpr (skipPairI8) LF_TRAP
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= padRows) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -1639,6 +1644,7 @@ triOutGateAddLnToI8_512K(__nv_bfloat16* __restrict__ z, const half* __restrict__
                          size_t rowBase, int T, int Tpad) 
 #if LF_OFOLD_OWN(8)
 {
+  if constexpr (skipPairI8) LF_TRAP
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= padRows) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -1706,6 +1712,7 @@ addBf16HalfTransposeLnToI8_512K(__nv_bfloat16* __restrict__ z, const half* __res
                                 int Tpad) 
 #if LF_OFOLD_OWN(8)
 {
+  if constexpr (skipPairI8) LF_TRAP
   const size_t q = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const size_t total = (size_t)nb * (size_t)T;
   if (q >= total) return;
@@ -1775,6 +1782,7 @@ addBf16FloatDualLnToI8_512K(__nv_bfloat16* __restrict__ z, const float* __restri
                             float eps, const half* __restrict__ paBiasW, float* __restrict__ paBiasOut, int paH) 
 #if LF_OFOLD_OWN(8)
 {
+  if constexpr (skipPairI8) LF_TRAP
   const size_t r = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (r >= padRows) return;
   const int lane = (int)(threadIdx.x & 31);
@@ -1845,6 +1853,7 @@ addTransposedLnBf16ToI8Paged512K(__nv_bfloat16* __restrict__ z, const half* __re
                                  const float* __restrict__ nw, const float* __restrict__ nb_, float eps) 
 #if LF_OFOLD_OWN(8)
 {
+  if constexpr (skipPairI8) LF_TRAP
   const size_t localR = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   if (localR >= padN) return;
   const int lane = (int)(threadIdx.x & 31);
