@@ -970,6 +970,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
   }
   asm volatile("setmaxnreg.inc.sync.aligned.u32 112;\n" ::: "memory");
   const int warp = (tid >> 5) & 3, g = lane >> 2, tig = lane & 3;
+  constexpr int LAST_W = (LAST > 0) ? LAST : 64;
+  constexpr bool MASK64 = (LAST == 0);
   const float qs = p.scale * LOG2E;
   const uint32_t smBase = su(smem);
   uint32_t bBase0, bBase1, bBase2, bBase3;
@@ -1197,7 +1199,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
             softmaxPV_4x4_vd<CW, FIRST, APPROX, (LF_FL16_4X4_OPT ? 2 : 1), 0, STG, BIAS_T, P_SH>(curS, vdTile3 + (uint64_t)(2 - rA0) * V_RPOS, biasA, a1, peaks1, thresh1, bFold1, ovfMask, 4u, carry); \
             asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
             fenceR(carry); a0.fence(); \
-            loadBiasMaskXor4x4<CW, CLAST, STG, BIAS_T>(T_IDX, 1, curS, n, tig, bBase0, carry); \
+            loadBiasMaskXor4x4<CW, CLAST, STG, BIAS_T, MASK64>(T_IDX, 1, curS, n, tig, bBase0, carry); \
             issueQK16_4x4<CW, STG FL16_DQK_ARG>(curS, kdBase0 + (uint32_t)wgU * KD_RSTEP, qBAddr, carry); \
           } \
           wgWait0(); fenceR(biasA); a1.fence(); fenceR(carry); \
@@ -1209,10 +1211,10 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               wgWait0(); fenceR(carry); a2.fence(); \
               __syncwarp(); if (lane == 0) barArrive(empty + curS); \
               barWait(full + nxtS, nxtPh); \
-              loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, tqA, nxtS, n, tig, bBase0, biasA); \
+              loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T, MASK64>((T_IDX) + 1, tqA, nxtS, n, tig, bBase0, biasA); \
             } else { \
               barWait(full + nxtS, nxtPh); \
-              loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, tqA, nxtS, n, tig, bBase0, biasA); \
+              loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T, MASK64>((T_IDX) + 1, tqA, nxtS, n, tig, bBase0, biasA); \
               wgWait0(); fenceR(carry); a2.fence(); \
               if constexpr (!LF_FL16_4X4_OPT) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); \
               __syncwarp(); if (lane == 0) barArrive(empty + curS); \
@@ -1230,8 +1232,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
         for (int t = 1; t < nAct - 2; ++t, ++u) {
           STEP3_16_BS(t, false, 64, false, true, 64, false);
         }
-        STEP3_16_BS(tiles - 2, false, 64, false, true, LAST, true); ++u;
-        STEP3_16_BS(tiles - 1, false, LAST, true, false, LAST, true); ++u;
+        STEP3_16_BS(tiles - 2, false, 64, false, true, LAST_W, true); ++u;
+        STEP3_16_BS(tiles - 1, false, LAST_W, true, false, LAST_W, true); ++u;
 #undef STEP3_16_BS
         const GPre4x4 gpre0_0 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, row0, rA0,     h, q0 + tqA * BQ, warp, g, tig);
         const GPre4x4 gpre0_1 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, row0, rA0 + 1, h, q0 + tqA * BQ, warp, g, tig);
@@ -1260,16 +1262,16 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       wgWait0(); fenceR(carry);
 #define STEP3_16(T_IDX, FIRST, CW, CLAST, HASNXT, NW, NLAST) do { \
         softmaxPV_4x4<CW, FIRST, APPROX, true, 1, STG, BIAS_T, P_SH>(curS, startBaseS, startStepS, carry, a0, peaks0, thresh0, bFold0, ovfMask, 1u, next, bBase0, bBase1, bBase2, bBase3); \
-        loadQK16_4x4<CW, CLAST, STG, true, BIAS_T FL16_DQK_ARG>(1, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd1_0, qd1_1, next); \
+        loadQK16_4x4<CW, CLAST, STG, true, BIAS_T FL16_DQK_ARG, MASK64>(1, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd1_0, qd1_1, next); \
         wgWait0(); fenceR(carry); fenceR(next); a0.fence(); \
         softmaxPV_4x4<CW, FIRST, APPROX, true, 2, STG, BIAS_T, P_SH>(curS, startBaseS, startStepS, next, a1, peaks1, thresh1, bFold1, ovfMask, 4u, carry, bBase0, bBase1, bBase2, bBase3); \
-        loadQK16_4x4<CW, CLAST, STG, true, BIAS_T FL16_DQK_ARG>(2, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd2_0, qd2_1, carry); \
+        loadQK16_4x4<CW, CLAST, STG, true, BIAS_T FL16_DQK_ARG, MASK64>(2, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd2_0, qd2_1, carry); \
         wgWait0(); fenceR(next); fenceR(carry); a1.fence(); \
         if constexpr (!(HASNXT)) { __syncwarp(); if (lane == 0) barArrive(qEmpty); } \
         softmaxPV_4x4<CW, FIRST, APPROX, true, 0, STG, BIAS_T, P_SH>(curS, startBaseS, startStepS, carry, a2, peaks2, thresh2, bFold2, ovfMask, 16u, next); \
         if constexpr (HASNXT) { \
           int nxtS = curS ^ 1; uint32_t nxtPh = curPh ^ (uint32_t)(nxtS == 0); \
-          loadQK16_4x4<NW, NLAST, STG, false, BIAS_T FL16_DQK_ARG>(0, (T_IDX) + 1, nxtS, nxtPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd0_0, qd0_1, next); \
+          loadQK16_4x4<NW, NLAST, STG, false, BIAS_T FL16_DQK_ARG, MASK64>(0, (T_IDX) + 1, nxtS, nxtPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd0_0, qd0_1, next); \
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
           fenceR(carry); a2.fence(); \
           if constexpr (!LF_FL16_4X4_OPT) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); \
@@ -1288,8 +1290,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       for (int t = 1; t < tiles - 2; ++t, ++u) {
         STEP3_16(t, false, 64, false, true, 64, false);
       }
-      STEP3_16(tiles - 2, false, 64, false, true, LAST, true); ++u;
-      STEP3_16(tiles - 1, false, LAST, true, false, LAST, true); ++u;
+      STEP3_16(tiles - 2, false, 64, false, true, LAST_W, true); ++u;
+      STEP3_16(tiles - 1, false, LAST_W, true, false, LAST_W, true); ++u;
 #undef STEP3_16
       const GPre4x4 gpre1_0 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, row0, wg, h, q0, warp, g, tig);
       const GPre4x4 gpre1_1 = gatePre4x4<APPROX, GATED ? 2 : 0>(p, row0, wg, h, q0 + BQ, warp, g, tig);
@@ -1391,7 +1393,7 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           if constexpr (HASNXT) { \
             int nxtS = curS ^ 1; uint32_t nxtPh = curPh ^ (uint32_t)(nxtS == 0); \
             barWait(full + nxtS, nxtPh); \
-            loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, carry); \
+            loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T, MASK64>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, carry); \
             if constexpr ((NLAST) && (NW) < 64) { \
               _Pragma("unroll") \
               for (int ix = (NW) / 4; ix < 16; ++ix) carry[ix] = 0xfc00fc00u; \
@@ -1417,8 +1419,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           softmaxPV_4x4_vd<CW, FIRST, APPROX, (LF_FL16_4X4_OPT ? 2 : 1), 0, STG, BIAS_T, P_SH>(curS, vdTile3 + 2ull * V_RPOS, bias, a1, peaks1, thresh1, bFold1, ovfMask, 4u, carry); \
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
           fenceR(carry); a0.fence(); \
-          if constexpr (BS3) loadBiasMaskXor4x4<CW, CLAST, STG, BIAS_T>(T_IDX, bSlot, curS, n, tig, bBase0, carry); \
-          else               loadBiasMask4x4<CW, CLAST, STG, BIAS_T>(T_IDX, bSlot, curS, n, tig, bBase0, bBase1, bBase2, bBase3, carry); \
+          if constexpr (BS3) loadBiasMaskXor4x4<CW, CLAST, STG, BIAS_T, MASK64>(T_IDX, bSlot, curS, n, tig, bBase0, carry); \
+          else               loadBiasMask4x4<CW, CLAST, STG, BIAS_T, false, MASK64>(T_IDX, bSlot, curS, n, tig, bBase0, bBase1, bBase2, bBase3, carry); \
           wgWait0(); fenceR(bias); a1.fence(); \
           copyBias4x4<CW>(carry, bias); \
           issueQK16_4x4<CW, STG FL16_DQK_ARG>(curS, kdBase0 + 2u * KD_RSTEP, qWgAddr + 2u * Q_ROW_B,  carry); \
@@ -1436,14 +1438,14 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               wgWait0(); fenceR(carry); a2.fence(); fenceR(bias); a3.fence(); \
               __syncwarp(); if (lane == 0) barArrive(empty + curS); \
               barWait(full + nxtS, nxtPh); \
-              if constexpr (BS3) loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, carry); \
-              else               loadBiasMask4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bBase1, bBase2, bBase3, carry); \
+              if constexpr (BS3) loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T, MASK64>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, carry); \
+              else               loadBiasMask4x4<NW, NLAST, STG, BIAS_T, false, MASK64>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bBase1, bBase2, bBase3, carry); \
             } else { \
               asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
               fenceR(carry); a2.fence(); \
               barWait(full + nxtS, nxtPh); \
-              if constexpr (BS3) loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, carry); \
-              else               loadBiasMask4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bBase1, bBase2, bBase3, carry); \
+              if constexpr (BS3) loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T, MASK64>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, carry); \
+              else               loadBiasMask4x4<NW, NLAST, STG, BIAS_T, false, MASK64>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bBase1, bBase2, bBase3, carry); \
               wgWait0(); fenceR(bias); a3.fence(); \
               if constexpr (!LF_FL16_4X4_OPT) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); \
               __syncwarp(); if (lane == 0) barArrive(empty + curS); \
@@ -1466,8 +1468,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           fenceR(bias); \
           softmaxPV_4x4_vd<CW, FIRST, APPROX, 2, 0, STG, BIAS_T, P_SH>(curS, vdTile3 + 2ull * V_RPOS, bias, a1, peaks1, thresh1, bFold1, ovfMask, 4u, carry); \
           wgWait0(); fenceR(carry); a0.fence(); fenceR(bias); a1.fence(); \
-          if constexpr (BS3) loadBiasMaskXor4x4<CW, CLAST, STG, BIAS_T>(T_IDX, bSlot, curS, n, tig, bBase0, carry); \
-          else               loadBiasMask4x4<CW, CLAST, STG, BIAS_T>(T_IDX, bSlot, curS, n, tig, bBase0, bBase1, bBase2, bBase3, carry); \
+          if constexpr (BS3) loadBiasMaskXor4x4<CW, CLAST, STG, BIAS_T, MASK64>(T_IDX, bSlot, curS, n, tig, bBase0, carry); \
+          else               loadBiasMask4x4<CW, CLAST, STG, BIAS_T, false, MASK64>(T_IDX, bSlot, curS, n, tig, bBase0, bBase1, bBase2, bBase3, carry); \
           copyBias4x4<CW>(carry, bias); \
           issueQK16_4x4<CW, STG FL16_DQK_ARG>(curS, kdBase0 + 2u * KD_RSTEP, qWgAddr + 2u * Q_ROW_B,  carry); \
           issueQK16_4x4<CW, STG FL16_DQK_ARG>(curS, kdBase0 + 3u * KD_RSTEP, qWgAddr + 3u * Q_ROW_B, bias); \
@@ -1483,8 +1485,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
           if constexpr (HASNXT) { \
             int nxtS = curS ^ 1; uint32_t nxtPh = curPh ^ (uint32_t)(nxtS == 0); \
             barWait(full + nxtS, nxtPh); \
-            if constexpr (BS3) loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, carry); \
-            else               loadBiasMask4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bBase1, bBase2, bBase3, carry); \
+            if constexpr (BS3) loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T, MASK64>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, carry); \
+            else               loadBiasMask4x4<NW, NLAST, STG, BIAS_T, false, MASK64>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bBase1, bBase2, bBase3, carry); \
             curS = nxtS; curPh = nxtPh; \
           } \
         } else { \
@@ -1511,12 +1513,12 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
               wgWait0(); fenceR(carry); a3.fence(); \
               asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
               barWait(full + nxtS, nxtPh); \
-              if constexpr (BS3) loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bias); \
-              else               loadBiasMask4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bBase1, bBase2, bBase3, bias); \
+              if constexpr (BS3) loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T, MASK64>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bias); \
+              else               loadBiasMask4x4<NW, NLAST, STG, BIAS_T, false, MASK64>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bBase1, bBase2, bBase3, bias); \
             } else { \
               barWait(full + nxtS, nxtPh); \
-              if constexpr (BS3) loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bias); \
-              else               loadBiasMask4x4<NW, NLAST, STG, BIAS_T>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bBase1, bBase2, bBase3, bias); \
+              if constexpr (BS3) loadBiasMaskXor4x4<NW, NLAST, STG, BIAS_T, MASK64>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bias); \
+              else               loadBiasMask4x4<NW, NLAST, STG, BIAS_T, false, MASK64>((T_IDX) + 1, bSlot, nxtS, n, tig, bBase0, bBase1, bBase2, bBase3, bias); \
               wgWait0(); fenceR(carry); a3.fence(); \
               asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); __syncwarp(); if (lane == 0) barArrive(empty + curS); \
             } \
@@ -1535,9 +1537,9 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       for (int t = 1; t < nAct - 2; ++t, ++u) {
         STEP4_16_QWG(t, false, 64, false, true, 64, false);
       }
-      STEP4_16_QWG(tiles - 2, false, 64, false, true, LAST, true); ++u;
-      constexpr int CW_LAST = USE_4P ? 64 : LAST;
-      STEP4_16_QWG(tiles - 1, false, CW_LAST, true, false, LAST, true); ++u;
+      STEP4_16_QWG(tiles - 2, false, 64, false, true, LAST_W, true); ++u;
+      constexpr int CW_LAST = USE_4P ? 64 : LAST_W;
+      STEP4_16_QWG(tiles - 1, false, CW_LAST, true, false, LAST_W, true); ++u;
 #undef STEP4_16_QWG
       const int outRow0 = row0 + ((PAIR8 && isPair && wgU >= 2) ? 4 : 0);
       const int qOff = q0 + bSlot * BQ;
@@ -1578,19 +1580,19 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       wgWait0(); fenceR(carry);
 #define STEP4_16(T_IDX, FIRST, CW, CLAST, HASNXT, NW, NLAST) do { \
         softmaxPV_4x4<CW, FIRST, APPROX, true, 1, STG, BIAS_T, P_SH>(curS, startBaseS, startStepS, carry, a0, peaks0, thresh0, bFold0, ovfMask, 1u, next, bBase0, bBase1, bBase2, bBase3, 1); \
-        loadQK16_4x4<CW, CLAST, STG, true, BIAS_T FL16_DQK_ARG>(1, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd1_0, qd1_1, next); \
+        loadQK16_4x4<CW, CLAST, STG, true, BIAS_T FL16_DQK_ARG, MASK64>(1, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd1_0, qd1_1, next); \
         wgWait0(); fenceR(carry); fenceR(next); a0.fence(); \
         softmaxPV_4x4<CW, FIRST, APPROX, true, 2, STG, BIAS_T, P_SH>(curS, startBaseS, startStepS, next, a1, peaks1, thresh1, bFold1, ovfMask, 4u, carry, bBase0, bBase1, bBase2, bBase3, tq2); \
-        loadQK16_4x4<CW, CLAST, STG, true, BIAS_T FL16_DQK_ARG>(tq2, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kdLoB, qd2_0, qd2_1, carry); \
+        loadQK16_4x4<CW, CLAST, STG, true, BIAS_T FL16_DQK_ARG, MASK64>(tq2, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kdLoB, qd2_0, qd2_1, carry); \
         wgWait0(); fenceR(next); fenceR(carry); a1.fence(); \
         softmaxPV_4x4<CW, FIRST, APPROX, true, 3, STG, BIAS_T, P_SH>(curS, startBaseSB, startStepS, carry, a2, peaks2, thresh2, bFold2, ovfMask, 16u, next, bBase0, bBase1, bBase2, bBase3, tq3); \
-        loadQK16_4x4<CW, CLAST, STG, true, BIAS_T FL16_DQK_ARG>(tq3, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kdLoB, qd3_0, qd3_1, next); \
+        loadQK16_4x4<CW, CLAST, STG, true, BIAS_T FL16_DQK_ARG, MASK64>(tq3, T_IDX, curS, curPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kdLoB, qd3_0, qd3_1, next); \
         wgWait0(); fenceR(carry); fenceR(next); a2.fence(); \
         if constexpr (!(HASNXT)) { __syncwarp(); if (lane == 0) barArrive(qEmpty); } \
         softmaxPV_4x4<CW, FIRST, APPROX, true, 0, STG, BIAS_T, P_SH>(curS, startBaseSB, startStepS, next, a3, peaks3, thresh3, bFold3, ovfMask, 64u, carry); \
         if constexpr (HASNXT) { \
           int nxtS = curS ^ 1; uint32_t nxtPh = curPh ^ (uint32_t)(nxtS == 0); \
-          loadQK16_4x4<NW, NLAST, STG, false, BIAS_T FL16_DQK_ARG>(0, (T_IDX) + 1, nxtS, nxtPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd0_0, qd0_1, carry); \
+          loadQK16_4x4<NW, NLAST, STG, false, BIAS_T FL16_DQK_ARG, MASK64>(0, (T_IDX) + 1, nxtS, nxtPh, n, tig, full, bBase0, bBase1, bBase2, bBase3, kd0Lo, qd0_0, qd0_1, carry); \
           asm volatile("wgmma.wait_group.sync.aligned 1;\n" ::: "memory"); \
           fenceR(next); a3.fence(); \
           if constexpr (!LF_FL16_4X4_OPT) asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory"); \
@@ -1608,8 +1610,8 @@ __global__ void __launch_bounds__(640, 1) streamRows16_4x4K(const __grid_constan
       for (int t = 1; t < tiles - 2; ++t, ++u) {
         STEP4_16(t, false, 64, false, true, 64, false);
       }
-      STEP4_16(tiles - 2, false, 64, false, true, LAST, true); ++u;
-      STEP4_16(tiles - 1, false, LAST, true, false, LAST, true); ++u;
+      STEP4_16(tiles - 2, false, 64, false, true, LAST_W, true); ++u;
+      STEP4_16(tiles - 1, false, LAST_W, true, false, LAST_W, true); ++u;
 #undef STEP4_16
       const int rowB = (PAIR8 && isPair) ? (row0 + 4) : row0;
       const int q2Out = (PAIR8 && isPair) ? q0 : (q0 + 2 * BQ);
@@ -1692,8 +1694,9 @@ void run16_4x4L32(const Params&, int, cudaStream_t, bool);
 void run16_4x4L32B(const Params&, int, cudaStream_t, bool);
 void run16_4x4L48(const Params&, int, cudaStream_t, bool);
 void run16_4x4L64(const Params&, int, cudaStream_t, bool);
-template <int LAST, bool GATED, int APPROX_MODE = 0>
+template <int LAST, bool GATED, int APPROX_MODE = 0, int SPARSE_MODE = 0, int QWG_MODE = 0>
 static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
+  constexpr bool DROP_NOQWG = (QWG_MODE == 1) && (LF_FL16_4X4_OPT != 0);
   static const bool fl192s = true;
   static const int flSplit16Env = -1;
   const bool flSplit16 = (flSplit16Env >= 0) ? (flSplit16Env != 0) : (sms >= 132);
@@ -1726,9 +1729,11 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
   // For each eight rows, pair the last two query tiles and reuse their
   // bias. The two four-row groups each keep one triple. Only PAIR8=2
   // handles that triple. Leave mask unions and non-approximate paths alone.
-  constexpr int r1Bit = LAST == 16 ? 1 : LAST == 48 ? 2 : LAST == 64 ? 4 : 0;
-  constexpr bool extraR1 = GATED && LF_FL16_4X4_OPT && (LF_FL16_PAIR8_R1_WIDE & r1Bit);
-  const bool r1Width = LAST == 32 || (extraR1 && useBs3 && !p.spBuf && p.rows == p.n);
+  const int lastRaw = (p.n - 1) % BK + 1;
+  const int lastB = (LAST > 0) ? LAST : ((lastRaw <= 16) ? 16 : (lastRaw <= 32) ? 32 : (lastRaw <= 48) ? 48 : 64);
+  const int r1Bit = (lastB == 16) ? 1 : (lastB == 48) ? 2 : (lastB == 64) ? 4 : 0;
+  const bool extraR1 = GATED && LF_FL16_4X4_OPT && ((LF_FL16_PAIR8_R1_WIDE & r1Bit) != 0);
+  const bool r1Width = (lastB == 32) || (extraR1 && useBs3 && !p.spBuf && p.rows == p.n);
   const bool p8Rem1 = (LF_FL_PAIR8_R1 != 0) && r1Width && ((qt1 & 3) == 1) && qt1 >= 9 &&
                       (useBs3 || (!useApprox && (fl16Qwg16 > 0) && (fl16Bs3 != 0)));
   // LF_FL16_SEER_NOPAIR 1: with a mask, 18 and 22 query tiles go as quads and two triples, not as quads and one pair over eight rows.
@@ -1744,8 +1749,8 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
                              ((rg4 & 1) == 0 || raggedP8);
   const bool usePair8 = usePair8Shape && (useBs3 || (!useApprox && ((LF_FL16_4X4_OPT ? (qt1 >= 10) : (qt1 >= 14)) || p8Rem1)));
   st.headPair = ((LF_FL16_HP != 0) && !st.on && !usePair8 && p.n >= 769) ? 1 : 0;
-  const bool use16dQwgP8 = !useApprox && (fl16Qwg16 > 0) && (fl16Bs3 != 0) && (LF_FL16_4X4_OPT ? true : (LAST == 64 || LAST == 32)) && usePair8;
-  const bool use16dQwgG2 = !useApprox && (fl16Qwg16G2 > 0) && (fl16Bs3 != 0) && (LF_FL16_4X4_OPT ? true : (!st.on && (LAST == 48 || LAST == 32))) && !usePair8 && (p.n >= fl16QwgMinN);
+  const bool use16dQwgP8 = !useApprox && (fl16Qwg16 > 0) && (fl16Bs3 != 0) && (LF_FL16_4X4_OPT ? true : (lastB == 64 || lastB == 32)) && usePair8;
+  const bool use16dQwgG2 = !useApprox && (fl16Qwg16G2 > 0) && (fl16Bs3 != 0) && (LF_FL16_4X4_OPT ? true : (!st.on && (lastB == 48 || lastB == 32))) && !usePair8 && (p.n >= fl16QwgMinN);
   const int perRowP8 = p8Rem1 ? (((qt1 - 5) >> 2) + 1) : ((qt1 - 2) >> 2);
   const int totalItemsP8 = ((rg4 + (LF_FL16_PAIR8_ROWS != 0)) >> 1) * p.heads * (2 * perRowP8 + 1);
   const int gridP8 = usePair8 ? std::min(totalItemsP8, sms) : grid;
@@ -1786,14 +1791,18 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
 #endif
     if constexpr (AP) {
       if (useBs3) {
+        if constexpr (QWG_MODE == 2) {
+          fprintf(stderr, "flash90_4x4: QWG launch reached !QWG-only unit (n=%d)\n", p.n);
+          exit(1);
+        } else {
 #if (LF_FL_SP_SEER != 0 && (LF_FL16_SP_SEER != 0 || LF_FL16_SEER_WIDE != 0)) || (LF_FL_SP_PASSES != 0 && LF_FL_SP_128TILE != 0)
         // #1140 supplies a final SPARSE=true parameter. These opt-in kernels
         // stay in the matching LAST unit. F16x4 keeps the dense default.
 #if LF_FL_SP_128TILE != 0
-        if constexpr ((!GATED && (LF_FL16_SP_SEER != 0 || LF_FL_SP_PASSES != 0)) ||
-                      (GATED && !RF3 && (LF_FL16_SEER_WIDE != 0 || LF_FL_SP_PASSES != 0))) {
+        if constexpr ((SPARSE_MODE != 1) && ((!GATED && (LF_FL16_SP_SEER != 0 || LF_FL_SP_PASSES != 0)) ||
+                      (GATED && !RF3 && (LF_FL16_SEER_WIDE != 0 || LF_FL_SP_PASSES != 0)))) {
 #else
-        if constexpr ((!GATED && LF_FL16_SP_SEER != 0) || (GATED && LF_FL16_SEER_WIDE != 0 && !RF3)) {
+        if constexpr ((SPARSE_MODE != 1) && ((!GATED && LF_FL16_SP_SEER != 0) || (GATED && LF_FL16_SEER_WIDE != 0 && !RF3))) {
 #endif
           if (p.spBuf) {
             Params pSp = p;
@@ -1823,8 +1832,8 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
             };
             // Change only the sparse item order. Keep all tensor maps and the dense control fixed.
             if (!st.on && usePair8) {
-              if constexpr (LAST == 32) {
-                if (p8Rem1) {
+              if constexpr (LAST == 0 || LAST == 32) {
+                if (lastB == 32 && p8Rem1) {
                   auto k = streamRows16_4x4K<LAST, true, true, true, BT, 2, GATED, RF3, true>;
                   static thread_local bool ready = false;
                   launchSp(k, gridP8, SMEM_P8, ready);
@@ -1854,10 +1863,14 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
           }
         }
 #endif
+        if constexpr (SPARSE_MODE == 2) {
+          fprintf(stderr, "flash90_4x4: dense launch reached sparse-only unit (n=%d)\n", p.n);
+          exit(1);
+        } else {
         if (!st.on && usePair8) {
 #if LF_FL16_4X4_OPT
-          if constexpr (LAST == 32 || extraR1) {
-            if (p8Rem1) {
+          if constexpr (LAST == 0 || LAST == 32 || (GATED && LF_FL16_PAIR8_R1_WIDE != 0)) {
+            if ((lastB == 32 || extraR1) && p8Rem1) {
               auto k = fl16HotK<F16x4<LAST, true, true, true, BT, 2, GATED, RF3>>();
               static thread_local bool ready = false;
               setSmemOnce4(k, ready, SMEM_P8);
@@ -1871,15 +1884,30 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
           launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
           return;
 #else
-          constexpr int P8_M = (LAST == 32) ? 2 : 1;
-          auto k = fl16HotK<F16x4<LAST, true, true, true, BT, P8_M, GATED, RF3>>();
-          static thread_local bool ready = false;
-          setSmemOnce4(k, ready, SMEM_P8);
-          launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
-          return;
+          if constexpr (LAST == 0) {
+            if (lastB == 32) {
+              auto k = fl16HotK<F16x4<LAST, true, true, true, BT, 2, GATED, RF3>>();
+              static thread_local bool ready = false;
+              setSmemOnce4(k, ready, SMEM_P8);
+              launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
+              return;
+            }
+            auto k = fl16HotK<F16x4<LAST, true, true, true, BT, 1, GATED, RF3>>();
+            static thread_local bool ready = false;
+            setSmemOnce4(k, ready, SMEM_P8);
+            launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
+            return;
+          } else {
+            constexpr int P8_M = (LAST == 32) ? 2 : 1;
+            auto k = fl16HotK<F16x4<LAST, true, true, true, BT, P8_M, GATED, RF3>>();
+            static thread_local bool ready = false;
+            setSmemOnce4(k, ready, SMEM_P8);
+            launchPdl4Split(k, dim3((unsigned)gridP8), dim3(640), SMEM_P8, p, st, stream, pdlUse);
+            return;
+          }
 #endif
         }
-        if constexpr (GATED && LAST != 64) {
+        if constexpr (GATED && (LAST == 0 || LAST != 64)) {
           if (st.on) {
             auto k = fl16HotK<F16x4<LAST, true, true, true, BT, 0, true, RF3, 1>>();
             static thread_local bool ready = false;
@@ -1899,8 +1927,13 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
           launchPdl4Split(k, dim3((unsigned)grid), dim3(640), SMEM, p, st, stream, pdlUse);
           return;
         }
+        }
+        }
       }
-      if constexpr (!BT) {
+      if constexpr (SPARSE_MODE == 2 || QWG_MODE == 1) {
+        fprintf(stderr, "flash90_4x4: !useBs3 launch reached QWG/sparse-only unit (n=%d)\n", p.n);
+        exit(1);
+      } else if constexpr (!BT) {
         // When LF_FL16_4X2_BS covers 449..576 (and LF_AF2_SP=0, since Seer16 starts at 961 and sp128 at 4097),
         // launchStreamRows16_4x2BsTU catches every ungated call with n < fl16QwgMinN (577), so !QWG is unreachable.
         constexpr bool UNGATED_4X2_NOQWG =
@@ -1937,7 +1970,7 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
         }
       }
     } else {
-      if constexpr (LF_FL16_4X4_OPT || LAST == 64 || LAST == 32) {
+      if constexpr (QWG_MODE != 2 && (LF_FL16_4X4_OPT || LAST == 0 || LAST == 64 || LAST == 32)) {
         if (!st.on && use16dQwgP8) {
 #if LF_FL16_4X4_OPT
           if constexpr (LAST == 32) {
@@ -1964,7 +1997,7 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
 #endif
         }
       }
-      if constexpr (LF_FL16_4X4_OPT || LAST == 48 || LAST == 32) {
+      if constexpr (QWG_MODE != 2 && (LF_FL16_4X4_OPT || LAST == 0 || LAST == 48 || LAST == 32)) {
         if (use16dQwgG2) {
           auto k = fl16HotK<F16x4<LAST, false, true, true, BT, 0, GATED>>();
           static thread_local bool ready = false;
@@ -1980,8 +2013,8 @@ static void run16_4x4(Params p, int sms, cudaStream_t stream, bool usePdl) {
           (LF_FL16_4X2_MAX_N >= 576) && (LF_AF2_SP == 0) &&
           (LF_FL16_4X4_OPT != 0) && (fl16Qwg16 > 0) && (fl16Qwg16G2 > 0) &&
           (fl16Bs3 != 0) && (fl16QwgMinN <= 577);
-      if constexpr (UNGATED_4X2_EXACT_NOQWG) {
-        fprintf(stderr, "flash90_4x4: unreachable ungated 16b exact !QWG (n=%d, last=%d)\n", p.n, LAST);
+      if constexpr (DROP_NOQWG || UNGATED_4X2_EXACT_NOQWG) {
+        fprintf(stderr, "flash90_4x4: unreachable 16b exact !QWG (n=%d, gated=%d, last=%d)\n", p.n, (int)GATED, LAST);
         exit(1);
       } else {
       // (with LF_FL16_4X4_OPT use16dQwgP8 is usePair8 here, and that branch has returned)
@@ -2119,6 +2152,71 @@ void launchStreamRows16_4x4Qk16TU(const Params& p, int sms, int last, bool rowHe
 #elif defined(LF_FL16_4X4_HOT)
 // (the hot unit holds forms only: no entry point)
 #elif defined(FL16_4X4_LAST)
+#if LF_FL16_4X4_UNIFIED
+#if FL16_4X4_LAST == 32
+#if defined(FL16_4X4_L32_PART) && FL16_4X4_L32_PART == 2
+void run16_4x4L32B(const Params& p, int sms, cudaStream_t s, bool pdl) {
+  if (p.n >= 577) {
+    const int lastRaw = (p.n - 1) % BK + 1;
+    if (lastRaw <= 16) run16_4x4<16, false, 2, 1, 1>(p, sms, s, pdl);
+    else               run16_4x4<32, false, 2, 1, 1>(p, sms, s, pdl);
+  } else if (p.gate8) {
+    run16_4x4<32, true, 2, 1, 2>(p, sms, s, pdl);
+  } else {
+    run16_4x4<32, false, 2, 1, 2>(p, sms, s, pdl);
+  }
+}
+#elif defined(FL16_4X4_L32_PART) && FL16_4X4_L32_PART == 1
+void run16_4x4L32(const Params& p, int sms, cudaStream_t s, bool pdl) {
+  if (p.n >= 577)   run16_4x4<0, false, 1, 2, 1>(p, sms, s, pdl);
+  else if (p.gate8) run16_4x4<32, true, 1, 1, 2>(p, sms, s, pdl);
+  else              run16_4x4<32, false, 1, 1, 2>(p, sms, s, pdl);
+}
+#else
+void run16_4x4L32(const Params& p, int sms, cudaStream_t s, bool pdl) {
+  const bool useApprox = p.approx && p.outSc >= 16.f;
+  if (useApprox) {
+    if (p.n >= 577)   run16_4x4<0, false, 1, 2, 1>(p, sms, s, pdl);
+    else if (p.gate8) run16_4x4<32, true, 1, 1, 2>(p, sms, s, pdl);
+    else              run16_4x4<32, false, 1, 1, 2>(p, sms, s, pdl);
+  } else if (p.n >= 577) {
+    const int lastRaw = (p.n - 1) % BK + 1;
+    if (lastRaw <= 16) run16_4x4<16, false, 2, 1, 1>(p, sms, s, pdl);
+    else               run16_4x4<32, false, 2, 1, 1>(p, sms, s, pdl);
+  } else if (p.gate8) {
+    run16_4x4<32, true, 2, 1, 2>(p, sms, s, pdl);
+  } else {
+    run16_4x4<32, false, 2, 1, 2>(p, sms, s, pdl);
+  }
+}
+#endif
+#elif FL16_4X4_LAST == 48
+void run16_4x4L48(const Params& p, int sms, cudaStream_t s, bool pdl) {
+  if (p.approx && p.outSc >= 16.f && p.n >= 577) run16_4x4<0, true, 1, 0, 1>(p, sms, s, pdl);
+  else if (p.gate8)                              run16_4x4<48, true, 0, 1, 2>(p, sms, s, pdl);
+  else                                           run16_4x4<48, false, 0, 1, 2>(p, sms, s, pdl);
+}
+#elif FL16_4X4_LAST == 64
+void run16_4x4L64(const Params& p, int sms, cudaStream_t s, bool pdl) {
+  const bool useApprox = p.approx && p.outSc >= 16.f;
+  if (!useApprox && p.n >= 577) {
+    if (p.gate8) {
+      const int lastRaw = (p.n - 1) % BK + 1;
+      if (lastRaw <= 16)      run16_4x4<16, true, 2, 1, 1>(p, sms, s, pdl);
+      else if (lastRaw <= 32) run16_4x4<32, true, 2, 1, 1>(p, sms, s, pdl);
+      else                    run16_4x4<0, true, 2, 1, 1>(p, sms, s, pdl);
+    } else {
+      run16_4x4<0, false, 2, 1, 1>(p, sms, s, pdl);
+    }
+  } else {
+    if (p.gate8) run16_4x4<64, true, 0, 1, 2>(p, sms, s, pdl);
+    else         run16_4x4<64, false, 0, 1, 2>(p, sms, s, pdl);
+  }
+}
+#else
+#error "unsupported FL16_4X4_LAST"
+#endif
+#else
 #if FL16_4X4_LAST == 32
 #if defined(FL16_4X4_L32_PART) && FL16_4X4_L32_PART == 2
 void run16_4x4L32B(const Params& p, int sms, cudaStream_t s, bool pdl) {
@@ -2139,6 +2237,7 @@ FL16_4X4_UNIT(64, run16_4x4L64)
 #else
 #error "unsupported FL16_4X4_LAST"
 #endif
+#endif
 #elif defined(LF_BUILD_NO_FL90_TAILS) && LF_BUILD_NO_FL90_TAILS
 // No sm_90a image in this build. Fail visibly on an unexpected dispatch.
 void launchStreamRows16_4x4TU(const Params&, int, int, bool, int, int, cudaStream_t, bool) {
@@ -2147,17 +2246,52 @@ void launchStreamRows16_4x4TU(const Params&, int, int, bool, int, int, cudaStrea
 }
 #else
 static_assert(BK == 64, "the l64 unit instantiates LAST = BK");
+#if LF_FL16_4X4_UNIFIED
+void run16_4x4L16(const Params& p, int sms, cudaStream_t s, bool pdl) {
+  if (p.approx && p.outSc >= 16.f && p.n >= 577) run16_4x4<0, false, 1, 1, 1>(p, sms, s, pdl);
+  else if (p.gate8)                              run16_4x4<16, true, 0, 1, 2>(p, sms, s, pdl);
+  else                                           run16_4x4<16, false, 0, 1, 2>(p, sms, s, pdl);
+}
+#else
 FL16_4X4_UNIT(16, run16_4x4L16)
+#endif
 
 void launchStreamRows16_4x4TU(const Params& p, int sms, int last, bool rowHeads, int mode,
                               int peakShift, cudaStream_t stream, bool usePdl) {
   (void)mode; (void)peakShift;
   Params pr = p;
   pr.rowHeads = rowHeads;
+#if LF_FL16_4X4_UNIFIED
+  const bool useApprox = pr.approx && pr.outSc >= 16.f;
+  if (useApprox) {
+    if (pr.n >= 577) {
+      if (pr.gate8)      { run16_4x4L48(pr, sms, stream, usePdl); }
+      else if (pr.spBuf) { run16_4x4L32(pr, sms, stream, usePdl); }
+      else               { run16_4x4L16(pr, sms, stream, usePdl); }
+    } else {
+      if (last <= 16)      { run16_4x4L16(pr, sms, stream, usePdl); }
+      else if (last <= 32) { run16_4x4L32(pr, sms, stream, usePdl); }
+      else if (last <= 48) { run16_4x4L48(pr, sms, stream, usePdl); }
+      else                 { run16_4x4L64(pr, sms, stream, usePdl); }
+    }
+  } else {
+    if (pr.n >= 577) {
+      if (pr.gate8)        { run16_4x4L64(pr, sms, stream, usePdl); }
+      else if (last <= 32) { run16_4x4L32B(pr, sms, stream, usePdl); }
+      else                 { run16_4x4L64(pr, sms, stream, usePdl); }
+    } else {
+      if (last <= 16)      { run16_4x4L16(pr, sms, stream, usePdl); }
+      else if (last <= 32) { run16_4x4L32B(pr, sms, stream, usePdl); }
+      else if (last <= 48) { run16_4x4L48(pr, sms, stream, usePdl); }
+      else                 { run16_4x4L64(pr, sms, stream, usePdl); }
+    }
+  }
+#else
   if (last <= 16)      run16_4x4L16(pr, sms, stream, usePdl);
   else if (last <= 32) run16_4x4L32(pr, sms, stream, usePdl);
   else if (last <= 48) run16_4x4L48(pr, sms, stream, usePdl);
   else                 run16_4x4L64(pr, sms, stream, usePdl);
+#endif
 }
 #endif
 

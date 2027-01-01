@@ -3,6 +3,9 @@
 #ifndef LF_FL16_4X4_TH
 #define LF_FL16_4X4_TH 7.f
 #endif
+#ifndef LF_FL16_4X4_UNIFIED
+#define LF_FL16_4X4_UNIFIED 0
+#endif
 #include "vsmooth_wide.h"
 // Separate translation unit for Hopper 4-row x 4-query (4x4) PV_HACC triangle attention kernels.
 #include <cuda_fp16.h>
@@ -739,7 +742,23 @@ FL90_DEVI void softmaxPV8_4x4(uint32_t (&S)[16], PVAcc4x4& acc, __half2& thresho
   if constexpr (!NO_COMMIT) wgCommit();
 }
 
-template <int N, bool IS_LAST, int STG, bool BIAS_T = false>
+// WARP #1253. A key pair straddling n keeps the low half. Avoid a data
+// dependent branch between the mixed QK/PV operations of sparse LAST=64.
+FL90_DEVI void selectTail8(uint32_t& a, uint32_t& b, int j, int n) {
+  const uint32_t mask = ((0u - (uint32_t)(j >= n)) & 0x0000ffffu) |
+                        ((0u - (uint32_t)(j + 1 >= n)) & 0xffff0000u);
+  a = (a & ~mask) | (0xfc00fc00u & mask);
+  b = (b & ~mask) | (0xfc00fc00u & mask);
+}
+FL90_DEVI void maskTail64(int t, int n, int tig, uint32_t (&B)[16]) {
+  const int baseJ = t * BK + 2 * tig;
+#pragma unroll
+  for (int nb = 0; nb < 8; ++nb) {
+    selectTail8(B[2 * nb], B[2 * nb + 1], baseJ + nb * 8, n);
+  }
+}
+
+template <int N, bool IS_LAST, int STG, bool BIAS_T = false, bool MASK64 = false>
 FL90_DEVI void loadBiasMaskXor4x4(int t, int tq, int s, int n, int tig, uint32_t bBase0, uint32_t (&B)[16]) {
   const uint32_t b0 = bBase0 + (uint32_t)s * STG + (uint32_t)tq * BIAS_B;
   uint32_t r4[4];
@@ -755,41 +774,41 @@ FL90_DEVI void loadBiasMaskXor4x4(int t, int tq, int s, int n, int tig, uint32_t
     if constexpr (N >= 64) { uint32_t a; asm volatile("xor.b32 %0, %1, 96;" : "=r"(a) : "r"(b0)); ldsm4x(r4, a); B[12] = r4[0]; B[13] = r4[1]; B[14] = r4[2]; B[15] = r4[3]; }
   }
   if constexpr (IS_LAST) {
-    const int baseJ = t * BK + 2 * tig;
+    if constexpr (MASK64) {
+      maskTail64(t, n, tig, B);
+    } else {
+      const int baseJ = t * BK + 2 * tig;
 #pragma unroll
-    for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
-      const int j = baseJ + nb * 8;
-      if (j + 1 >= n) {
-        if (j >= n) { B[2 * nb] = 0xfc00fc00u; B[2 * nb + 1] = 0xfc00fc00u; }
-        else { B[2 * nb] = (B[2 * nb] & 0xffffu) | 0xfc000000u; B[2 * nb + 1] = (B[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
+      for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
+        const int j = baseJ + nb * 8;
+        if (j + 1 >= n) {
+          if (j >= n) { B[2 * nb] = 0xfc00fc00u; B[2 * nb + 1] = 0xfc00fc00u; }
+          else { B[2 * nb] = (B[2 * nb] & 0xffffu) | 0xfc000000u; B[2 * nb + 1] = (B[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
+        }
       }
     }
   }
 }
 
-// WARP #1253. A key pair straddling n keeps the low half. Avoid a data
-// dependent branch between the mixed QK/PV operations of sparse LAST=64.
-FL90_DEVI void selectTail8(uint32_t& a, uint32_t& b, int j, int n) {
-  const uint32_t mask = ((0u - (uint32_t)(j >= n)) & 0x0000ffffu) |
-                        ((0u - (uint32_t)(j + 1 >= n)) & 0xffff0000u);
-  a = (a & ~mask) | (0xfc00fc00u & mask);
-  b = (b & ~mask) | (0xfc00fc00u & mask);
-}
-template <int N, bool IS_LAST, int STG, bool BIAS_T = false, bool SELECT_TAIL = false>
+template <int N, bool IS_LAST, int STG, bool BIAS_T = false, bool SELECT_TAIL = false, bool MASK64 = false>
 FL90_DEVI void loadBiasMask4x4(int t, int tq, int s, int n, int tig,
                                uint32_t bBase0, uint32_t bBase1, uint32_t bBase2, uint32_t bBase3,
                                uint32_t (&B)[16]) {
   loadBias4x4<N, STG, BIAS_T>(tq, s, bBase0, bBase1, bBase2, bBase3, B);
   if constexpr (IS_LAST) {
-    const int baseJ = t * BK + 2 * tig;
+    if constexpr (MASK64) {
+      maskTail64(t, n, tig, B);
+    } else {
+      const int baseJ = t * BK + 2 * tig;
 #pragma unroll
-    for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
-      const int j = baseJ + nb * 8;
-      if constexpr (SELECT_TAIL && N == 64) {
-        selectTail8(B[2 * nb], B[2 * nb + 1], j, n);
-      } else if (j + 1 >= n) {
-        if (j >= n) { B[2 * nb] = 0xfc00fc00u; B[2 * nb + 1] = 0xfc00fc00u; }
-        else { B[2 * nb] = (B[2 * nb] & 0xffffu) | 0xfc000000u; B[2 * nb + 1] = (B[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
+      for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
+        const int j = baseJ + nb * 8;
+        if constexpr (SELECT_TAIL && N == 64) {
+          selectTail8(B[2 * nb], B[2 * nb + 1], j, n);
+        } else if (j + 1 >= n) {
+          if (j >= n) { B[2 * nb] = 0xfc00fc00u; B[2 * nb + 1] = 0xfc00fc00u; }
+          else { B[2 * nb] = (B[2 * nb] & 0xffffu) | 0xfc000000u; B[2 * nb + 1] = (B[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
+        }
       }
     }
   }
@@ -1178,9 +1197,9 @@ FL90_DEVI void softmaxPV16_T1F(int tIdx, int s, int n, int tig, uint32_t bBase0,
 }
 
 #if LF_BILINEAR_QK_D16
-template <int N, bool IS_LAST, int STG, bool BIAS_PRE = false, bool BIAS_T = false, int DQK = 32>
+template <int N, bool IS_LAST, int STG, bool BIAS_PRE = false, bool BIAS_T = false, int DQK = 32, bool MASK64 = false>
 #else
-template <int N, bool IS_LAST, int STG, bool BIAS_PRE = false, bool BIAS_T = false>
+template <int N, bool IS_LAST, int STG, bool BIAS_PRE = false, bool BIAS_T = false, bool MASK64 = false>
 #endif
 FL90_DEVI void loadQK16_4x4(int tq, int t, int s, uint32_t ph, int n, int tig,
                             uint64_t* full, uint32_t bBase0, uint32_t bBase1, uint32_t bBase2, uint32_t bBase3,
@@ -1190,13 +1209,17 @@ FL90_DEVI void loadQK16_4x4(int tq, int t, int s, uint32_t ph, int n, int tig,
     loadBias4x4<N, STG, BIAS_T>(tq, s, bBase0, bBase1, bBase2, bBase3, S);
   }
   if constexpr (IS_LAST) {
-    const int baseJ = t * BK + 2 * tig;
+    if constexpr (MASK64) {
+      maskTail64(t, n, tig, S);
+    } else {
+      const int baseJ = t * BK + 2 * tig;
 #pragma unroll
-    for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
-      const int j = baseJ + nb * 8;
-      if (j + 1 >= n) {
-        if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
-        else { S[2 * nb] = (S[2 * nb] & 0xffffu) | 0xfc000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
+      for (int nb = N / 8 - 2; nb < N / 8; ++nb) {
+        const int j = baseJ + nb * 8;
+        if (j + 1 >= n) {
+          if (j >= n) { S[2 * nb] = 0xfc00fc00u; S[2 * nb + 1] = 0xfc00fc00u; }
+          else { S[2 * nb] = (S[2 * nb] & 0xffffu) | 0xfc000000u; S[2 * nb + 1] = (S[2 * nb + 1] & 0xffffu) | 0xfc000000u; }
+        }
       }
     }
   }
