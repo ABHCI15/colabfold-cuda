@@ -9908,7 +9908,6 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
   return;
 #else
 #if defined(LF_TOK90_TU) || !defined(LF_EF2_BUILD)
-  static const int tok5s1qEnv = 1;
   static const int tok5s2qEnv = 1;
   static const int tok5s3qEnv = 1;
   if (usePvHacc && rows == 5 && heads == 16 && sms >= 114) {
@@ -9948,31 +9947,6 @@ inline void run2x2(const half* qkvg, const half* bias, int stride, half* out, in
       };
       tok2x2DispatchE8(p.e8, [&](auto e8Tag) {
         if (useAp) launchM32(e8Tag, std::true_type{}); else launchM32(e8Tag, std::false_type{});
-      });
-      return;
-    }
-    const bool want5s1q = (tok5s1qEnv >= 2 && QT >= 2) ||
-                          (tok5s1qEnv == 1 && QT == 7);
-    if (want5s1q) {
-      p.biasPre = biasPreH && biasPre5sH && TOK90_BIASPRE;
-      p.items = heads * QT;
-      p.mq32 = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { 48, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_128B, tokKvL2p(n));
-      p.mg   = tokMap3(CU_TENSOR_MAP_DATA_TYPE_FLOAT16, qkvg, dims, strides, { (uint32_t)D, 64, 5 }, CU_TENSOR_MAP_SWIZZLE_NONE, tokKvL2p(n));
-      auto launch5s1 = [&](auto e8Tag, auto apTag) {
-        constexpr bool E8 = decltype(e8Tag)::value, AP = decltype(apTag)::value;
-        auto go = [&](auto lwTag) {
-          auto kernel = tok90_5s1qK<E8, decltype(lwTag)::value, true, AP>;
-          static LF_TLS bool ready = false;
-          if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Lay5s1q::BYTES)); ready = true; }
-          pdlLaunch(kernel, dim3((unsigned)p.items), dim3(Lay5s1q::THREADS), (size_t)Lay5s1q::BYTES, p);
-        };
-        if (last <= 16)      go(std::integral_constant<int, 16>{});
-        else if (last <= 32) go(std::integral_constant<int, 32>{});
-        else if (last <= 48) go(std::integral_constant<int, 48>{});
-        else                 go(std::integral_constant<int, 64>{});
-      };
-      tok2x2DispatchE8(p.e8, [&](auto e8Tag) {
-        if (useAp) launch5s1(e8Tag, std::true_type{}); else launch5s1(e8Tag, std::false_type{});
       });
       return;
     }
