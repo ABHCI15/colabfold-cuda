@@ -42,7 +42,8 @@
 #include "af2_pair_ada.h"  // (Ada sm_89: C=128 Pairformer FP8 engine, LF_AF2_PAIR_ADA)
 #include "af2_flash80.h"   // (Ampere sm_80: 3-CTA/SM XOR-swizzled D=32 BK=64 Flash Attention, LF_AF2_FLASH80 / LF_AF2_SM8X)
 #include "af2_msa_sm8x.h"  // (Ampere/Ada sm_80/sm_89: BF16 outLnColTK zero-cost transpose + opt-in FP8 MSA, LF_AF2_MSA_SM8X)
-#include "af2_attn89.h"    // (Ada sm_89 --approx opt-in: 724 TFLOP/s FP8 mma8h Attention Suite, LF_AF2_ATTN89=0 default)
+#include "af2_attn89.h"
+#include "af2_msa8_12.h"    // (Ada sm_89 --approx opt-in: 724 TFLOP/s FP8 mma8h Attention Suite, LF_AF2_ATTN89=0 default)
 #if defined(LF_AF2_SP80) && LF_AF2_SP80
 #include "af2_sp80.h"      // (Ampere sm_80 --approx=2 --spatt: Block-Sparse Evoformer TriAttn + MSA RowAttn, LF_AF2_SP80=0)
 #endif
@@ -889,6 +890,25 @@ inline const half* paddedFeat2dWeight(const float* wf, int C, int H) {
 #if LF_AF2_MSA_ADA && defined(LF_FLASH90_LINKED)
 #include "af2_msa_ada_host.cuh"
 #endif
+#if LF_AF2_MSA8_12_SM12
+namespace af2msa8_12 {
+inline bool on() {
+#if !defined(LF_FP8_EMULATE) || !LF_FP8_EMULATE
+  const int cc = ccOf();
+  if ((cc != 120 && cc != 121) || !lfmath::allowApprox()) return false;
+  static LF_TLS int st = -1;
+  if (st < 0) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(STREAM, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) return false;
+    st = ready() ? 1 : 0;
+  }
+  return st == 1;
+#else
+  return false;
+#endif
+}
+}  // namespace af2msa8_12
+#endif
 inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa, int rowsN, int C, int H, int D,
                             const float* msaMask, const unsigned char* keep) {
   auto add = [&](auto project) {
@@ -965,6 +985,40 @@ inline void msaRowAttention(Trunk& t, const std::string& S, int blk, float* msa,
             F8* xn2 = scratch<F8>(F8_COL_LN, rows * C);
             msa8x::tu_outLn8(1, O8, wo.wt, wo.inv / attn89::O8_SCALE, P(R + "/attention/output_b", blk), m16,
                              P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, f8m::XN_SCALE, rowsN, L, rows, STREAM);
+            EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows, true };
+            return;
+          }
+        }
+#endif
+#if LF_AF2_MSA8_12_SM12
+        if (af2msa8_12::on() && !AF2_TIGHT && emitLn && !keep && t.msaOnes &&
+            !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && C == 256 && Wp == 256 && w.H == 8 && w.D == 32 &&
+            rowsN >= 8 && L >= 64 && (stride % 8) == 0 && (fl90::pvOvfSlot() || !capturingNow())) {
+          unsigned* pvOvf = fl90::pvOvfSlot();
+          if (!pvOvf) pvOvf = fl90::pvOvfDev();
+          if (pvOvf) {
+            const int NK = (L + 63) / 64 * 64;
+            const int NKc = (rowsN + 63) / 64 * 64;
+            const float *lnS = P(R + "/query_norm/scale", blk), *lnO = P(R + "/query_norm/offset", blk);
+            const f8m::W& wq = f8m::weight(R + "#" + std::to_string(blk) + "/qkvg", w.qkvg, C, 4 * Wp);
+            const f8m::W& wo = f8m::weight(R + "#" + std::to_string(blk) + "/out", w.out, Wp, C);
+            const size_t plane = rows * (size_t)Wp;
+            const size_t vBytes = std::max((size_t)rowsN * Wp * NK, (size_t)L * Wp * NKc);
+            uint8_t* pack = scratch<uint8_t>("fatt.qkvg", 3u * plane + vBytes);
+            uint8_t* Q8  = pack;
+            uint8_t* K8  = pack + plane;
+            uint8_t* G8  = pack + 2u * plane;
+            uint8_t* Vt8 = pack + 3u * plane;
+            uint8_t* O8  = scratch<uint8_t>("fatt.o16", plane);
+            const float invX = wq.inv / f8m::XN_SCALE;
+            const float aQ = invX * (1.f / sqrtf((float)w.D)) * LOG2E;
+            af2msa8_12::launchMsaQkvg8(true, m16, nullptr, lnS, lnO, f8m::XN_SCALE, wq.wt, w.qkvgBias,
+                                       aQ, invX, invX, invX, Q8, K8, Vt8, G8, rowsN, L, NK, STREAM);
+            fl90::PV_HACC_USED = true;
+            af2msa8_12::launchFlash8hMsa(false, Q8, K8, Vt8, G8, bias, stride, O8, L, NK, w.H, rowsN, pvOvf, STREAM);
+            F8* xn2 = scratch<F8>(F8_COL_LN, rows * C);
+            af2msa8_12::launchOutLn8(1, O8, wo.wt, wo.inv / af2msa8_12::O8_SCALE, P(R + "/attention/output_b", blk), m16,
+                                     P(ln + "/scale", blk), P(ln + "/offset", blk), xn2, f8m::XN_SCALE, rowsN, L, rows, STREAM);
             EMITTED_LN = EmittedLn{ ln, blk, msa, xn2, rows, true };
             return;
           }
@@ -1417,6 +1471,37 @@ inline bool msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
           F8* xt = scratch<F8>(F8_TR_LN, rows * C);
           msa8x::tu_outLn8(2, O8, wo.wt, wo.inv / attn89::O8_SCALE, P(A + "/attention/output_b", blk), m16,
                            P(ln + "/scale", blk), P(ln + "/offset", blk), xt, f8m::XN_SCALE, rowsN, L, live, STREAM);
+          EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
+          return;
+        }
+      }
+#endif
+#if LF_AF2_MSA8_12_SM12
+      if (em == xn8 && xnTrans && af2msa8_12::on() && !AF2_TIGHT && t.msaOnes && emit &&
+          !fl90::PV_HACC_OFF && !fl90::PV_HACC_HOLD && C == 256 && Wp == 256 && w.H == 8 && w.D == 32 &&
+          rowsN >= 8 && L >= 64 && (fl90::pvOvfSlot() || !capturingNow())) {
+        unsigned* pvOvf = fl90::pvOvfSlot();
+        if (!pvOvf) pvOvf = fl90::pvOvfDev();
+        if (pvOvf) {
+          const int NK = (rowsN + 63) / 64 * 64;
+          const f8m::W& wq = f8m::weight(A + "#" + std::to_string(blk) + "/qkvg", w.qkvg, C, 4 * Wp);
+          const f8m::W& wo = f8m::weight(A + "#" + std::to_string(blk) + "/out", w.out, Wp, C);
+          const size_t plane = rows * (size_t)Wp;
+          uint8_t* pack = scratch<uint8_t>("fatt.qkvg", 3u * plane + (size_t)L * Wp * NK);
+          uint8_t* Q8  = pack;
+          uint8_t* K8  = pack + plane;
+          uint8_t* G8  = pack + 2u * plane;
+          uint8_t* Vt8 = pack + 3u * plane;
+          uint8_t* O8  = scratch<uint8_t>("fatt.o16", plane);
+          const float invX = wq.inv / f8m::XN_SCALE;
+          const float aQ = invX * (1.f / sqrtf((float)w.D)) * LOG2E;
+          af2msa8_12::launchMsaQkvg8(false, nullptr, xn8, nullptr, nullptr, f8m::XN_SCALE, wq.wt, w.qkvgBias,
+                                     aQ, invX, invX, invX, Q8, K8, Vt8, G8, L, rowsN, NK, STREAM);
+          fl90::PV_HACC_USED = true;
+          af2msa8_12::launchFlash8hMsa(true, Q8, K8, Vt8, G8, nullptr, 0, O8, rowsN, NK, w.H, L, pvOvf, STREAM);
+          F8* xt = scratch<F8>(F8_TR_LN, rows * C);
+          af2msa8_12::launchOutLn8(2, O8, wo.wt, wo.inv / af2msa8_12::O8_SCALE, P(A + "/attention/output_b", blk), m16,
+                                   P(ln + "/scale", blk), P(ln + "/offset", blk), xt, f8m::XN_SCALE, rowsN, L, live, STREAM);
           EMITTED_LN = EmittedLn{ ln, blk, msa, xt, live };
           return;
         }
