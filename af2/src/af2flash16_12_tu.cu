@@ -860,7 +860,7 @@ static void launchImplRr4(const half* qkvg, const half* bias, int biasStride, OT
                           int n, int heads, float scale, size_t rows,
                           size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride,
                           int sw, cudaStream_t stream) {
-  if (n <= 0 || heads <= 0 || rows == 0) return;
+  if (n <= 0 || heads <= 0 || heads > 65535 || rows == 0) return;
   const size_t per = (size_t)(65535 / heads) * (size_t)RR_BIAS_4;
   for (size_t r0 = 0; r0 < rows; r0 += per) {
     const size_t r = std::min(per, rows - r0);
@@ -871,8 +871,24 @@ static void launchImplRr4(const half* qkvg, const half* bias, int biasStride, OT
   }
 }
 
+struct RelaxedCaptureGuardRr4 {
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  bool active = false;
+  RelaxedCaptureGuardRr4() {
+    if (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess) active = true;
+    else (void)cudaGetLastError();
+  }
+  ~RelaxedCaptureGuardRr4() {
+    if (active) {
+      if (cudaThreadExchangeStreamCaptureMode(&mode) != cudaSuccess) (void)cudaGetLastError();
+    }
+  }
+};
+
 bool readyRr4(int cc) {
   if (cc != 120 && cc != 121) return false;
+  RelaxedCaptureGuardRr4 guard;
+  if (!guard.active) return false;
   int dev = 0, major = 0, minor = 0, maxSmem = 0;
   if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); return false; }
   if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
