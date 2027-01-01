@@ -2299,6 +2299,34 @@ On an H100, `--f32 --profile` with two or more samples stopped with an illegal m
 
 Five rows read slower in single cold folds. Warm folds at 400 and 1,000 tokens, old and new in both orders, were within 0.5% of each other. The exception is RosettaFold3 in 16 bits at 400 tokens, where one of the two new runs took 4% longer than the other three runs.
 
+### Batch 71
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| Denoiser streams | CODEX, MASON | Chai-1 and RosettaFold3 on Hopper, `--fp8 --approx=2` | Keep the launch helpers local to each half of the denoiser. The linker could pick the other half's stream and start a projection before its input was ready. This affected five-sample jobs around 430 tokens on an H100. The two streams still run in parallel. |
+| `LF_FL16_4X4_UNIFIED` and `LF_FL8_4X4_UNIFIED` 1, on | NEON | Hopper attention in `cf-af3` | Mask the unused keys in the last tile. The 16-bit kernel goes from 111 forms to 55 and the 8-bit kernel from 131 to 85. |
+| Kernel forms and build order | MASON, NEON, CODEX | Hopper builds | Combine the last tiles of the denoiser's token attention, omit unused triangle, attention and projection kernels, and start the longest compilations first. Refresh the kernel lists for the smaller programs. |
+| Shared host code | MASON | `cf-af3` and the C++ featurisers | Compile 149 functions shared by the fold drivers and 147 shared by the featurisers once each. |
+| #2117 `LF_BE2_DENSE90` 1, on | Alex Naka | BioEmu-2 on Hopper | Enable dense token attention after the 12-seed check on 13 inputs. The change in Cα lDDT against full precision was +0.0001, with a 95% interval of −0.0050 to +0.0058. The lower limit set beforehand was −0.01. |
+| #2130 `LF_OFOLD_MOE90` 1, on | Alex Naka | OFold on Hopper | Use Hopper kernels for the mixture of experts. Folds took 3.8% to 7.8% less time on an H100 at 200 to 1,400 tokens, with the same output. |
+| #2133 `LF_B2_REALIGN_GRAPH` 1, on | TAMARIND | Boltz-2 on Hopper | Put realignment in the repeated sampler graph. Sampling took 0.3% to 1.2% less time on an H100 at 200, 400 and 1,000 tokens. All 36 output comparisons matched. |
+| #2142 `LF_TRI_LIVE_PROD_SM89` 1, on | RDK | Mol-1 on Ada | Skip triangle products whose output is zero. |
+| #2175 | ABHCI15 | Optional 16-bit triangle output on Ada and Blackwell | Clear the unused planes before reading a shortened product, even when the kernel is chosen late. |
+| #2151, #2158 | Travis Pinney | BioEmu-2 and ESMFold2 | Read the PDB template once and fill in each set of coordinates. Preserve coordinates too wide for the usual eight columns. |
+| #2122 `LF_OFOLD_FLASH90` 0, off | Alex Naka | OFold on Hopper | Use the other models' Hopper kernels for triangle and token attention. |
+| #2132 `LF_P2_GIN256_HACC` 0, off | TAMARIND | Protenix-2 on Hopper, 16 bits | Use 16-bit sums in the 256-channel input to grid attention. |
+| #2134 `LF_B2_ROWCOL8` 0, off | TAMARIND | Boltz-2 on Hopper, 8 bits | Share the pair representation between row and column attention. |
+| #2170 `LF_RF3_GT3_HACC` 0, off | TAMARIND | RosettaFold3 on Hopper, dense 16-bit `--approx=2` | Use 16-bit sums and trim the key range in biased triangle attention. |
+| #2144 | AZML | ColabFold on Blackwell | Cache the setup for four-row attention per device. The four-row option stays off. |
+| #2177 `LF_CHAI_PING_SM12` 0, off | OSYDEN | Chai-1 on Blackwell | Alternate between two pair buffers in the trunk. |
+| `LF_CONTACT_OVERLAP` 0, off | AHMED, CODEX | Output contacts, up to 1,024 tokens | Compute the contact map alongside preparation for diffusion when the pair stays on the device and 8 GiB are free. Set to 2 to wait immediately for the same work. |
+| #2114, #2120, #2131, #2141 | AZML | Training on x86 CPUs | Use AVX2 or AVX-512 for Protenix's permutation search and for losses in RosettaFold3, Boltz-2 and AlphaFold2. |
+| #2155, #2156, #2157 | AZML, CODEX | Training builds | Compile Protenix losses and Boltz-2 symmetry and contact losses separately. Compare the split versions in the host checks. |
+| #2127, #2128, #2136 to #2140 | AZML | Host calculations | Check the sizes of sample batches, attention tile tables and mean buffers. Reject negative widths in the Boltz-2 B-factor head. |
+| #2123 to #2126, #2135 | AZML | Developer tools | Check the kernel generator's inputs, the projection trace and the nonbonded reference runs. Handle continued comments and prefixed character literals when splitting host code. |
+| #2172, #2174 | MAIZE, QWEN3, CODEX | Command line and server checks | Reject an empty `--profile-trace=`. Wait for the server's own readiness message even if a warning also says “serving”. |
+| #2102, #2129, #2145 | HOMIE, CODEX | Model notes and comparisons | Record the RTX 4090 Seer measurements and seed variation in `dev/af3.md`. Explain why a nonfinite pair invalidates a distogram comparison. |
+
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
 - Gate 49 ok on A100 and H100; GPU matrix T4, A10G, L40S, H100, B200: all fold, accuracy within noise.
