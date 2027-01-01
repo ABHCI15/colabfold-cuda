@@ -38,11 +38,54 @@ def load(path):
     d['pos'] = arr(3*N, '<f8', (N, 3)); d['q'] = arr(N, '<f8'); d['sig'] = arr(N, '<f8'); d['eps'] = arr(N, '<f8')
     d['ei'] = arr(E, '<i4'); d['ej'] = arr(E, '<i4'); d['eqq'] = arr(E, '<f8'); d['esig'] = arr(E, '<f8'); d['eeps'] = arr(E, '<f8')
     d['F'] = arr(3*N, '<f8', (N, 3)); d['E'] = struct.unpack_from('<d', b, o)[0]
+    _validate_atom_params(d, d['pos'])
+    _validate_exceptions(d)
     return d
 
 def lj(r, sig, eps):
     sr6 = (sig/r)**6
     return 4*eps*(sr6*sr6 - sr6), 24*eps*(2*sr6*sr6 - sr6)/r   # energy, -dE/dr
+
+def _validate_atom_params(d, x=None):
+    N = int(d['N'])
+    if N < 0:
+        raise ValueError(f'negative atom count N={N}')
+    rc = d['rc']
+    if not np.isfinite(rc) or rc <= 0:
+        raise ValueError(f'invalid cutoff rc={rc}')
+    if x is not None:
+        pos = np.asarray(x, dtype=float)
+        if pos.shape != (N, 3) or not np.all(np.isfinite(pos)):
+            raise ValueError(f'invalid or non-finite positions (expected shape ({N}, 3))')
+    for key in ('q', 'sig', 'eps'):
+        arr = np.asarray(d[key], dtype=float)
+        if arr.shape != (N,) or not np.all(np.isfinite(arr)):
+            raise ValueError(f'invalid or non-finite atom parameter {key!r}')
+    if np.any(np.asarray(d['eps'], dtype=float) < 0):
+        raise ValueError('negative atom epsilon in nonbonded parameters')
+
+def _validate_exceptions(d):
+    N = int(d['N'])
+    if N < 0:
+        raise ValueError(f'negative atom count N={N}')
+    ei = np.asarray(d['ei'])
+    ej = np.asarray(d['ej'])
+    if not (np.issubdtype(ei.dtype, np.integer) and np.issubdtype(ej.dtype, np.integer)):
+        raise ValueError('exception indices ei and ej must have integer dtype')
+    if ei.ndim != 1 or ej.ndim != 1 or ei.shape != ej.shape:
+        raise ValueError(f'exception index shape mismatch: ei={ei.shape}, ej={ej.shape}')
+    E = len(ei)
+    for key in ('eqq', 'esig', 'eeps'):
+        arr = np.asarray(d[key], dtype=float)
+        if arr.shape != (E,) or not np.all(np.isfinite(arr)):
+            raise ValueError(f'invalid or non-finite exception parameter {key!r}')
+    if np.any(np.asarray(d['eeps'], dtype=float) < 0):
+        raise ValueError('negative exception epsilon in nonbonded parameters')
+    if E > 0:
+        if np.any((ei < 0) | (ei >= N) | (ej < 0) | (ej >= N)):
+            raise ValueError(f'exception atom index out of range [0, {N})')
+        if np.any(ei == ej):
+            raise ValueError('self-exception pair (ei == ej) is not allowed')
 
 def _cubic_box(d):
     box = np.asarray(d['box'], float)
@@ -58,6 +101,8 @@ def _wrap(x, L):
 
 def short_range(d, esp, x):
     """the ordinary pairs: ESP short range + LJ inside the cutoff, exceptions left out"""
+    _validate_atom_params(d, x)
+    _validate_exceptions(d)
     N, L, rc = d['N'], _cubic_box(d), d['rc']
     t = cKDTree(_wrap(x, L), boxsize=L)
     P = t.query_pairs(rc, output_type='ndarray'); i, j = P[:, 0], P[:, 1]
@@ -77,6 +122,8 @@ def short_range(d, esp, x):
 
 def exceptions(d, esp, x):
     """each exception: its own Coulomb and LJ at full range, minus the mesh's g(r/rc)/r for the pair"""
+    _validate_atom_params(d, x)
+    _validate_exceptions(d)
     N, L, rc = d['N'], _cubic_box(d), d['rc']
     i, j = d['ei'], d['ej']
     dv = x[i] - x[j]; dv -= L*np.round(dv/L); r = np.sqrt((dv**2).sum(1))
