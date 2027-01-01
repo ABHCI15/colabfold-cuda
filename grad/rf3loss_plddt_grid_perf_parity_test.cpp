@@ -3,7 +3,7 @@
 // suite for grad/rf3loss.h rf3::plddtLoss float32 spatial-grid SIMD dispatch (AVX-512F / AVX2 / scalar).
 //
 // Usage:
-//   ./test [--ref-digest <16-hex>] [--ref-f64-digest <16-hex>] [--force-simd <0|1|2>]
+//   ./test [--ref-digest <16-hex>] [--ref-f64-digest <16-hex>] [--force-simd <-1|0|1|2>]
 //          [--bench] [--bench-only] [--iters <N>] [--atoms <M>]
 #include "rf3loss.h"
 
@@ -82,6 +82,23 @@ static const char* activeGridTierName() noexcept {
 #else
   return "baseline";
 #endif
+}
+
+static const char* reqGridTierName(int req) noexcept {
+  if (req < 0) return "auto";
+  if (req == 0) return "scalar";
+  if (req == 1) return "AVX2";
+  if (req == 2) return "AVX-512F";
+  return "unknown";
+}
+
+static bool parseStrictInt(const char* s, int& out) noexcept {
+  if (!s || *s == '\0') return false;
+  char* end = nullptr;
+  const long v = std::strtol(s, &end, 10);
+  if (end == s || *end != '\0' || v < -1000000L || v > 1000000L) return false;
+  out = (int)v;
+  return true;
 }
 
 struct PlddtCase {
@@ -424,7 +441,13 @@ int main(int argc, char** argv) {
     else if (std::strcmp(argv[i], "--ref-f64-digest") == 0 && i + 1 < argc) expectedF64Digest = argv[++i];
     else if (std::strcmp(argv[i], "--atoms") == 0 && i + 1 < argc) benchAtoms = std::atoi(argv[++i]);
     else if (std::strcmp(argv[i], "--iters") == 0 && i + 1 < argc) benchIters = std::atoi(argv[++i]);
-    else if (std::strcmp(argv[i], "--force-simd") == 0 && i + 1 < argc) forceSimd = std::atoi(argv[++i]);
+    else if (std::strcmp(argv[i], "--force-simd") == 0) {
+      if (i + 1 >= argc || !parseStrictInt(argv[i + 1], forceSimd) || forceSimd < -1) {
+        std::fprintf(stderr, "INVALID: --force-simd requires an integer in {-1, 0, 1, 2}\n");
+        return 2;
+      }
+      ++i;
+    }
   }
 
 #ifdef RF3_PLDDT_GRID_SIMD_DISPATCH
@@ -433,16 +456,17 @@ int main(int argc, char** argv) {
 #ifdef RF3_PLDDT_GRID_DISPATCH_QUERY
     const int active = activeGridMode();
     const int hw = hwGridMode();
-    if (forceSimd > hw || (forceSimd > 0 && active != forceSimd)) {
-      std::fprintf(stderr, "UNSUPPORTED: requested --force-simd %d exceeds active mode=%d hw=%d tier=%s build=%s\n",
-                   forceSimd, active, hw, activeGridTierName(), buildModeName());
+    if (active != forceSimd) {
+      std::fprintf(stderr, "UNSUPPORTED: requested --force-simd %d (%s) unavailable on this build/CPU (active=%d tier=%s hw=%d build=%s)\n",
+                   forceSimd, reqGridTierName(forceSimd), active, activeGridTierName(), hw, buildModeName());
       return 2;
     }
 #endif
   }
 #else
   if (forceSimd > 0) {
-    std::fprintf(stderr, "UNSUPPORTED: requested --force-simd %d on baseline header without SIMD dispatch\n", forceSimd);
+    std::fprintf(stderr, "UNSUPPORTED: requested --force-simd %d (%s) on baseline header without SIMD dispatch\n",
+                 forceSimd, reqGridTierName(forceSimd));
     return 2;
   }
 #endif
@@ -458,30 +482,31 @@ int main(int argc, char** argv) {
 
 #ifdef RF3_PLDDT_GRID_SIMD_DISPATCH
     if (forceSimd < 0) {
-      // Cross-check every lower supported tier element-by-element (both loss and full grad buffer) against auto.
-      if (hwMode >= 1 && autoMode != 1) {
-        rf3::detail::plddtGridSimdOverride() = 1;
-        const int m1 = activeGridMode();
-        const char* t1 = activeGridTierName();
-        const ParitySnapshot snapAvx2 = runAllParityCases(cases, /*includeLarge=*/true);
+      // Unconditionally report every dispatch tier (AVX-512F, AVX2, scalar): cross-check all
+      // executable tiers element-by-element against auto and explicitly mark unavailable tiers.
+      for (int reqMode : {2, 1, 0}) {
+        rf3::detail::plddtGridSimdOverride() = reqMode;
+        const int gotMode = activeGridMode();
+        const char* gotTier = activeGridTierName();
+        if (gotMode != reqMode) {
+          std::printf("TIER_CHECK req=%s req_mode=%d status=UNAVAILABLE active_tier=%s active_mode=%d hw=%d build=%s\n",
+                      reqGridTierName(reqMode), reqMode, gotTier, gotMode, hwMode, buildModeName());
+          continue;
+        }
+        if (reqMode == autoMode) {
+          std::printf("TIER_CHECK req=%s req_mode=%d status=VERIFIED tier=%s mode=%d hw=%d vs=%s LOSS_DIFFS=0 GRAD_DIFFS=0 DIGEST=%016llx F64_DIGEST=%016llx\n",
+                      reqGridTierName(reqMode), reqMode, gotTier, gotMode, hwMode, autoTier,
+                      (unsigned long long)snapAuto.digest, (unsigned long long)snapAuto.f64Digest);
+          continue;
+        }
+        const ParitySnapshot snapTier = runAllParityCases(cases, /*includeLarge=*/true);
         size_t ld = 0, gd = 0;
-        compareSnapshots("auto vs forced-AVX2", snapAuto, snapAvx2, ld, gd);
-        std::printf("TIER_CHECK tier=%s mode=%d hw=%d vs=%s LOSS_DIFFS=%zu GRAD_DIFFS=%zu DIGEST=%016llx F64_DIGEST=%016llx\n",
-                    t1, m1, hwMode, autoTier, ld, gd,
-                    (unsigned long long)snapAvx2.digest, (unsigned long long)snapAvx2.f64Digest);
-        lossDiffs += ld;
-        gradDiffs += gd;
-      }
-      if (autoMode != 0) {
-        rf3::detail::plddtGridSimdOverride() = 0;
-        const int m0 = activeGridMode();
-        const char* t0 = activeGridTierName();
-        const ParitySnapshot snapScalar = runAllParityCases(cases, /*includeLarge=*/true);
-        size_t ld = 0, gd = 0;
-        compareSnapshots("auto vs forced-scalar", snapAuto, snapScalar, ld, gd);
-        std::printf("TIER_CHECK tier=%s mode=%d hw=%d vs=%s LOSS_DIFFS=%zu GRAD_DIFFS=%zu DIGEST=%016llx F64_DIGEST=%016llx\n",
-                    t0, m0, hwMode, autoTier, ld, gd,
-                    (unsigned long long)snapScalar.digest, (unsigned long long)snapScalar.f64Digest);
+        const char* label = (reqMode == 1) ? "auto vs forced-AVX2" :
+                            (reqMode == 2) ? "auto vs forced-AVX-512F" : "auto vs forced-scalar";
+        compareSnapshots(label, snapAuto, snapTier, ld, gd);
+        std::printf("TIER_CHECK req=%s req_mode=%d status=VERIFIED tier=%s mode=%d hw=%d vs=%s LOSS_DIFFS=%zu GRAD_DIFFS=%zu DIGEST=%016llx F64_DIGEST=%016llx\n",
+                    reqGridTierName(reqMode), reqMode, gotTier, gotMode, hwMode, autoTier, ld, gd,
+                    (unsigned long long)snapTier.digest, (unsigned long long)snapTier.f64Digest);
         lossDiffs += ld;
         gradDiffs += gd;
       }
@@ -494,9 +519,9 @@ int main(int argc, char** argv) {
     char hexF64Buf[32];
     std::snprintf(hexBuf, sizeof(hexBuf), "%016llx", (unsigned long long)snapAuto.digest);
     std::snprintf(hexF64Buf, sizeof(hexF64Buf), "%016llx", (unsigned long long)snapAuto.f64Digest);
-    std::printf("DIFFS=%zu LOSS_DIFFS=%zu GRAD_DIFFS=%zu LOSS_COUNT=%zu GRAD_ELEMS=%zu TIER=%s MODE=%d HW=%d BUILD=%s PREC=%s DIGEST=%s F64_DIGEST=%s\n",
+    std::printf("DIFFS=%zu LOSS_DIFFS=%zu GRAD_DIFFS=%zu LOSS_COUNT=%zu GRAD_ELEMS=%zu REQ=%s TIER=%s MODE=%d HW=%d BUILD=%s PREC=%s DIGEST=%s F64_DIGEST=%s\n",
                 totalDiffs, lossDiffs, gradDiffs, snapAuto.lossBits.size(), snapAuto.gradBits.size(),
-                autoTier, autoMode, hwMode, buildModeName(), precModeName(), hexBuf, hexF64Buf);
+                reqGridTierName(forceSimd), autoTier, autoMode, hwMode, buildModeName(), precModeName(), hexBuf, hexF64Buf);
     if (totalDiffs != 0) return 1;
     if (!expectedDigest.empty() && expectedDigest != hexBuf) {
       std::fprintf(stderr, "REF DIGEST MISMATCH: got=%s expected=%s\n", hexBuf, expectedDigest.c_str());
