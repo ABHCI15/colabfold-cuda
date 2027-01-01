@@ -1,0 +1,121 @@
+"""Pure-CPU regression tests for dev/gen_kshard_forms.py."""
+import importlib.util
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+SCRIPT_PATH = Path(__file__).resolve().parent / 'gen_kshard_forms.py'
+
+
+def _load_mod():
+    spec = importlib.util.spec_from_file_location('gen_kshard_forms_under_test', SCRIPT_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestGenKshardForms(unittest.TestCase):
+    def test_declarations_ignores_block_comments(self):
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / 'af3' / 'src'
+            src_dir.mkdir(parents=True)
+            (src_dir / 'sample.cuh').write_text(
+                '/* __global__ void ghostK(__grid_constant__ const FooBar x, int n); */\n'
+                '__global__ void realK(__grid_constant__ const FooBar x, /* comment */ int n);\n',
+                encoding='utf-8',
+            )
+            with mock.patch.object(mod, 'ROOT', td):
+                marked = mod.declarations()
+            self.assertNotIn('ghostK', marked)
+            self.assertIn('realK', marked)
+            self.assertEqual(marked['realK'], {(2, frozenset({0}))})
+
+    def test_forms_rejects_unbalanced_templates_malformed_parens_and_empty_args(self):
+        mod = _load_mod()
+        bad_demangled = [
+            'void brokenK<int, float(int)',          # unbalanced '<'
+            'void noParenK<int>',                    # missing '('
+            'void unclosedParenK<int>(int, float',   # missing ')'
+            'void emptyArgK<int>(int, , float)',     # empty parameter
+        ]
+        for sym in bad_demangled:
+            with self.subTest(sym=sym):
+                fake_proc = mock.Mock(returncode=0, stdout=sym + '\n', stderr='')
+                with mock.patch.object(mod, 'declarations', return_value={'emptyArgK': {(2, frozenset({1}))}}), \
+                     mock.patch.object(mod.kernels, 'kernels', return_value=([('.text._Z3foo', 'sm_80', '')],)), \
+                     mock.patch.object(mod.subprocess, 'run', return_value=fake_proc):
+                    with self.assertRaises(ValueError):
+                        mod.forms('dummy.o')
+
+    def test_forms_rejects_unexpected_is_same_v_even_under_python_O(self):
+        code = (
+            'import importlib.util, sys\n'
+            'from unittest import mock\n'
+            f'spec = importlib.util.spec_from_file_location("m", {str(SCRIPT_PATH)!r})\n'
+            'm = importlib.util.module_from_spec(spec)\n'
+            'spec.loader.exec_module(m)\n'
+            'sym = "void otherK<int, float, __half, false>(std::enable_if<is_same_v<int, int>>::type*)"\n'
+            'proc = mock.Mock(returncode=0, stdout=sym + "\\n", stderr="")\n'
+            'with mock.patch.object(m, "declarations", return_value={}), \\\n'
+            '     mock.patch.object(m.kernels, "kernels", return_value=([(".text._Z6otherK", "sm_80", "")],)), \\\n'
+            '     mock.patch.object(m.subprocess, "run", return_value=proc):\n'
+            '    try:\n'
+            '        m.forms("dummy.o")\n'
+            '    except ValueError:\n'
+            '        sys.exit(0)\n'
+            '    sys.exit(3)\n'
+        )
+        r = subprocess.run([sys.executable, '-O', '-c', code], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, msg=f'stdout={r.stdout!r} stderr={r.stderr!r}')
+
+    def test_main_validates_cli_usage(self):
+        mod = _load_mod()
+        for bad_argv in ([], ['--check'], ['af3', '1'], ['--check', 'af3', '1'], ['af3', '1', 'a.o', 'extra']):
+            with self.subTest(bad_argv=bad_argv):
+                err = io.StringIO()
+                with mock.patch.object(sys, 'stderr', err):
+                    with self.assertRaises(SystemExit) as cm:
+                        mod.main(bad_argv)
+                self.assertEqual(cm.exception.code, 2)
+
+    def test_main_atomic_write_preserves_existing_file_on_failure(self):
+        mod = _load_mod()
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td) / 'af3' / 'src' / 'kshard_forms'
+            out_dir.mkdir(parents=True)
+            target = out_dir / '1.inc'
+            original = '// original contents\n'
+            target.write_text(original, encoding='utf-8')
+
+            with mock.patch.object(mod, 'ROOT', td), \
+                 mock.patch.object(mod, 'forms', return_value=['template __global__ void foo<int>(int);']), \
+                 mock.patch.object(mod.os, 'replace', side_effect=OSError('disk full')):
+                with self.assertRaises(OSError):
+                    mod.main(['af3', '1', 'dummy.o'])
+
+            # Original file must be untouched and temporary file cleaned up.
+            self.assertEqual(target.read_text(encoding='utf-8'), original)
+            leftovers = [p.name for p in out_dir.iterdir() if p.name != '1.inc']
+            self.assertEqual(leftovers, [])
+
+            # Successful write atomically updates the file.
+            out_buf = io.StringIO()
+            with mock.patch.object(mod, 'ROOT', td), \
+                 mock.patch.object(mod, 'forms', return_value=['template __global__ void foo<int>(int);']), \
+                 mock.patch.object(sys, 'stdout', out_buf):
+                mod.main(['af3', '1', 'dummy.o'])
+            self.assertEqual(
+                target.read_text(encoding='utf-8'),
+                '// The kernels of kshard1_tu.cu. Written by dev/gen_kshard_forms.py.\n'
+                'template __global__ void foo<int>(int);\n',
+            )
+
+
+if __name__ == '__main__':
+    unittest.main()
