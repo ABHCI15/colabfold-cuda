@@ -7925,7 +7925,8 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         if (gated16 && !wide8 && !g256K8 && vs != 1.f && D == 32 && Wd == C &&
             lfmath::allowApprox() && approxAllowed(2) &&
             !sparseAllowed() &&
-            !hasW(pre + ".qBias") && (C == 256 || C == 320 || C == 384) && heads * 32 == C) {
+            // At C=256 only gridIn256 accepts a 3*C projection. ginw90 needs all 4*C.
+            !hasW(pre + ".qBias") && ((C == 256 && g256) || C == 320 || C == 384) && heads * 32 == C) {
           wqQk16 = bilin_qk16::maybeCompress(Wh(qkvg), C, heads);
           if (wqQk16) {
             fl90::GATE_OUT.qk16 = true;
