@@ -354,7 +354,7 @@ def served(port, server, cases, tmp, startup_timeout=300, job_timeout=1800):
         proc = subprocess.Popen([*server, f"--serve={jobs}"], cwd=REPO, stdout=log, stderr=subprocess.STDOUT)
         try:
             deadline = time.monotonic() + startup_timeout
-            while "serving" not in _read_text(log_path):
+            while ": serving " not in _read_text(log_path):
                 if proc.poll() is not None:
                     return [f"the {port} server exited: {_read_text(log_path)[-400:]}"]
                 if time.monotonic() >= deadline:

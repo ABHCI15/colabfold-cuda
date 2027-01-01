@@ -271,7 +271,7 @@ class ScratchProofTests(Files):
             with self.subTest(done_text=done_text):
                 def fake_popen(cmd, stdout=None, **kw):
                     jobs = next(a.split("=", 1)[1] for a in cmd if a.startswith("--serve="))
-                    stdout.write("serving\n")
+                    stdout.write("af3: serving jobs\n")
                     stdout.flush()
                     if done_text is not None:
                         (Path(jobs) / "000.done").write_text(done_text)
