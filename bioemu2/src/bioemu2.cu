@@ -836,10 +836,11 @@ static int foldInput(const Opts& given) {
         for (const auto& x : out) slots = std::min(slots, x.size() / 3);
         const bool cif = cifPath(o.out);
         const auto meta = outputTemplate(o.dir, T, slots, cif);
+        const PdbTemplate pdbCache = (!cif && !out.empty()) ? loadPdbTemplate(o.dir + "/pdb.template") : PdbTemplate{};
         for (size_t k = 0; k < out.size(); ++k) {
           std::string path = k == 0 ? o.out : stem + "_sample-" + std::to_string(k) + (cif ? ".cif" : ".pdb");
           if (cif) writeCif(path, out[k], nullptr, meta.atoms, meta.bonds);
-          else writePdb(o.dir + "/pdb.template", path, out[k]);
+          else writePdb(o.dir + "/pdb.template", path, out[k], &pdbCache);
         }
         writeConfidences(meta, o.out, contacts);
       } catch (const JobFailure&) {
