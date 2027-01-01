@@ -512,6 +512,10 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
     int qlo = 0, int qhi = 0, int biasRows = 0)
 #if LF_OWN(4)
 {
+  // flashGridHalfAt and flashStridedAt stage in registers only on ccMajor() < 8.
+  // Only flashGridHalfLaunch asks for two warps at D48, if four warps do not fit.
+  if constexpr (LF_NEVER_PRE_AMPERE && (REG || (!STRIDED && D == 48 && WARPS == 2 && BK == 48 &&
+      2 * faStage<48, 4, 48>() <= 48 * 1024))) LF_TRAP
   // [qlo, qhi): the queries this launch computes (qhi 0: all n) - several GPUs, each its own query rows; biasRows: the
   // rows a head's bias plane holds (0: n), its first being query qlo's
   constexpr int BQ = 16 * WARPS, LDK = fa2Ldk<D>(), LDB = BK + 8, NT = WARPS * 32;
