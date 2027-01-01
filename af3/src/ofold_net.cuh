@@ -40,6 +40,9 @@ struct Ctx {
   // local geometry [NW*32*128]: the windowed reference vector (3) and its mask
   float *dvec, *dmask;
   bool anyPolymer = false;
+#if LF_OFOLD_FLASH90
+  bool allTokLive = false;
+#endif
 };
 
 // ---------------------------------------------------------------- the shared pieces
@@ -497,7 +500,11 @@ inline void mha(const L& a, const TX* qin, const TX* kvin, int B, int Lq, int Lk
 #if LF_OFOLD_FLASH80_V2
 // Native FP16 MHA fast path: gemmHalfOut Q/K/V/G -> ofoldFlash80V2/HACC (fused sigmoid(g) -> half* oH) -> out proj.
 inline bool mhaHalf80(const L& a, const half* qinH, const half* kvinH, int B, int Lq, int Lk, int Cq, int Ckv, int H,
-                      ofoldFlash80::AttnP16 ap16, float* upd) {
+                      ofoldFlash80::AttnP16 ap16, float* upd
+#if LF_OFOLD_FLASH90
+                      , bool allTokLive = false, bool biasPre = false
+#endif
+                      ) {
   if (EXACT || !ofoldFlash80::readyV2()) return false;
   const Wp qw = a("query_projection/weight"), kw = a("key_projection/weight"),
            vw = a("value_projection/weight"), gw = a("gate_projection/weight"),
@@ -507,6 +514,46 @@ inline bool mhaHalf80(const L& a, const half* qinH, const half* kvinH, int B, in
   if (!ofoldFlash80::canLaunch16(B, Lq, Lk, H, D, inner, inner, inner, inner, inner)) return false;
   const size_t qn = (size_t)B * (size_t)Lq * (size_t)inner;
   const size_t kn = (size_t)B * (size_t)Lk * (size_t)inner;
+#if LF_OFOLD_FLASH90 && LF_OFOLD_LIN80
+  if (qinH == kvinH && Cq == Ckv && Lq == Lk) {
+    const float* qBias = a.has("query_projection/bias") ? (const float*)a("query_projection/bias") : nullptr;
+    const bool wantTri = ofo::flash90::wantTriAttn32Shape(
+        ap16.biasH, ap16.bP, ap16.bB, ap16.bH, ap16.bQ, B, Lq, Lk, H, D, qBias, ap16.mask != nullptr, allTokLive);
+    const bool wantTok = !wantTri && ofo::flash90::wantTokAttn48Shape(
+        ap16.biasH, ap16.bP, ap16.bB, ap16.bH, ap16.bQ, B, Lq, Lk, H, D, qBias, ap16.mask != nullptr, allTokLive);
+    if (wantTri || wantTok) {
+      if (const half* wQKVg = lin80::getConcat4Half(qw.h, inner, kw.h, inner, vw.h, inner, gw.h, inner, Cq)) {
+        const size_t nqRows = (size_t)B * (size_t)Lq;
+        half* qkvgH = tmp<half>(nqRows * (size_t)(4 * inner));
+        TmpFree<half> qkvgHG(qkvgH);
+        half* oH = tmp<half>(qn);
+        TmpFree<half> oHG(oH);
+        lin80::gemmHalfOutRaw(qinH, wQKVg, qkvgH, nqRows, Cq, 4 * inner);
+        bool ok = wantTri
+            ? ofo::flash90::tryTriAttn32(qkvgH, ap16.biasH, ap16.bP, ap16.bB, ap16.bH, ap16.bQ,
+                                         oH, B, Lq, Lk, H, D, qBias, ap16.mask != nullptr, allTokLive)
+            : ofo::flash90::tryTokAttn48(qkvgH, ap16.biasH, ap16.bP, ap16.bB, ap16.bH, ap16.bQ,
+                                         oH, B, Lq, Lk, H, D, qBias, ap16.mask != nullptr, allTokLive, biasPre);
+        if (!ok) {
+          ap16.q = qkvgH; ap16.k = qkvgH + inner; ap16.v = qkvgH + 2 * inner; ap16.g = qkvgH + 3 * inner;
+          ap16.qBias = qBias; ap16.oH = oH; ap16.oF = nullptr;
+          ap16.B = B; ap16.Lq = Lq; ap16.Lk = Lk; ap16.H = H; ap16.D = D;
+          ap16.ldq = ap16.ldk = ap16.ldv = ap16.ldg = 4 * inner; ap16.ldo = inner;
+          ok = ofoldFlash80::tryLaunch16(ap16);
+        }
+        fr(qkvgH);
+        if (ok) lin(oH, ow, upd, nqRows, inner, Cout);
+        fr(oH);
+        return ok;
+      }
+      if (wantTri) ++ofo::flash90::traceStats().tri32Fb;
+      else ++ofo::flash90::traceStats().tok48Fb;
+    }
+  }
+#elif LF_OFOLD_FLASH90
+  (void)allTokLive;
+  (void)biasPre;
+#endif
   half* qH = tmp<half>(qn);
   half* kH = tmp<half>(kn);
   half* vH = tmp<half>(kn);
@@ -1004,7 +1051,11 @@ __global__ void __launch_bounds__(128) addTransposedVecK(PT* __restrict__ z, con
 // TriangleAttention around the starting node: rows i, queries j over keys k, bias b[h,j,k], keys masked by mask[i,k];
 // its update onto zOut (transposed: zOut[j, i] - the ending node's, run on the transposed pair)
 template <class PT>
-inline void triAttnStart(const L& p, const PT* z, int T, int C, const float* mask2, int H, PT* zOut, bool transposed) {
+inline void triAttnStart(const L& p, const PT* z, int T, int C, const float* mask2, int H, PT* zOut, bool transposed
+#if LF_OFOLD_FLASH90
+                         , bool allTokLive = false
+#endif
+                         ) {
   using XT = typename XOf<PT>::T;
   const size_t P = (size_t)T * T;
 #if LF_OFOLD_FLASH80_V2
@@ -1034,7 +1085,11 @@ inline void triAttnStart(const L& p, const PT* z, int T, int C, const float* mas
         ap16.biasH = biasTH; ap16.bP = 1; ap16.bB = 0; ap16.bH = (long long)T * Tpad; ap16.bQ = Tpad;
         ap16.mask = mask2 ? mask2 + (size_t)b0 * T : nullptr; ap16.mP = nb; ap16.mB = T;
         const half* xb = x + (size_t)b0 * T * C;
-        if (!mhaHalf80(apSub, xb, xb, nb, T, T, C, C, H, ap16, upd)) {
+        if (!mhaHalf80(apSub, xb, xb, nb, T, T, C, C, H, ap16, upd
+#if LF_OFOLD_FLASH90
+                       , allTokLive, false
+#endif
+                       )) {
           lfFailJob("ofold: mhaHalf80 launch failed in triAttnStart");
         }
         const size_t n = (size_t)nb * T * C;
@@ -1058,6 +1113,9 @@ inline void triAttnStart(const L& p, const PT* z, int T, int C, const float* mas
       return;
     }
   }
+#endif
+#if LF_OFOLD_FLASH90
+  (void)allTokLive;
 #endif
   XT* x = tmp<XT>(P * C); float* bias = tmpf(P * H);
   ln(z, x, P, C, p("pair_norm/weight"), p("pair_norm/bias"));
@@ -1091,16 +1149,28 @@ inline void triAttnStart(const L& p, const PT* z, int T, int C, const float* mas
 }
 template <class PT>
 inline void pairUpdate(const L& p, PT* z, int T, int C, const float* mask2, const float* mask2T, const int* groups,
-                       const float* valid) {
+                       const float* valid
+#if LF_OFOLD_FLASH90
+                       , bool allTokLive = false
+#endif
+                       ) {
   const size_t P = (size_t)T * T;
   triMult(p.sub("triangle_multiplication_outgoing"), z, T, C, mask2, true);
   triMult(p.sub("triangle_multiplication_incoming"), z, T, C, mask2, false);
   const L sa = p.sub("triangle_attention_starting_node"), ea = p.sub("triangle_attention_ending_node");
   const int H = sa.dim("bias_projection/weight", 0);
-  triAttnStart(sa, z, T, C, mask2, H, z, false);
+  triAttnStart(sa, z, T, C, mask2, H, z, false
+#if LF_OFOLD_FLASH90
+               , allTokLive
+#endif
+               );
   PT* zt = tmp<PT>(P * C);
   perm(zt, z, T, T, C, C, (long long)T * C, 1);
-  triAttnStart(ea, zt, T, C, mask2T, H, z, true);
+  triAttnStart(ea, zt, T, C, mask2T, H, z, true
+#if LF_OFOLD_FLASH90
+               , allTokLive
+#endif
+               );
   fr(zt);
   moeTransition(p.sub("transition"), z, P, C, groups, valid);
 }
@@ -1108,7 +1178,11 @@ inline void pairUpdate(const L& p, PT* z, int T, int C, const float* mask2, cons
 template <class PT>
 inline void pairformerBlock(const L& p, float* s, PT* z, int T, int Cs, int Cz, const Ctx& c, const float* mask2T) {
   using XT = typename XOf<PT>::T;
-  pairUpdate(p.sub("pair_update"), z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask);
+  pairUpdate(p.sub("pair_update"), z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask
+#if LF_OFOLD_FLASH90
+             , c.allTokLive
+#endif
+             );
   const L pa = p.sub("pair_attention");
   const int H = pa.dim("bias_projection/weight", 0);
   const size_t P = (size_t)T * T;
@@ -1645,7 +1719,11 @@ inline void templateEmbedder(const Ctx& c, PT* z, int Cz, const float* mask2T) {
                                                    c.tUv + i * P * 3, c.tFr + i * P, c.tRt + (size_t)i * c.T, c.sameChainMask,
                                                    c.pairMask, c.T, Ct);
     for (int b = 0; b < nb; ++b)
-      pairUpdate(L{"template_embedder/pair_update_stack/blocks/", b}, tp, c.T, Ct, c.pairMask, mask2T, c.pairGroup, c.pairMask);
+      pairUpdate(L{"template_embedder/pair_update_stack/blocks/", b}, tp, c.T, Ct, c.pairMask, mask2T, c.pairGroup, c.pairMask
+#if LF_OFOLD_FLASH90
+                 , c.allTokLive
+#endif
+                 );
     // The next slot overwrites every entry of tp.
     ln(tp, tp, P, Ct, p("hidden_norm/weight"), p("hidden_norm/bias"));
     add(upd, tp, P * Ct);

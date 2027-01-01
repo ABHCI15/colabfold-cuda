@@ -139,6 +139,9 @@ inline Ctx buildCtx(const Host& h, std::vector<void*>& owned) {
     pairGroup[q] = same ? modSafe[i] : INTER_PAIR[modSafe[i]][modSafe[j]];
   }
   c.tokMask = keep(put(tokMask)); c.tokFeat = keep(put(tokFeat)); c.pairMask = keep(put(pairMask));
+#if LF_OFOLD_FLASH90
+  c.allTokLive = ofo::flash90_policy::computeAllTokLive(h.tokMask.data(), T);
+#endif
   c.sameChainMask = keep(put(sameChain)); c.pairGroup = keep(put(pairGroup)); c.tokGroup = keep(put(mod));
   c.queryTok = keep(put(ids)); c.bonds = keep(put(h.bonds)); c.repAtom = keep(put(h.rep));
   // the polymer mask: token mask and no live non-polymer atom
@@ -702,6 +705,9 @@ inline void writeOfoldConfidences(const std::string& pdbPath, const Host& h, con
 namespace ofo {
 
 inline int foldOne(const Opts& o) {
+#if LF_OFOLD_FLASH90
+  ofo::flash90::TraceScope flash90Trace;
+#endif
 #if LF_OFOLD_GRAPH_V2
   graph80::FoldGuardV2 graphGuardV2;
   const bool allowGraphV2 = graphsEnabled() && !STAGES && !::prof::on;
@@ -732,6 +738,9 @@ inline int foldOne(const Opts& o) {
     }
   } storage;
   Ctx c = buildCtx(h, storage.owned);
+#if LF_OFOLD_FLASH90
+  flash90Trace.arm(c.T, c.allTokLive);
+#endif
   printf("OFold: %d tokens, %d atoms, %d MSA rows, %d template slots%s\n", c.T, c.A, c.S, c.NT, oracle ? " (oracle)" : "");
   auto t0 = std::chrono::steady_clock::now();
   if (oracle) {
@@ -1297,6 +1306,9 @@ inline int ofoldMainImpl(int argc, char** argv) {
   ofoldFlash80::ready();
 #elif LF_OFOLD_FLASH80_V2
   ofoldFlash80::readyV2();
+#endif
+#if LF_OFOLD_FLASH90
+  ofo::flash90::prime();
 #endif
 #if LF_OFOLD_RUNTIME_FP8
   resolveOfoldRuntimeFp8(f32);

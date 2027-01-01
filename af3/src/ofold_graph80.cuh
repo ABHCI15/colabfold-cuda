@@ -85,6 +85,9 @@ inline void primeAllReady() {
 #if LF_OFOLD_MX8_LT && defined(CUBLAS_VERSION) && CUBLAS_VERSION >= 120800
   (void)mx8lt::st().ready();
 #endif
+#if LF_OFOLD_FLASH90
+  ofo::flash90::prime();
+#endif
 }
 
 inline uint64_t arenaEpochNow() {
@@ -118,6 +121,9 @@ inline uint64_t weightIdentityTag() {
 #if LF_OFOLD_RUNTIME_FP8
   tag ^= ((uint64_t)(useOfoldRuntimeI8() ? 1 : 0) * 0x3c6ef372fe94f82bull);
   tag ^= (OFOLD_I8_PACK_GEN * 0xa0761d6478bd642full);
+#endif
+#if LF_OFOLD_FLASH90
+  tag ^= ((uint64_t)ofo::flash90::modeMask() * 0x7f4a7c159e3779b9ull);
 #endif
   return tag;
 }
@@ -540,6 +546,9 @@ __global__ void __launch_bounds__(256) paeGtermTmReduceWarpK(
 struct TrunkV2Key {
   int T = 0, A = 0, Cs = 0, Cz = 0, NT = 0;
   bool z16 = false, exact = false;
+#if LF_OFOLD_FLASH90
+  bool allTokLive = false;
+#endif
   const void* s = nullptr;
   const void* sInit = nullptr;
   const void* z = nullptr;
@@ -561,6 +570,9 @@ struct TrunkV2Key {
   bool operator==(const TrunkV2Key& o) const {
     return T == o.T && A == o.A && Cs == o.Cs && Cz == o.Cz && NT == o.NT &&
            z16 == o.z16 && exact == o.exact &&
+#if LF_OFOLD_FLASH90
+           allTokLive == o.allTokLive &&
+#endif
            s == o.s && sInit == o.sInit && z == o.z && zInit == o.zInit &&
            bonds == o.bonds && buckets == o.buckets &&
            pairMask == o.pairMask && mask2T == o.mask2T && pairGroup == o.pairGroup &&
@@ -575,6 +587,9 @@ struct DenoiseV2Key {
   int T = 0, A = 0, AP = 0, NW = 0, NS = 0;
   int Cs = 0, Cz = 0, Ca = 0, Ct = 0, Hatom = 0, Htok = 0, nTok = 0;
   bool exact = false;
+#if LF_OFOLD_FLASH90
+  bool allTokLive = false;
+#endif
   const void* dX = nullptr;
   const void* dNoisy = nullptr;
   const void* dMask = nullptr;
@@ -611,6 +626,9 @@ struct DenoiseV2Key {
     return T == o.T && A == o.A && AP == o.AP && NW == o.NW && NS == o.NS &&
            Cs == o.Cs && Cz == o.Cz && Ca == o.Ca && Ct == o.Ct &&
            Hatom == o.Hatom && Htok == o.Htok && nTok == o.nTok && exact == o.exact &&
+#if LF_OFOLD_FLASH90
+           allTokLive == o.allTokLive &&
+#endif
            dX == o.dX && dNoisy == o.dNoisy && dMask == o.dMask && dC == o.dC &&
            dRot == o.dRot && dSeeds == o.dSeeds && dDen == o.dDen &&
            dStepTab == o.dStepTab && dStepIdx == o.dStepIdx && dParams == o.dParams &&
@@ -631,6 +649,9 @@ struct DenoiseV2Key {
 struct ConfV2Key {
   int T = 0, A = 0, AP = 0, Cs = 0, Cz = 0, Ce = 0, Bp = 0, Bpae = 0, nc = 0;
   bool z16 = false, exact = false;
+#if LF_OFOLD_FLASH90
+  bool allTokLive = false;
+#endif
   const void* s = nullptr;
   const void* z = nullptr;
   const void* emb = nullptr;
@@ -655,6 +676,9 @@ struct ConfV2Key {
   bool operator==(const ConfV2Key& o) const {
     return T == o.T && A == o.A && AP == o.AP && Cs == o.Cs && Cz == o.Cz && Ce == o.Ce &&
            Bp == o.Bp && Bpae == o.Bpae && nc == o.nc && z16 == o.z16 && exact == o.exact &&
+#if LF_OFOLD_FLASH90
+           allTokLive == o.allTokLive &&
+#endif
            s == o.s && z == o.z && emb == o.emb && coords == o.coords &&
            repAtom == o.repAtom && atomTok == o.atomTok && atomSlot == o.atomSlot &&
            pairMask == o.pairMask && mask2T == o.mask2T && pairGroup == o.pairGroup &&
@@ -1051,9 +1075,17 @@ inline void msaTrunkV2T(const Ctx& c, const MsaPass& mp, PT* z, const float* emb
   auto runPairBlock = [&](int slot, const L& tpu) {
     auto body = [&] {
 #if defined(LF_OFOLD_PAIRFUSE80) && LF_OFOLD_PAIRFUSE80
-      if (!pairfuse80::tryPairUpdate(tpu, z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask))
+      if (!pairfuse80::tryPairUpdate(tpu, z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask
+#if LF_OFOLD_FLASH90
+                                     , c.allTokLive
 #endif
-        pairUpdate(tpu, z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask);
+                                     ))
+#endif
+        pairUpdate(tpu, z, T, Cz, c.pairMask, mask2T, c.pairGroup, c.pairMask
+#if LF_OFOLD_FLASH90
+                   , c.allTokLive
+#endif
+                   );
     };
     if (allowGraph && warmed && slot < maxPairExec) {
       if (anotherPass && !msaPairExec[slot] && !msaPairRefused[slot]) {
@@ -1092,6 +1124,9 @@ inline void trunkPassV2T(const Ctx& c, Trunk& t, const MsaPass& mp, const float*
   if (useGraph) {
     cur.T = c.T; cur.A = c.A; cur.Cs = t.Cs; cur.Cz = t.Cz; cur.NT = c.NT;
     cur.z16 = t.z16; cur.exact = EXACT;
+#if LF_OFOLD_FLASH90
+    cur.allTokLive = c.allTokLive;
+#endif
     cur.s = t.s; cur.sInit = t.sInit; cur.z = t.z; cur.zInit = t.zInit;
     if (t.factoredInit(c.T)) { cur.bonds = c.bonds; cur.buckets = c.buckets; }
     cur.pairMask = c.pairMask; cur.mask2T = mask2T; cur.pairGroup = c.pairGroup;
@@ -1329,6 +1364,9 @@ inline std::vector<float> sampleOfoldV2(const Ctx& c, DenoiseCtx& d, float* den,
   cur.T = c.T; cur.A = c.A; cur.AP = c.AP; cur.NW = c.NW; cur.NS = ns;
   cur.Cs = d.Cs; cur.Cz = d.Cz; cur.Ca = d.Ca; cur.Ct = d.Ct;
   cur.Hatom = d.Hatom; cur.Htok = d.Htok; cur.nTok = d.nTok; cur.exact = EXACT;
+#if LF_OFOLD_FLASH90
+  cur.allTokLive = c.allTokLive;
+#endif
   cur.dX = dX; cur.dNoisy = dNoisy; cur.dMask = dMask; cur.dC = dC;
   cur.dRot = dRot; cur.dSeeds = dSeeds; cur.dDen = den;
   cur.dStepTab = st.dStepTab; cur.dStepIdx = st.dStepIdx; cur.dParams = st.dParams;
@@ -1621,6 +1659,9 @@ inline ConfSampleGpuOut runConfidenceSampleV2(const Ctx& c, const Trunk& t, cons
     cur.T = c.T; cur.A = c.A; cur.AP = c.AP; cur.Cs = t.Cs; cur.Cz = t.Cz; cur.Ce = t.Ce;
     cur.Bp = ws.Bp; cur.Bpae = ws.Bpae; cur.nc = ws.nc;
     cur.z16 = t.z16; cur.exact = EXACT;
+#if LF_OFOLD_FLASH90
+    cur.allTokLive = c.allTokLive;
+#endif
     cur.s = t.s; cur.z = t.z; cur.emb = t.emb; cur.coords = ws.dCoords;
     cur.repAtom = c.repAtom; cur.atomTok = c.atomTok; cur.atomSlot = c.atomSlot;
     cur.pairMask = c.pairMask; cur.mask2T = mask2T; cur.pairGroup = c.pairGroup;

@@ -1571,6 +1571,15 @@ inline bool useW6OnDevice(int mode) {
 }
 }  // namespace ofo
 #include "ofold_flash80.cuh"
+#ifndef LF_OFOLD_FLASH90
+#define LF_OFOLD_FLASH90 0
+#endif
+#if LF_OFOLD_FLASH90 < 0 || LF_OFOLD_FLASH90 > 1
+#error "LF_OFOLD_FLASH90 must be 0 or 1"
+#endif
+#if LF_OFOLD_FLASH90
+#include "ofold_flash90.h"
+#endif
 namespace ofo {
 inline void attention(const AttnP& p) {
   if (p.D > 64) { fprintf(stderr, "ofold attention: head width %d > 64\n", p.D); lfExit(1); }
