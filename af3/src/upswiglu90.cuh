@@ -4171,6 +4171,7 @@ UPSW_IMPL void launchPersF16(const half* x, const half* w, half* out, int T, int
 UPSW_IMPL void runF16(const half* x, const half* w, half* out, int T, int K, int Hd) {
   launchPersF16<128, 4>(x, w, out, T, K, Hd);
 }
+#if defined(LF_DIFF_SP24) && LF_DIFF_SP24
 UPSW_IMPL void runF16Sp24(const half* x, const half* w, half* outComp, uint32_t* outMeta, int T, int K, int Hd) {
   constexpr int BM = 64, BK = 64, BN = 128, ST = 4, HALF = 64;
   constexpr int smem = ST * (BM * BK * 2 + BN * BK * 2) + 2 * ST * 8 + 1024;
@@ -4186,6 +4187,7 @@ UPSW_IMPL void runF16Sp24(const half* x, const half* w, half* outComp, uint32_t*
   if (T <= 1536 && Hd <= 1536) pdlLaunch(upSwigluF16Pers1K<128, 4, true, 1>, dim3(grid), dim3(256), smem, p);
   else upSwigluF16Pers1K<128, 4, true, 1><<<grid, 256, smem, STREAM>>>(p);
 }
+#endif
 UPSW_IMPL void runF16_192x256(const half* x, const half* wPerm32, half* out, int T, int K, int Hd) {
   constexpr int BM = 192, BN = 256, BK = 64, ST = 4, HALF = 128;
   constexpr int smem = ST * (BM * BK * 2 + BN * BK * 2) + 128;
@@ -5036,6 +5038,7 @@ UPSW_IMPL void runCtF16(const half* x, const half* w, half* out, int T, int K, i
   if (usePdl) pdlLaunch(upSwigluF16CtK, gr, dim3(384), smem, p);
   else upSwigluF16CtK<<<gr, 384, smem, STREAM>>>(p);
 }
+#if defined(LF_DIFF_SP24) && LF_DIFF_SP24
 UPSW_IMPL void runCtF16Sp24(const half* x, const half* w, half* outComp, uint32_t* outMeta, int T, int K, int Hd, bool allowPdl = true) {
   constexpr int smem = 4 * (192 + 192) * 64 * 2 + 256;
   static const int sms = [] { int dev, s; CK(cudaGetDevice(&dev)); CK(cudaDeviceGetAttribute(&s, cudaDevAttrMultiProcessorCount, dev)); return s; }();
@@ -5073,6 +5076,7 @@ UPSW_IMPL void runCtF16Sp24(const half* x, const half* w, half* outComp, uint32_
   if (upHacc) launchSp(std::true_type{});
   else        launchSp(std::false_type{});
 }
+#endif
 UPSW_IMPL void runE8_128x256(const uint8_t* x8, const uint8_t* w8Perm64, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl = true) {
   constexpr int BM = 128, BN = 256, BK = 128, ST = 4, HALF = 128;
   constexpr int smem = ST * (BM * BK + BN * BK) + 256;
@@ -5258,12 +5262,16 @@ UPSW_IMPL void runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int 
 LF_H90_LAUNCH(void tu_run(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPers, cudaStream_t stream, bool usePdl));
 LF_H90_LAUNCH(void tu_run3(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, cudaStream_t stream, bool usePdl));
 LF_H90_LAUNCH(void tu_launchPersF16(int BN, int ST, const half* x, const half* w, half* out, int T, int K, int Hd, cudaStream_t stream, bool usePdl));
+#if defined(LF_DIFF_SP24) && LF_DIFF_SP24
 LF_H90_LAUNCH(void tu_runF16Sp24(const half* x, const half* w, half* outComp, uint32_t* outMeta, int T, int K, int Hd, cudaStream_t stream, bool usePdl));
+#endif
 LF_H90_LAUNCH(void tu_runF16_192x256(const half* x, const half* wPerm32, half* out, int T, int K, int Hd, cudaStream_t stream, bool usePdl));
 LF_H90_LAUNCH(void tu_runF16_128x256(const half* x, const half* wPerm32, half* out, int T, int K, int Hd, cudaStream_t stream, bool usePdl));
 LF_H90_LAUNCH(void tu_runExactCtF16(const half* x, const half* wPlain, half* out, int T, int K, int Hd, bool allowPdl, cudaStream_t stream, bool usePdl));
 LF_H90_LAUNCH(void tu_runCtF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool allowPdl, cudaStream_t stream, bool usePdl));
+#if defined(LF_DIFF_SP24) && LF_DIFF_SP24
 LF_H90_LAUNCH(void tu_runCtF16Sp24(const half* x, const half* w, half* outComp, uint32_t* outMeta, int T, int K, int Hd, bool allowPdl, cudaStream_t stream, bool usePdl));
+#endif
 LF_H90_LAUNCH(void tu_runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl, cudaStream_t stream, bool usePdl));
 LF_H90_LAUNCH(void tu_runE8_192x256(const uint8_t* x8, const uint8_t* w8Perm64, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl, cudaStream_t stream, bool usePdl));
 LF_H90_LAUNCH(void tu_runE8_128x256(const uint8_t* x8, const uint8_t* w8Perm64, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl, cudaStream_t stream, bool usePdl));
@@ -5286,9 +5294,11 @@ UPSW_IMPL void launchPersF16(const half* x, const half* w, half* out, int T, int
 UPSW_IMPL void runF16(const half* x, const half* w, half* out, int T, int K, int Hd) {
   tu_launchPersF16(128, 4, x, w, out, T, K, Hd, STREAM, pdlUse());
 }
+#if defined(LF_DIFF_SP24) && LF_DIFF_SP24
 UPSW_IMPL void runF16Sp24(const half* x, const half* w, half* outComp, uint32_t* outMeta, int T, int K, int Hd) {
   tu_runF16Sp24(x, w, outComp, outMeta, T, K, Hd, STREAM, pdlUse());
 }
+#endif
 UPSW_IMPL void runF16_192x256(const half* x, const half* wPerm32, half* out, int T, int K, int Hd) {
   tu_runF16_192x256(x, wPerm32, out, T, K, Hd, STREAM, pdlUse());
 }
@@ -5304,9 +5314,11 @@ UPSW_IMPL void runExactCtF16(const half* x, const half* wPlain, half* out, int T
 UPSW_IMPL void runCtF16(const half* x, const half* w, half* out, int T, int K, int Hd, bool allowPdl = true) {
   tu_runCtF16(x, w, out, T, K, Hd, allowPdl, STREAM, pdlUse());
 }
+#if defined(LF_DIFF_SP24) && LF_DIFF_SP24
 UPSW_IMPL void runCtF16Sp24(const half* x, const half* w, half* outComp, uint32_t* outMeta, int T, int K, int Hd, bool allowPdl = true) {
   tu_runCtF16Sp24(x, w, outComp, outMeta, T, K, Hd, allowPdl, STREAM, pdlUse());
 }
+#endif
 UPSW_IMPL void runCtE8(const uint8_t* x8, const uint8_t* w8, uint8_t* out8, int T, int K, int Hd, float scIn, float scOut, bool allowPdl = true) {
   tu_runCtE8(x8, w8, out8, T, K, Hd, scIn, scOut, allowPdl, STREAM, pdlUse());
 }

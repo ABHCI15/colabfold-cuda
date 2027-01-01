@@ -9037,7 +9037,6 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
 #endif
       if (!upSwF16Done && !upI8WideDone)
       if constexpr (std::is_same_v<T, half>) {
-        static const bool diffSp24 = false;
         static const int up192x256Env = !haccAllowed() ? 0
                                       : (1);
         static const int up128x256Env = !haccAllowed() ? 0
@@ -9098,7 +9097,9 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
             upsw90::run(nrTn8, wUp.first, reinterpret_cast<uint8_t*>(gated), (int)krows, C, I, 1.f / (nrSc * wUp.second), downScale, !bfork);
           }
           up8 = upSw90Done = true;
-        } else if (diffSp24 && !up8 && down8Off && !tok && !up && C == 768 && I == 1536 &&
+        // The disabled 2:4 projection has no connection to sparse attention (--spatt).
+#if defined(LF_DIFF_SP24) && LF_DIFF_SP24
+        } else if (!up8 && down8Off && !tok && !up && C == 768 && I == 1536 &&
                    hopperKernels() && grows >= 64 && upsw90::ctF16ZyOn() &&
                    (((uintptr_t)at(gated, I) & 15) == 0) && (((uintptr_t)at(proj, C) & 15) == 0)) {
           half* hComp = at(gated, I);
@@ -9113,6 +9114,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
           const bool dh = (dgemm90::dgemm16HaccMask() & 4) != 0;
           dgemm90::launchF16SpDown(hComp, hMeta, ptc::kMajor(Wh(B + ".ffwTransition2"), I, C), at(proj, C), (int)grows, C, I, dh);
           upSwF16Done = sp24Done = true;
+#endif
         } else if (!up8 && !tok && C == 768 && I == 1536 && down8Off && !up && hopperKernels() && upsw90::oneWaveF16((int)grows, C, I) &&
                    (((uintptr_t)at(gated, I) & 15) == 0)) {
           upsw90::runCtF16(at(tn, C), upsw90::packUpW16Ct(Wh(w1), C, I), at(gated, I), (int)grows, C, I, !bfork);

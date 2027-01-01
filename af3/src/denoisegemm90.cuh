@@ -6996,6 +6996,7 @@ DG90_IMPL void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* ou
 }
 #endif
 
+#if defined(LF_DIFF_SP24) && LF_DIFF_SP24
 // --- Pure-16-bit 2:4 Sparse Down projection (TMA-sE BK=128 wgmma.sp SS, PDL weight preload, 0 C751x, 0 spills) ---
 struct F16SpP {
   CUtensorMap tmX, tmW, tmE;
@@ -7225,6 +7226,7 @@ DG90_IMPL void launchF16SpDown(const half* xComp, const uint32_t* meta, const ha
   else if (pick == 4) launchSpTmaShape<3, 192, 3>(xComp, meta, wKMajor, out, M, N, K, hacc, sms);
   else                launchSpTmaShape<2, 128, 4>(xComp, meta, wKMajor, out, M, N, K, hacc, sms);
 }
+#endif
 #endif
 
 // --- Stage 3: FP16 q/k/v/g (M x 768 @ 3072 x 768^T -> f16[M, 3072]) ---
@@ -7493,7 +7495,9 @@ LF_H90_LAUNCH(void tu_runF16QkvChai(const half* x, const half* wKMajor, half* ou
 LF_H90_LAUNCH(void tu_runF16Out(const half* x, const half* wKMajor, half* out, int M, float alpha, cudaStream_t stream, bool usePdl));
 LF_H90_LAUNCH(void tu_launchF16ZeroY192(const half* x, const half* wKMajor, half* out, int M, int N, int K, cudaStream_t stream, bool usePdl));
 LF_H90_LAUNCH(void tu_launchF16ZeroY192Out(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha, bool hacc, cudaStream_t stream, bool usePdl));
+#if defined(LF_DIFF_SP24) && LF_DIFF_SP24
 LF_H90_LAUNCH(void tu_launchF16SpDown(const half* xComp, const uint32_t* meta, const half* wKMajor, half* out, int M, int N, int K, bool hacc, cudaStream_t stream, bool usePdl));
+#endif
 LF_H90_LAUNCH(void tu_launchF16Ct(int NW, int BM, int ST, int CTA_SM, bool SCALE, int KFIX,
                     const half* x, const half* wKMajor, half* out, int M, int N, int K,
                     float alpha, bool hacc, cudaStream_t stream, bool usePdl));
@@ -7614,9 +7618,11 @@ inline void launchF16ZeroY192(const half* x, const half* wKMajor, half* out, int
 inline void launchF16ZeroY192Out(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha = 1.f, bool hacc = false) {
   tu_launchF16ZeroY192Out(x, wKMajor, out, M, N, K, alpha, hacc, STREAM, pdlUse());
 }
+#if defined(LF_DIFF_SP24) && LF_DIFF_SP24
 inline void launchF16SpDown(const half* xComp, const uint32_t* meta, const half* wKMajor, half* out, int M, int N, int K, bool hacc = true) {
   tu_launchF16SpDown(xComp, meta, wKMajor, out, M, N, K, hacc, STREAM, pdlUse());
 }
+#endif
 template <int NW, int BM, int ST, int CTA_SM, bool SCALE = false, int KFIX = 0>
 inline void launchF16Ct(const half* x, const half* wKMajor, half* out, int M, int N, int K, float alpha = 1.f, bool hacc = false) {
   tu_launchF16Ct(NW, BM, ST, CTA_SM, SCALE, KFIX, x, wKMajor, out, M, N, K, alpha, hacc, STREAM, pdlUse());

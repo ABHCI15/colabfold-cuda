@@ -101,9 +101,11 @@ void tu_launchF16ZeroY192(const half* x, const half* wKMajor, half* out, int M, 
   gStream = stream; gPdl = usePdl;
   launchF16ZeroY192(x, wKMajor, out, M, N, K);
 }
+#if defined(LF_DIFF_SP24) && LF_DIFF_SP24
 void tu_launchF16SpDown(const half* xComp, const uint32_t* meta, const half* wKMajor, half* out, int M, int N, int K, bool hacc, cudaStream_t stream, bool usePdl) {
   gStream = stream; gPdl = usePdl;
   launchF16SpDown(xComp, meta, wKMajor, out, M, N, K, hacc);
 }
+#endif
 
 }  // namespace dgemm90
