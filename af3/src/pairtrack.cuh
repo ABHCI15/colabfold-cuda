@@ -3141,6 +3141,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         gout90::FUSE_GIN.qs = 1.f / sqrtf((float)D) * LOG2E;
         // (fable #1237 K2 + gemini K1, AF3_ROWCOL1=1 16a2 / AF3_ROWCOL8=1 8a2, default off: row and column attention from one copy of the pair - gout90::ROWCOL.)
         gout90::ROWCOL = {};
+        fl90::orbitPair = {};
         static const bool rcK2Only = getenv("AF3_ROWCOL1_K2ONLY") && atoi(getenv("AF3_ROWCOL1_K2ONLY")) != 0;
         static const bool rc8K2Only = getenv("AF3_ROWCOL8_K2ONLY") && atoi(getenv("AF3_ROWCOL8_K2ONLY")) != 0;
         const bool rcCanK2 = gout90::rowColEnv() && !fp8TriHopper() && hopperKernels() && bf16Tensor() &&
@@ -3181,6 +3182,53 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
                                   Wh(colPre + ".outputProjection"), Wh(colQkvg), W(colPre + ".actNormScale"), W(colPre + ".actNormOffset"),
                                   Wh(pre + ".pairTransition.transition1"), Wh(pre + ".pairTransition.transition2"));
         if ((rcCanK2 && (tout90::FUSE_GIN_COL.done || rcK2Only)) || rc8CanK2) {
+#if !defined(AF3_BS8) || AF3_BS8
+          // The row is written before the stock fusion decision. Limit the alternate
+          // view to warm, already admitted Tin sites with a real next block.
+          if (rc8CanK2 && fl90::orbitMode(n) && !nextOutPre.empty() &&
+              fl90::SPARSE_PASS && !fl90::SPARSE_SELECT_PASS && !fl90::SP_PROBE_PASS &&
+              lfmath::allowSpatt() && !lfmath::allowToma() && !TOMA_MULT_LOG2 && !TOMA_MULT_SQRT &&
+              tri90::smCount() == 132 &&
+              gout90::gtTinAuto(n, tri90::smCount()) &&     // (the later fusion decision, asked before the first packed write)
+              !releaseBetween && !TIGHT_STACK && !shortPair((size_t)n * n, C) &&
+              n >= h90TriMin() && n >= FUSED_WIDE_MIN_TOKENS && tin90::tinE8On() &&
+              tin8FuseEnvOk() && gout90::canFuseTin8(n) && !tci8::convOnly() &&
+              tci8::site(triP8Slot(nextOutPre, true)) &&
+              lenW(nextOutPre + ".projection") == (size_t)2 * C * C) {
+            const int np = trianglePlaneSize(n, C);
+            const auto mem = LEVERS.find("gt.tin8");
+            if (np % 16 == 0 && mem != LEVERS.end() && mem->second.decided && mem->second.taken &&
+                mem->second.reserved >= 2 * (size_t)np * np * C) {
+              const int was = COV_BLOCK;
+              if (was >= 0) COV_BLOCK = was + 1;
+              const auto* weight = tin90::tinE8Weight(tin90::packed4iFolded64<true>(
+                  Wh(nextOutPre + ".projection"), Wh(nextOutPre + ".gate"),
+                  W(nextOutPre + ".leftNormInputScale"), W(nextOutPre + ".leftNormInputOffset")));
+              COV_BLOCK = was;
+              if (weight) {
+                fl90::orbitPair.n = n;
+                fl90::orbitPair.requested = 11;
+              }
+            }
+          }
+          {
+            static const bool orbitHalfW2On = (!getenv("AF3_ORBIT_LAYOUT") || atoi(getenv("AF3_ORBIT_LAYOUT")) != 0) &&
+                (!getenv("AF3_ORBIT_HALFW2") || atoi(getenv("AF3_ORBIT_HALFW2")) != 0) &&
+                (!getenv("AF3_RC8_GT_NAT") || atoi(getenv("AF3_RC8_GT_NAT")) != 0) &&
+                !getenv("AF3_GT_TIN") && !getenv("AF3_GT_TIN_EDGE") &&
+                !getenv("AF3_RC8_GT_OPT") && !getenv("AF3_RC8_GT_PRIV") && !getenv("AF3_GOUT_TRANS_EDGE");
+            if (rc8CanK2 && orbitHalfW2On && !fl90::orbitPair.requested &&
+                (n % 4) == 0 && !gout90::gtTinAuto(n, tri90::smCount()) &&
+                (!fl90::SPARSE_PASS || (!fl90::SPARSE_SELECT_PASS && !fl90::SP_PROBE_PASS)) &&
+                !lfmath::allowToma() && !TOMA_MULT_LOG2 && !TOMA_MULT_SQRT &&
+                tri90::smCount() == 132 && !releaseBetween && !TIGHT_STACK &&
+                !shortPair((size_t)n * n, C) && !hasW(pre + ".pairAttention2.gatingQueryBias") &&
+                !hasW(pre + ".pairAttention2.outputProjectionBias")) {
+              fl90::orbitPair.n = n;
+              fl90::orbitPair.requested = 11;
+            }
+          }
+#endif
           gout90::ROWCOL.want = true;
           gout90::FUSE_GIN.want = false;
           if (rc8CanK2 && rc8CanColOnly && !rc8K2Only && fl90::Rc8Fork::enabled() &&
@@ -3213,21 +3261,7 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
       // AF3_GT_TIN: unset (<0) = auto (n >= 960 with non-edge wave overhead dW <= 1, plus non-edge n in 832..959 where tilesT == tilesE),
       // 0 = force off, 1 = force on.
       static const int gtTinEnv = getenv("AF3_GT_TIN") ? atoi(getenv("AF3_GT_TIN")) : -1;
-      auto gtTinAuto = [&](int L) -> bool {
-        if (gout90::gtTinEdgeOn(L)) return true;
-        if (L < 832) return false;
-        const int sms = tri90::smCount();
-        const int rem = L & 63;
-        const int tilesT = L * ((L + 63) / 64);
-        const int wT = (tilesT + 3 * sms - 1) / (3 * sms);
-        int tilesE = tilesT;
-        if (rem > 0 && rem <= 16) tilesE = L * (L / 64) + (L + 3) / 4;
-        else if (rem > 16 && rem <= 32) tilesE = L * (L / 64) + (L + 1) / 2;
-        else if (rem > 32 && rem <= 48 && gout90::gtE48Auto(L, sms)) tilesE = L * (L / 64) + 3 * ((L + 3) / 4);
-        const int wE = (tilesE + 3 * sms - 1) / (3 * sms);
-        return L >= 960 ? (wT - wE) <= 1 : (tilesT == tilesE);
-      };
-      const bool gtTinOn = gtTinEnv >= 0 ? gtTinEnv != 0 : gtTinAuto(n);
+      const bool gtTinOn = gtTinEnv >= 0 ? gtTinEnv != 0 : gout90::gtTinAuto(n, tri90::smCount());
       if (gtTinOn && (gout90::FUSE_GIN.done || (gout90::ROWCOL.have && fp8TriHopper())) &&
           tin8FuseEnvOk() && !nextOutPre.empty() && gout90::FUSE_TRANS.want && !tci8::convOnly() &&
           gout90::canFuseTin8(n) &&
@@ -3343,7 +3377,28 @@ void pairUpdates(float* pair, const float* mask, int n, int C, const std::string
         }
       }
     }
+    if (fl90::orbitPair.written) {
+      const auto& ft = gout90::FUSE_TIN8;
+      if (ft.want && !ft.done) {
+        if (!gout90::ROWCOL.have || ft.is16 || ft.L != n ||
+            !ft.win8 || !ft.a8 || !ft.b8 || !ft.i8A || !ft.i8B) {
+          fprintf(stderr, "ORBIT layout: lost preflighted Tin join at %d\n", n);
+          lfExit(1);
+        }
+      } else {
+        if (!gout90::ROWCOL.have || gout90::gtTinAuto(n, tri90::smCount())) {
+          fprintf(stderr, "ORBIT layout: lost preflighted HalfW2 join at %d\n", n);
+          lfExit(1);
+        }
+      }
+      fl90::orbitPair.column = true;
+    }
     gridAttention<T>(pair, mask, n, C, heads, D, pre + ".pairAttention2", true, swap, fork8); stage("grid.col");
+    if (fl90::orbitPair.written && !fl90::orbitPair.consumed) {
+      fprintf(stderr, "ORBIT layout: packed output missing its consumer at %d\n", n);
+      lfExit(1);
+    }
+    fl90::orbitPair = {};
     if (gout90::ROWCOL.have) { fprintf(stderr, "pairUpdates: the row attention's output was never applied (row + column form, n=%d)\n", n); lfExit(1); }
     if (tout90::FUSE_GIN_COL.done) { fprintf(stderr, "pairUpdates: toutGinBoth90 column outputs were never consumed (n=%d)\n", n); lfExit(1); }
     gout90::ROWCOL = {};
