@@ -5,6 +5,9 @@
 #include "layers.cuh"
 #include "../../af3/src/flash.cuh"
 #include "attn80.cuh"
+#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+#include "tokattn90.h"
+#endif
 
 namespace be2 {
 // ---------------------------------------------------------------- attentions
@@ -1159,7 +1162,12 @@ inline void condLayerHalf(const CondLayer& L, float* x, int R, int D, const floa
                           int perSample, float* tOut = nullptr,
                           const float* preH = nullptr, const float* preGate = nullptr, int preLdg = 0,
                           half* preAdaLn = nullptr,
+#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+                          const StepParamsDev* stepP = nullptr, size_t condStride = 0, size_t preGateStride = 0,
+                          const half* bias16 = nullptr, int bias16Stride = 0) {
+#else
                           const StepParamsDev* stepP = nullptr, size_t condStride = 0, size_t preGateStride = 0) {
+#endif
   const std::string a = L.att;
   half* hh = preAdaLn ? preAdaLn : scratch<half>("be2.cl.hh", (size_t)R * D);
   if (!preAdaLn) {
@@ -1186,6 +1194,15 @@ inline void condLayerHalf(const CondLayer& L, float* x, int R, int D, const floa
                                                                     Idev("atom_pad_mask"), hh, perSample, L.heads);
     }
   }
+#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+  else if (bias16 != nullptr) {
+    if (!be2_tok90::launchToken48(qkvg, lw(L, a + "proj_q_bias"), bias16, bias16Stride,
+                                  Idev("token_pad_mask"), hh, perSample, L.heads, R / perSample,
+                                  capturingNow(), STREAM)) {
+      lfFailJob("BioEmu2: Hopper dense90 token attention launch failed");
+    }
+  }
+#endif
 #if LF_BE2_ATTN_SM80
   else if (be2_attn80::acceptsDevice(ccOf()) && D == L.heads * 48 && perSample > 0 && (R % perSample) == 0 &&
            be2_attn80::launchToken48(qkvg, lw(L, a + "proj_q_bias"), bias, Idev("token_pad_mask"), hh,
@@ -1228,8 +1245,17 @@ inline void condLayer(const CondLayer& L, float* x, int R, int D, const float* c
                       int perSample, float* tOut = nullptr,
                       const float* preH = nullptr, const float* preGate = nullptr, int preLdg = 0,
                       half* preAdaLn = nullptr,
+#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+                      const StepParamsDev* stepP = nullptr, size_t condStride = 0, size_t preGateStride = 0,
+                      const half* bias16 = nullptr, int bias16Stride = 0) {
+#else
                       const StepParamsDev* stepP = nullptr, size_t condStride = 0, size_t preGateStride = 0) {
+#endif
+#if defined(LF_BE2_DENSE90) && LF_BE2_DENSE90
+  if (GEMM_HALF) { condLayerHalf(L, x, R, D, cond, map, bias, perSample, tOut, preH, preGate, preLdg, preAdaLn, stepP, condStride, preGateStride, bias16, bias16Stride); return; }
+#else
   if (GEMM_HALF) { condLayerHalf(L, x, R, D, cond, map, bias, perSample, tOut, preH, preGate, preLdg, preAdaLn, stepP, condStride, preGateStride); return; }
+#endif
   float* h = scratch<float>("be2.cl.h", (size_t)R * D);
   if (preH) adaLnGatedAdd<float>(x, preH, preGate, h, R, D, cond, cond + D, 6 * D, map, preLdg);
   else adaLn(x, h, R, D, cond, cond + D, 6 * D, 0, 1.f, map);
