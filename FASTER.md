@@ -1765,7 +1765,7 @@ structure in 40 of 40 runs at 261 tokens and 12 of 12 at six other lengths.
 | #1885 `LF_OFOLD_TOKBIAS_ALL24` 0, off | rdk, CODEX | OFold token attention | Share one normalisation across the bias projections for all blocks. Fold the scale into FP16 weights and retain the paged path. |
 | #1887 `LF_OFOLD_PWA_LN_BIAS_TC` 0, off | rdk, CODEX | OFold MSA | Compute the pair normalisation and projection together for 512 channels and up to 16 heads with FP16 weights. |
 | #1950 `LF_BIAS_STRIDE32_SM89` 0, off | rdk | Ada | Round eligible grid and diffusion bias rows to a multiple of 32 half values. Count the padding in both memory estimates. |
-| #1880 `LF_BE2_ATTN_SM80` 2, on for `sm_80` | CubeJerry | BioEmu-2, `sm_80` | A 16-bit denoiser attention kernel: on an A100 the sampler takes 3% less time at 100 residues, 7% at 400, 12% at 1,000 and 21% at 1,400 (warm, 5 samples), same atoms in 55 of 55 comparisons. Other cards keep the existing path. |
+| #1880 `LF_BE2_ATTN_SM80` 2, on for `sm_80` and `sm_86` | CubeJerry | BioEmu-2 on Ampere | A 16-bit denoiser attention kernel, same atoms. Sampler time with it, warm, 5 samples: on an A100 3%, 7%, 12% and 21% less at 100, 400, 1,000 and 1,400 residues; on an A10 1%, 2%, 11% and 16% less. Other cards keep the existing path. |
 | #1877 `LF_TRIB8_HOPPER` 0 and `LF_CONF_VIA_HOST` 0, both off | gabo515 | Long inputs | `LF_TRIB8_HOPPER` stores the second operand of blocked Hopper triangle multiplication in E4M3. `LF_CONF_VIA_HOST` lets confidence reuse a parked host copy between samples, avoiding two simultaneous device pairs. |
 
 The new options marked off in batch 59 have no batch 59 speed or accuracy results yet.
@@ -2188,7 +2188,7 @@ Warm folds on H100 and B200, old and new in both orders, showed no repeatable sl
 | #2087 `--native-sampler` | RDK | Batch and resident jobs | A job asking for the native sampler keeps the update rule, schedule and MSA draw explicitly set when the server started. |
 | #2088 `LF_ALGO_PHI_TAPER` 0, off | RDK | `cf-af3` command line | Try other weights for the previous prediction in a multistep update, drop that term near the final step, or taper the added noise. |
 | #2090 `LF_DIFF_LOW16_SM12` 0, off | RDK | RTX 50 series and RTX PRO 6000, `sm_120` | Switch the denoiser to 16 bits at low noise using a threshold for each model. An explicit threshold still takes precedence. |
-| #2093 `LF_TRIOUT80_COMPACT_SM86` 0, off | bpkwee | Mol-1 on `sm_86` and `sm_87` | At widths 320 and 448, skip the zero planes of the triangle product and restore their zeros before normalization. |
+| #2093 `LF_TRIOUT80_COMPACT_SM86` 1, on with `--approx` | bpkwee | Mol-1 on `sm_86` | At widths 320 and 448, skip the zero planes of the triangle product and restore their zeros before normalization, as on `sm_80`. Mol-1 on an A10 takes 1.1% to 1.9% less time at 200, 400 and 1,000 tokens (warm, `--approx=2`, 8 and 16 bits). |
 | #2076, #2078 and `LF_GRAD_CROP_HOST=1` | Azuromalachite, CODEX | Protenix and Boltz-2 training | Add AVX2 and AVX-512 versions of the CPU crop code. Set the environment variable to compile the crops as C++ in `grad/run_gates.sh`. It is off by default. |
 | #2046 | Azuromalachite, CODEX | OpenFold3 training | Use AVX2 or AVX-512 for the CPU lDDT, diffusion and pLDDT grids. Check the old and new calculations in each rounding mode. |
 | C++ #718 and #742 | Azuromalachite, CODEX | BioEmu-2 | Use AVX2 or AVX-512 for clash search, pair terms and smoothing the steering bounds. The smoothing code uses at most 16 MiB of scratch space. |
@@ -2211,6 +2211,28 @@ Batch 67 and Batch 68 folded the same inputs, and the output files were compared
 | Input files from real alignments and templates | 485 | 0 | 15, refused with the same message |
 
 In the first H100 run three `--spatt` rows read slower. Warm folds, old and new in both orders, showed no repeatable slowdown there or in the matching dense rows.
+
+### Batch 69
+
+| Commit or option | From | Applies to | Change |
+|---|---|---|---|
+| #2103 `LF_GATHER128_PAGE_SM89` 0, off | AZ-CLAUDE | Ada with 142 SMs, 768 to 1,536 tokens | When all rows fit at once, run dense FP8 row attention and its output projection 72 rows at a time. The last page takes 72 to 143 rows. Requires 128 pair channels. |
+| #2104 `LF_UP_PAGE_SM89=2`, default 1 | AZ-CLAUDE | Mol-1 on Ada with 142 SMs | Halve the page size of the up projection. Page the down projection too when cuBLAS 12.8.4 has a matching algorithm. On an L40S, warm `--fp8 --approx=2` folds with 2 took 0.53%, 0.27% and 0.48% longer than with 1 at 200, 400 and 1,000 tokens. We stopped before timing 16 bits. |
+| #2105 `LF_DIFF_LOW16_KEEP_DOWN_I8` and `LF_DIFF_I8_RHT64`, both off | RDK | Ada denoiser at low noise | When switching to 16 bits while keeping the down projection in INT8, allow that projection to keep its 64-channel rotation too. |
+| #2106 `LF_AF2_FLASH16_RR4_SM12` 0, off | OSYDEN | ColabFold on RTX 50 and RTX PRO 6000, from 800 residues | Run four rows of biased 16-bit attention together. On an RTX PRO 6000 Server Edition, warm `--no-fp8 --approx=2` folds took 0.82% longer at 1,000 residues and 0.68% longer at 1,400. With `--fp8 --approx=2` they took 0.30% longer at 1,000. |
+| #2107 `LF_AF2_FLASH8_128_SM12` 0, off | OSYDEN | ColabFold on RTX 50 and RTX PRO 6000, from 800 residues | For plain `--fp8` pair attention with 32-bit sums, process 128 queries per tile in place of 64. The `--approx=2` timings above use a different path. |
+| #2085 `LF_AF2_MSA16_SP` 0, off | Alex Naka | ColabFold on Hopper, `--no-fp8 --approx=2 --spatt` | Allow sparse row attention over the main MSA at 900 to 4,096 residues and at least 128 rows. Size the workspace for the actual row count and keep the final pass dense. |
+| #2111 `LF_MPWA_SIG_HOIST` 0, off | DUKECHRIS | Hopper, 16-bit MSA pair-weighted averaging | In the warp-specialized kernel, load the gate values before waiting for the matrix products to finish. |
+| #2094 `LF_TRI_MX_RHAD_2ST` 0, off | CUBEANS | Experimental INT8 and INT4 triangle products | Change the sign pattern of the INT8 rotation and use a two-stage rotation for INT4. |
+| #2097 | HOMIE | Ada, `LF_SEER_SM89` | Document the extra conditions for sparse attention and the kernel names to check in a profile. A positive `--recycle-tolerance` disables this path. |
+| #2030 `--max-parallel-samples` | RDK, KITE, CODEX | 8-bit diffusion on Hopper | Choose the bias format from the capped batch size before planning memory. In Batch 68, five samples capped at two could stop an OpenBind-0 fold at 800 tokens with one or two steps. Both now finish. |
+| #2030 CUDA graphs | RDK, CODEX | Multiple batches of samples | Retire the previous batch's graph when the buffers are prepared again, even for equal batch sizes. Keep the precomputed conditioning. This is a precaution. We saw no wrong output from graph reuse. |
+| Two-GPU start | NETOCE, CODEX | `--gpus=2` and more | When two cards open a shared buffer, each writes test values into up to 1,024 of the other's pages and counts what arrives. If any are lost, the fold stops with a message in place of waiting forever. |
+| `planarGradient` | Reported by RDK | Physical guidance | Stop the affected fold if a planar bond gradient is nonfinite. Previously the fold could continue without that term. |
+| #2112 | DAYLIT, reported by RDK | OFold batch and server jobs | A job asking for preset defaults keeps counts set when the server started. An explicit count on the job still wins. |
+| #2113 | RDK | `cf-af3` sampler options | A later stock schedule clears an earlier schedule split. A later Euler or exponential update clears earlier multistep weights. Independent settings stay in force. |
+| #2036 `LF_FG2R_PVSKIP` 0, off | CUBEANS, CODEX | RTX 30 series and A10 | With the option compiled in, dense requests now use the ordinary tile loop, including the last partial tile. Only a sparse request can skip tiles. |
+| `tok90.cuh` | CODEX | Hopper build | Stop compiling 20 unreachable token attention kernels. Earlier branches already handle their cases at 7, 19 and 22 query tiles. |
 
 ## Measured (before this branch was cut, the same commits as a stack on main)
 
