@@ -1769,7 +1769,11 @@ inline void streamRows16_D16_4x4(const Params& p, int sms) {
     trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p2.items, sms)), dim3(640), SMEM, p2);
   };
   if (d16Ef == 19 && p2.pvOvf) go(std::integral_constant<int, 19>{});
-  else if (d16Ef == 17 || d16Ef == 19) go(std::integral_constant<int, 17>{});
+  else if (d16Ef == 17 || d16Ef == 19) {
+    // Unreachable: both tu_run16 and the single-TU path always supply non-null pvOvf when p2.approx is true.
+    fprintf(stderr, "flash90: unreachable streamRows16_D16_4x4 approx without pvOvf (n=%d, ef=%d)\n", p2.n, d16Ef);
+    lfExit(1);
+  }
   else             go(std::integral_constant<int, 0>{});
 }
 template <int LAST>
@@ -1781,17 +1785,16 @@ inline void streamRows16_D16_4x2(const Params& p, int sms) {
   if (p2.approx && !PV_HACC_OFF && !PV_HACC_HOLD) { p2.pvOvf = pvOvfDev(); PV_HACC_USED = true; }
 #endif
   const bool allowD16Approx = p2.approx && (p2.n >= 577);
-  const int d16Ef = allowD16Approx ? (p2.pvOvf ? 19 : 17) : 0;
+  if (allowD16Approx) {
+    // Unreachable: D=16 dispatch routes qt >= 9 (n >= 513) to streamRows16_D16_4x4, so 4x2 only sees n <= 512.
+    fprintf(stderr, "flash90: unreachable streamRows16_D16_4x2 approx (n=%d)\n", p2.n);
+    lfExit(1);
+  }
   constexpr size_t SMEM = 198752;
-  auto go = [&](auto efTag) {
-    auto kernel = streamRows16_D16_4x2K<LAST, decltype(efTag)::value>;
-    static LF_TLS bool ready = false;
-    if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
-    trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p2.items, sms)), dim3(640), SMEM, p2);
-  };
-  if (d16Ef == 19 && p2.pvOvf) go(std::integral_constant<int, 19>{});
-  else if (d16Ef == 17 || d16Ef == 19) go(std::integral_constant<int, 17>{});
-  else                  go(std::integral_constant<int, 0>{});
+  auto kernel = streamRows16_D16_4x2K<LAST, 0>;
+  static LF_TLS bool ready = false;
+  if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM)); ready = true; }
+  trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p2.items, sms)), dim3(640), SMEM, p2);
 }
 // At ten query tiles, keep the 110-block grid and its original
 // K/V staging. Trim the last product to 32 or 48 live columns (H100A 86af215).
@@ -3175,7 +3178,6 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
     }
     if constexpr (D == 64 && R == 2 && NST == 3 && MB == 1) {
       static const bool rb = true;
-      static const bool group64 = true;
       static const bool m64 = true;
       const int qt1 = (n + BQ - 1) / BQ, rg2 = (int)((r + 1) / 2);
       if (!p.noGate && GATE_OUT.k8 && GATE_OUT.q8) {
@@ -3190,36 +3192,8 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           continue;
         }
         const bool useShort = shortTail(sms) && n >= 128 && (n - 1) % BK < 16;
-        // Share K8+V16 across 3 query tiles (qt=5,6,8,9,12,...) or 2 rows x 2 query tiles (qt=4,7,10,13,17,...) with ROW_HEADS=true.
-        if (sms >= 114 && group64 && qt1 >= 4) {
-          const bool use3Q = (qt1 % 3 == 0) || (qt1 == 5) || (qt1 == 8);
-          if (use3Q) {
-            p.items = ((qt1 + 2) / 3) * (int)r * heads;
-            using L3 = RBLay<3, 4, 64, true, true, true, false, true, 8, 3>;
-            static_assert(L3::BYTES <= 232448, "flash90 D=64 FP8 3Q smem");
-            auto launch = [&](auto shortKeys) {
-              constexpr bool tail = decltype(shortKeys)::value;
-              auto kernel = flash90K<3, 4, OT, 1, 64, true, true, true, false, false, true, tail, 8, true, 3>;
-              static LF_TLS bool ready = false;
-              if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L3::BYTES)); ready = true; }
-              kernel<<<(unsigned)std::min(p.items, sms), L3::THREADS, L3::BYTES, STREAM>>>(p);
-            };
-            if (useShort) launch(std::true_type{}); else launch(std::false_type{});
-          } else {
-            p.items = ((qt1 + 1) / 2) * rg2 * heads;
-            using L2 = RBLay<4, 3, 64, true, true, true, false, true, 8, 2>;
-            static_assert(L2::BYTES <= 232448, "flash90 D=64 FP8 2x2 smem");
-            auto launch = [&](auto shortKeys) {
-              constexpr bool tail = decltype(shortKeys)::value;
-              auto kernel = flash90K<4, 3, OT, 1, 64, true, true, true, false, false, true, tail, 8, true, 2>;
-              static LF_TLS bool ready = false;
-              if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L2::BYTES)); ready = true; }
-              kernel<<<(unsigned)std::min(p.items, sms), L2::THREADS, L2::BYTES, STREAM>>>(p);
-            };
-            if (useShort) launch(std::true_type{}); else launch(std::false_type{});
-          }
-          continue;
-        }
+        // Legacy group64 (3Q/2x2) removed: m64 is fixed true above and fl90::use requires rows >= 64 (per = 1<<20),
+        // so any hypothetical r < 4 falls cleanly through to L64R / L64S below.
         if (rb && n <= 512) {
           const int g1 = std::min(heads * rg2, sms / qt1);
           if (g1 >= heads && heads * rg2 >= g1) {
@@ -3356,38 +3330,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
           continue;
         }
       }
-      // D=64 FP16 (--no-fp8 Chai-1): four-warpgroup streaming 2Q x 2R + odd 1Q x 4R (AF3_FL_M64=0 for legacy 3Q/2R).
+      // D=64 FP16 (--no-fp8 Chai-1): four-warpgroup streaming 2Q x 2R + odd 1Q x 4R (legacy group64 removed; r < 4 falls through to flash90K<2,3>).
       if (sms >= 114 && m64 && qt1 >= 2 && (int)r >= 4) {
         launchMixedStream64<false, OT>(p, sms);
-        continue;
-      }
-      // D=64 FP16 (--no-fp8 Chai-1, H100A f074383): share K/V across 3 query tiles when qt >= 6 (else 2R) with ROW_HEADS=true.
-      if (sms >= 114 && group64 && n >= 193) {
-        const bool shortKeys = (n - 1) % BK < 16;
-        const bool triple = qt1 >= 6 && (qt1 % 3 != 1 || qt1 >= 12);
-        if (triple) {
-          p.items = ((qt1 + 2) / 3) * (int)r * heads;
-          using L3F = RBLay<3, 3, 64, false, true, false, false, false, 8, 3>;
-          static_assert(L3F::BYTES <= 232448, "flash90 D=64 FP16 3Q smem");
-          auto launch = [&](auto shortTailTag) {
-            constexpr bool tail = decltype(shortTailTag)::value;
-            auto kernel = flash90K<3, 3, OT, 1, 64, false, true, false, false, false, false, tail, 8, true, 3>;
-            static LF_TLS bool ready = false;
-            if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L3F::BYTES)); ready = true; }
-            kernel<<<(unsigned)std::min(p.items, sms), L3F::THREADS, L3F::BYTES, STREAM>>>(p);
-          };
-          if (shortKeys) launch(std::true_type{}); else launch(std::false_type{});
-        } else {
-          using L2F = RBLay<2, 3, 64, false, false, false, false, false, 8>;
-          auto launch = [&](auto shortTailTag) {
-            constexpr bool tail = decltype(shortTailTag)::value;
-            auto kernel = flash90K<2, 3, OT, 1, 64, false, false, false, false, false, false, tail, 8, true>;
-            static LF_TLS bool ready = false;
-            if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L2F::BYTES)); ready = true; }
-            kernel<<<(unsigned)std::min(p.items, sms), L2F::THREADS, L2F::BYTES, STREAM>>>(p);
-          };
-          if (shortKeys) launch(std::true_type{}); else launch(std::false_type{});
-        }
         continue;
       }
     }
@@ -3416,10 +3361,10 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
         continue;
       }
     }
-    if constexpr ((D == 32 || D == 64) && R * D == 128 && NST == 3 && MB == 1) {
-      // H100A 9f03227: pin up to 10 FP16 bias tiles for odd D=32 query counts and shorten
-      // 1-16 key tails via m64n16k16 on D=32 & D=64 FP16 grid attention.
-      constexpr bool resident = D == 32;
+    if constexpr (D == 32 && R * D == 128 && NST == 3 && MB == 1) {
+      // H100A 9f03227: pin up to 10 FP16 bias tiles for odd D=32 query counts.
+      // (D=64 with sms >= 114, r >= 64, n >= 193 is unconditionally caught by launchMixedStream64 above.)
+      constexpr bool resident = true;
       constexpr int capacity = 10;
       static const bool rb = true;
       const int qt = (n + BK - 1) / BK;
@@ -3501,40 +3446,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             else                 streamRows16_D16_4x2<BK>(p, sms);
             continue;
           }
-          const int pairs = heads * qt;
-          const int sets = pairs > 0 ? (sms / pairs) : 0;
-          const int spare = sms - sets * pairs;
-          const bool canLongRb = rb16 && d16Rb && qt <= 16 && sets >= 1 && rg4 >= sets && (spare > 0 || (rg4 % sets) == 0);
-          if (canLongRb) {
-            auto goLb = [&](auto lastTag) {
-              constexpr int LAST_ = decltype(lastTag)::value;
-              using Layout = RBLay<4, 4, 16, false, false, false, true, false, 16, 0, false, false, true, false, 2, LAST_>;
-              static_assert(Layout::BYTES <= 232448, "flash90 D=16 LONG_BIAS smem");
-              auto kernel = flash90K<4, 4, OT, 1, 16, false, false, false, true, true, false, LAST_ < BK, 16, false, 0, LAST_, false, false, true, false, false, true, 0>;
-              static LF_TLS bool ready = false;
-              if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES)); ready = true; }
-              trunkPdlLaunch<3>(kernel, dim3((unsigned)sms), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
-            };
-            if (last <= 16) goLb(std::integral_constant<int, 16>{});
-            else if (last <= 32) goLb(std::integral_constant<int, 32>{});
-            else if (last <= 48) goLb(std::integral_constant<int, 48>{});
-            else goLb(std::integral_constant<int, BK>{});
-            continue;
-          }
-          auto goSt = [&](auto lastTag) {
-            constexpr int LAST_ = decltype(lastTag)::value;
-            using Layout = RBLay<4, 4, 16, false, false, false, false, false, 8, 0, false, false, false, false, 2, LAST_>;
-            static_assert(Layout::BYTES <= 232448, "flash90 D=16 stream smem");
-            auto kernel = flash90K<4, 4, OT, 1, 16, false, false, false, false, false, false, LAST_ < BK, 8, false, 0, LAST_, false, false, false, false, false, true, 0>;
-            static LF_TLS bool ready = false;
-            if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Layout::BYTES)); ready = true; }
-            trunkPdlLaunch<3>(kernel, dim3((unsigned)std::min(p.items, sms)), dim3(Layout::THREADS), (size_t)Layout::BYTES, p);
-          };
-          if (last <= 16) goSt(std::integral_constant<int, 16>{});
-          else if (last <= 32) goSt(std::integral_constant<int, 32>{});
-          else if (last <= 48) goSt(std::integral_constant<int, 48>{});
-          else goSt(std::integral_constant<int, BK>{});
-          continue;
+          // Unreachable: d16_4x2 is fixed at 2 and enclosing guard has qt >= 7.
+          fprintf(stderr, "flash90: unreachable D=16 long fallback (n=%d, qt=%d)\n", n, qt);
+          lfExit(1);
         }
       }
       constexpr int capacity = 10;
@@ -4086,36 +4000,8 @@ void runGated8Impl(const half* qkvg, const half* bias, int stride, uint8_t* out,
         launchMixedStream64<true, uint8_t>(p, sms);
         continue;
       }
-      static const bool group64 = true;
-      if (sms >= 114 && group64 && qt1 >= 4) {
-        const bool use3Q = (qt1 % 3 == 0) || (qt1 == 5) || (qt1 == 8);
-        if (use3Q) {
-          p.items = ((qt1 + 2) / 3) * (int)r * heads;
-          using L3 = RBLay<3, 4, 64, true, true, true, false, true, 8, 3, false, false, false, false, 1>;
-          static_assert(L3::BYTES <= 232448, "flash90 D=64 FP8 3Q smem");
-          auto launch = [&](auto shortKeys) {
-            constexpr bool tail = decltype(shortKeys)::value;
-            auto kernel = flash90K<3, 4, uint8_t, 1, 64, true, true, true, false, false, true, tail, 8, true, 3>;
-            static LF_TLS bool ready = false;
-            if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L3::BYTES)); ready = true; }
-            kernel<<<(unsigned)std::min(p.items, sms), L3::THREADS, L3::BYTES, STREAM>>>(p);
-          };
-          if (useShort) launch(std::true_type{}); else launch(std::false_type{});
-        } else {
-          p.items = ((qt1 + 1) / 2) * rg2 * heads;
-          using L2 = RBLay<4, 3, 64, true, true, true, false, true, 8, 2, false, false, false, false, 1>;
-          static_assert(L2::BYTES <= 232448, "flash90 D=64 FP8 2x2 smem");
-          auto launch = [&](auto shortKeys) {
-            constexpr bool tail = decltype(shortKeys)::value;
-            auto kernel = flash90K<4, 3, uint8_t, 1, 64, true, true, true, false, false, true, tail, 8, true, 2>;
-            static LF_TLS bool ready = false;
-            if (!ready) { CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)L2::BYTES)); ready = true; }
-            kernel<<<(unsigned)std::min(p.items, sms), L2::THREADS, L2::BYTES, STREAM>>>(p);
-          };
-          if (useShort) launch(std::true_type{}); else launch(std::false_type{});
-        }
-        continue;
-      }
+      // Legacy group64 (3Q/2x2) removed: m64 is fixed true above and fl90::use requires rows >= 64 (per = 1<<20),
+      // so any hypothetical r < 4 falls cleanly through to L64R / L64S below.
       if (rb && n <= 512) {
         const int g1 = std::min(heads * rg2, sms / qt1);
         if (g1 >= heads && heads * rg2 >= g1) {
