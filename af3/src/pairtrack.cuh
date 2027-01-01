@@ -7366,8 +7366,6 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       }
     }
   }
-  if (mx8PairIn) {
-  } else
 #endif
 #if LF_WIDE_F8_SM12 && !LF_PAIR_FP16 && defined(LF_AF3_MAIN_TU)
   if constexpr (std::is_same_v<T, half>) {
@@ -7388,7 +7386,9 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
       }
     }
   }
-  if (f8w12Active) {
+#endif
+#if (LF_MXFP8_GRID_SM12 || (LF_WIDE_F8_SM12 && !LF_PAIR_FP16)) && defined(LF_AF3_MAIN_TU)
+  if (mx8PairIn || f8w12Active) {
   } else
 #endif
   if (gridWaFull) {

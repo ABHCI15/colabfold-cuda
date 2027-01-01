@@ -115,6 +115,10 @@ inline const PackedB* packedBias(const std::string& key, const half* Wb, int C, 
 
 inline bool eligibleStatic(const std::string& pre, const float* pair, int n, int C, int Wd, int heads, int D,
                            bool tr, bool hasOutBias, bool hasMask) {
+  // Single-process-per-device execution model: callers select one GPU per process
+  // via CUDA_VISIBLE_DEVICES (same convention as mx8grid12host.cuh). The kernel
+  // readiness probe itself (sDevReady[64] in f8wide12_sm12_tu.cu) is keyed by device
+  // index; the TLS packed-weight caches below follow the active process device.
   const int mask = runtimeMask();
   if (!mask) return false;
   const bool cOk = ((mask & 1) && C == 256 && heads == 8) || ((mask & 2) && C == 384 && heads == 12);
