@@ -720,18 +720,20 @@ __device__ __forceinline__ void dgFuseResF16Hacc(const uint32_t* acc, const P& p
     dgMarkOvf(dgExpCarry2(*reinterpret_cast<const uint32_t*>(&mx1)));
   }
 }
-// High-MLP FUSE_RES epilogue for FP8 3-WG 192/256-column ZeroY tiles (168-reg cap).
+// High-MLP FUSE_RES epilogue for FP8 ZeroY tiles (1/2/3-WG, BN=96/128/192/256).
 // Packs float acc -> packed f16x2 yH0+yH1 right after wgmma_wait<0>() (bit-identical), halving accumulator
-// registers before global act/gate RMW. On BN=256 (168-reg cap), defers act/gate loads until after packing
-// to guarantee 0 B stack spills (REG=155..156, STK=0).
+// registers before global act/gate RMW. On 3-WG BN=256 (168-reg cap), defers act/gate loads until after
+// packing to guarantee 0 B stack spills (REG=155..156, STK=0).
 template <int NW, int BN, bool WAIT = true, class P>
 __device__ __forceinline__ void dgFuseResFp8(const float* acc, const float* acc1, const P& p,
                                              int m0, int n0, int wg, int wiw, int lane) {
-  static_assert(NW == 3 && (BN == 128 || BN == 192 || BN == 256),
-                "dgFuseResFp8 supports 3-WG BN=128, 192 or 256");
-  constexpr int MLP = 2, NG = BN / 32, NC = NG / MLP;
+  static_assert((NW == 1 && BN == 96) ||
+                (NW == 2 && (BN == 96 || BN == 192 || BN == 256)) ||
+                (NW == 3 && (BN == 96 || BN == 128 || BN == 192 || BN == 256)),
+                "dgFuseResFp8 supports 1/2/3-WG BN=96/128/192/256");
+  constexpr int MLP = (BN == 96) ? 3 : 2, NG = BN / 32, NC = NG / MLP;
   static_assert(BN % (32 * MLP) == 0 && NC >= 1 && NC * MLP == NG, "dgFuseResFp8 NC");
-  constexpr bool PRELOAD = (BN == 192);
+  constexpr bool PRELOAD = (BN == 96 || BN == 192 || (NW == 2 && BN == 256));
   const int g = lane >> 2, tig = lane & 3;
   const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
   const float alpha = p.alpha;
@@ -884,12 +886,16 @@ __device__ __forceinline__ void dgFuseResFp8(const float* acc, const float* acc1
     }
   }
 }
-// (#1109 v2: FP16-accum fused residual epilogue; freed 64 acc regs unlock PRELOAD=true on BOTH BN=192 and BN=256!)
+// (#1109 v2: FP16-accum fused residual epilogue; freed acc regs unlock PRELOAD=true on BN=96/192/256!)
 template <int NW, int BN>
 __device__ __forceinline__ void dgFuseResFp8H(uint32_t* accH, const uint32_t* acc1H, const ZeroYP& p,
                                               int m0, int n0, int wg, int wiw, int lane) {
-  static_assert(NW == 3 && (BN == 192 || BN == 256), "dgFuseResFp8H supports 3-WG BN=192 or 256");
-  constexpr int MLP = 2, NG = BN / 32, NC = NG / MLP;
+  static_assert((NW == 1 && BN == 96) ||
+                (NW == 2 && (BN == 96 || BN == 192 || BN == 256)) ||
+                (NW == 3 && (BN == 96 || BN == 192 || BN == 256)),
+                "dgFuseResFp8H supports 1/2/3-WG BN=96/192/256");
+  constexpr int MLP = (BN == 96) ? 3 : 2, NG = BN / 32, NC = NG / MLP;
+  static_assert(BN % (32 * MLP) == 0 && NC >= 1 && NC * MLP == NG, "dgFuseResFp8H NC");
   const int g = lane >> 2, tig = lane & 3;
   const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
   const uint32_t alphaH2 = pack_h2(p.alpha, p.alpha);
@@ -5726,8 +5732,11 @@ fp8ZeroYTileK(const __grid_constant__ ZeroYP p) {
   const int g = lane >> 2, tig = lane & 3;
   const int r0 = m0 + wg * 64 + wiw * 16 + g, r1 = r0 + 8;
   if constexpr (FUSE_RES) {
-    static_assert(!FUSE_RES || (NW == 3 && (BN == 192 || BN == 256)),
-                  "fp8ZeroYTileK FUSE_RES requires 3-WG 192/256-column tile");
+    static_assert(!FUSE_RES ||
+                  (NW == 1 && BN == 96) ||
+                  (NW == 2 && (BN == 96 || BN == 192 || BN == 256)) ||
+                  (NW == 3 && (BN == 96 || BN == 192 || BN == 256)),
+                  "fp8ZeroYTileK FUSE_RES requires 1/2/3-WG 96/192/256-column tile");
     if constexpr (HACC8) dgFuseResFp8H<NW, BN>(accH, acc1H, p, m0, n0, wg, wiw, lane);
     else                 dgFuseResFp8<NW, BN>(acc, acc1, p, m0, n0, wg, wiw, lane);
     if constexpr (LATE) { PDL_WAIT(); }
@@ -9413,12 +9422,39 @@ inline bool launchOutDownXaFp8(const uint8_t* x8, const uint8_t* w8Perm32, int M
 
 template <int KFIX>
 inline bool runFp8ZyFuseRes(const uint8_t* x8, const uint8_t* w8Perm32, half* out, int M, float alpha, const FuseResP& fr) {
-  if (zy8N96(M) || M <= 1408 || use522Ct8(M)) return false;
-  const int sms = smCount();
-  if (((M + 191) / 192) * 8 <= sms) return false;
-  if (((M + 127) / 128) * 4 <= sms) return false;
-  if (((M + 127) / 128) * 3 <= sms) return false;
+  if (toma_short90::short132On() && M >= ZY_LO && M <= 528 && smCount() >= 132) return false;
+  if (fr.liveM <= 0 || fr.liveM > M || fr.period <= 0 || fr.liveM > 5 * fr.period) return false;
   static const int mask = getenv("AF3_FUSE_ZY_MASK8") ? (int)strtol(getenv("AF3_FUSE_ZY_MASK8"), nullptr, 0) : 0xA0;
+  // Opt-in short/mid-length bitmask extensions (default 0xA0 preserves C403 dispatch until WARP H100 ABBA):
+  //   0x01: 1x96  (L=200),  0x02: 2x96  (L=400),  0x04: 3x96  (L=600),
+  //   0x08: 2x192 (L=800),  0x10: 2x256 (L=1000), 0x20: 3x192 (L=1200, default ON), 0x80: outDownXa/3x256 (L=1400, default ON).
+  if (const int n96 = zy8N96(M)) {
+    if (n96 == 1) {
+      if (!(mask & 0x01)) return false;
+      launchFp8ZeroYTileFuseRes<1, 96, KFIX == 768 ? 7 : 6, KFIX>(x8, w8Perm32, out, M, 768, KFIX, alpha, fr);
+      return true;
+    }
+    if (!(mask & 0x02)) return false;
+    launchFp8ZeroYTileFuseRes<2, 96, 5, KFIX>(x8, w8Perm32, out, M, 768, KFIX, alpha, fr);
+    return true;
+  }
+  if (M <= 1408 || use522Ct8(M)) return false;
+  const int sms = smCount();
+  if (((M + 191) / 192) * 8 <= sms) {
+    if (!(mask & 0x04)) return false;
+    launchFp8ZeroYTileFuseRes<3, 96, 6, KFIX>(x8, w8Perm32, out, M, 768, KFIX, alpha, fr);
+    return true;
+  }
+  if (((M + 127) / 128) * 4 <= sms) {
+    if (!(mask & 0x08)) return false;
+    launchFp8ZeroYTileFuseRes<2, 192, 5, KFIX>(x8, w8Perm32, out, M, 768, KFIX, alpha, fr);
+    return true;
+  }
+  if (((M + 127) / 128) * 3 <= sms) {
+    if (!(mask & 0x10)) return false;
+    launchFp8ZeroYTileFuseRes<2, 256, 4, KFIX>(x8, w8Perm32, out, M, 768, KFIX, alpha, fr);
+    return true;
+  }
   static const int z8_4192 = getenv("AF3_ZY8_4X192") ? atoi(getenv("AF3_ZY8_4X192")) : -1;
   if (((M + 191) / 192) * 4 <= sms) {
     if (!(mask & 0x20)) return false;
