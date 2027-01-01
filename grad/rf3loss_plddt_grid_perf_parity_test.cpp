@@ -1,8 +1,10 @@
-// Standalone 0-ULP parity, 4-rounding-mode, boundary/NaN/Inf/tail-length, and warm-ABBA benchmark
+// Standalone & two-TU host-split 0-ULP parity, 4-rounding-mode, boundary/NaN/Inf/tail-length,
+// full-buffer (returned loss + gradient buffer, float & double/GRAD_F64), and warm-ABBA benchmark
 // suite for grad/rf3loss.h rf3::plddtLoss float32 spatial-grid SIMD dispatch (AVX-512F / AVX2 / scalar).
 //
 // Usage:
-//   ./test [--ref-digest <16-hex>] [--bench] [--bench-only] [--iters <N>] [--atoms <M>]
+//   ./test [--ref-digest <16-hex>] [--ref-f64-digest <16-hex>] [--force-simd <0|1|2>]
+//          [--bench] [--bench-only] [--iters <N>] [--atoms <M>]
 #include "rf3loss.h"
 
 #include <algorithm>
@@ -40,6 +42,46 @@ static void mixDouble(uint64_t& h, double v) noexcept {
 
 static void mixVec(uint64_t& h, const std::vector<double>& v) noexcept {
   for (double x : v) mixDouble(h, x);
+}
+
+static const char* buildModeName() noexcept {
+#if defined(LF_GRAD_RF3_PLDDT_HOST) && LF_GRAD_RF3_PLDDT_HOST
+  return "host-split";
+#else
+  return "header-only";
+#endif
+}
+
+static const char* precModeName() noexcept {
+#ifdef GRAD_F64
+  return "f64";
+#else
+  return "f32";
+#endif
+}
+
+static int activeGridMode() noexcept {
+#ifdef RF3_PLDDT_GRID_DISPATCH_QUERY
+  return rf3::detail::plddtGridActiveMode();
+#else
+  return 0;
+#endif
+}
+
+static int hwGridMode() noexcept {
+#ifdef RF3_PLDDT_GRID_DISPATCH_QUERY
+  return rf3::detail::plddtGridHwMode();
+#else
+  return 0;
+#endif
+}
+
+static const char* activeGridTierName() noexcept {
+#ifdef RF3_PLDDT_GRID_DISPATCH_QUERY
+  return rf3::detail::plddtGridDispatchName();
+#else
+  return "baseline";
+#endif
 }
 
 struct PlddtCase {
@@ -133,7 +175,6 @@ static PlddtCase makeBoundaryAndAdversarialCase(int extraAtoms) {
     C.L.start[(size_t)t] = t;
     C.L.rep[(size_t)t] = t;
     C.L.lddtRep[(size_t)t] = t;
-    // Place each token far apart by default (100 A along Y) so pairs we place are isolated.
     C.xt[(size_t)t * 3 + 1] = 100.0 * (double)t;
     C.x[(size_t)t * 3 + 1] = 100.0 * (double)t;
     for (int k = 0; k < 50; ++k) {
@@ -201,7 +242,6 @@ static PlddtCase makeBoundaryAndAdversarialCase(int extraAtoms) {
     C.x[(size_t)i * 3 + 1] = C.xt[(size_t)i * 3 + 1] + 0.9 * std::cos((double)k * 2.3);
     C.x[(size_t)i * 3 + 2] = C.xt[(size_t)i * 3 + 2] + 1.8 * std::sin((double)k * 0.9);
   }
-  // Inject a couple of non-finite truth coords in the dense cluster as well
   if (clStart + 2 < nTok) {
     C.xt[(size_t)(clStart + 1) * 3 + 0] = std::numeric_limits<double>::quiet_NaN();
     C.xt[(size_t)(clStart + 2) * 3 + 2] = std::numeric_limits<double>::infinity();
@@ -209,27 +249,48 @@ static PlddtCase makeBoundaryAndAdversarialCase(int extraAtoms) {
   return C;
 }
 
-static uint64_t runAllParityCases(bool includeLarge) {
+struct ParitySnapshot {
+  uint64_t digest = 0;       // Exact original digest over float + mixed cases (matches Batch 68 reference).
+  uint64_t f64Digest = 0;    // Full-buffer GRAD_F64 (double logits + full gradient buffer) digest across 4 rounding modes.
+  std::vector<uint64_t> lossBits;
+  std::vector<uint64_t> gradBits;
+};
+
+struct ParityCases {
+  PlddtCase cEmpty;
+  PlddtCase cSingleTok;
+  PlddtCase cSmall63;
+  PlddtCase cGrid64;
+  PlddtCase cMed512;
+  std::vector<PlddtCase> cTails;
+  PlddtCase cHuge2048;
+  PlddtCase cHuge4096;
+
+  explicit ParityCases(bool includeLarge) {
+    cEmpty.L.n = 0;
+    cEmpty.L.dense = 1;
+    cSingleTok = makeGlobularCase(101, 1, 12, 50);
+    cSmall63 = makeGlobularCase(102, 9, 7, 50);    // M=63 (< 64 -> !gridSafe)
+    cGrid64 = makeGlobularCase(103, 16, 4, 50);    // M=64 (gridSafe)
+    cMed512 = makeGlobularCase(104, 64, 8, 50);    // M=512
+    for (int tail = 0; tail < 16; ++tail) {
+      cTails.push_back(makeBoundaryAndAdversarialCase(tail));
+    }
+    if (includeLarge) {
+      cHuge2048 = makeGlobularCase(2048, 256, 8, 50);
+      cHuge4096 = makeGlobularCase(4096, 512, 8, 50);
+    }
+  }
+};
+
+static ParitySnapshot runAllParityCases(const ParityCases& P, bool includeLarge) {
+  ParitySnapshot S;
   uint64_t h = 14695981039346656037ULL;
+  uint64_t h64 = 14695981039346656037ULL;
   const int prevRound = std::fegetround();
   const int modes[4] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
 
-  // Prebuild reusable cases once so all rounding modes and SIMD overrides run on identical data.
-  PlddtCase cEmpty;
-  cEmpty.L.n = 0; cEmpty.L.dense = 1;
-
-  PlddtCase cSingleTok = makeGlobularCase(101, 1, 12, 50);
-  PlddtCase cSmall63 = makeGlobularCase(102, 9, 7, 50);    // M=63 (< 64 -> !gridSafe)
-  PlddtCase cGrid64 = makeGlobularCase(103, 16, 4, 50);    // M=64 (gridSafe)
-  PlddtCase cMed512 = makeGlobularCase(104, 64, 8, 50);    // M=512
-  std::vector<PlddtCase> cTails;
-  for (int tail = 0; tail < 16; ++tail) {
-    cTails.push_back(makeBoundaryAndAdversarialCase(tail));
-  }
-  PlddtCase cHuge2048 = includeLarge ? makeGlobularCase(2048, 256, 8, 50) : PlddtCase{};
-  PlddtCase cHuge4096 = includeLarge ? makeGlobularCase(4096, 512, 8, 50) : PlddtCase{};
-
-  auto evalOne = [&](const PlddtCase& C, int K, bool useDoubleLogits, bool withGrad) {
+  auto evalOne = [&](const PlddtCase& C, int K, bool useDoubleLogits, bool withGrad, uint64_t& hDst) {
     std::vector<double> g;
     double* gPtr = nullptr;
     if (withGrad) {
@@ -242,47 +303,108 @@ static uint64_t runAllParityCases(bool includeLarge) {
     } else {
       loss = rf3::plddtLoss(C.L, C.x, C.xt, C.gm, C.logitsF.data(), K, 1.25, gPtr);
     }
-    mixDouble(h, loss);
-    if (withGrad) mixVec(h, g);
+    mixDouble(hDst, loss);
+    S.lossBits.push_back(canonDoubleBits(loss));
+    if (withGrad) {
+      mixVec(hDst, g);
+      const size_t base = S.gradBits.size();
+      S.gradBits.resize(base + g.size());
+      for (size_t i = 0; i < g.size(); ++i) S.gradBits[base + i] = canonDoubleBits(g[i]);
+    }
   };
 
   for (int rm : modes) {
     if (std::fesetround(rm) != 0) continue;
-    evalOne(cEmpty, 50, false, false);
-    evalOne(cSingleTok, 50, false, true);
-    evalOne(cSmall63, 50, false, true);
-    evalOne(cGrid64, 50, false, true);
-    evalOne(cGrid64, 50, true, false);
-    evalOne(cMed512, 50, false, true);
-    evalOne(cMed512, 32, false, true);  // non-50 K path
-    for (const auto& ct : cTails) {
-      evalOne(ct, 50, false, true);
+    // Original core parity set (preserves exact Batch 68 DIGEST continuity).
+    evalOne(P.cEmpty, 50, false, false, h);
+    evalOne(P.cSingleTok, 50, false, true, h);
+    evalOne(P.cSmall63, 50, false, true, h);
+    evalOne(P.cGrid64, 50, false, true, h);
+    evalOne(P.cGrid64, 50, true, false, h);
+    evalOne(P.cMed512, 50, false, true, h);
+    evalOne(P.cMed512, 32, false, true, h);  // non-50 K path
+    for (const auto& ct : P.cTails) {
+      evalOne(ct, 50, false, true, h);
     }
     if (includeLarge) {
-      evalOne(cHuge2048, 50, false, true);
-      evalOne(cHuge4096, 50, false, false);
+      evalOne(P.cHuge2048, 50, false, true, h);
+      evalOne(P.cHuge4096, 50, false, false, h);
+    }
+
+    // Explicit full-buffer GRAD_F64 (double logits + full gradient output buffer) parity set.
+    evalOne(P.cSmall63, 50, true, true, h64);
+    evalOne(P.cGrid64, 50, true, true, h64);
+    evalOne(P.cMed512, 50, true, true, h64);
+    evalOne(P.cTails[0], 50, true, true, h64);
+    evalOne(P.cTails[15], 50, true, true, h64);
+    if (includeLarge) {
+      evalOne(P.cHuge2048, 50, true, true, h64);
     }
   }
   std::fesetround(prevRound);
-  return h;
+  S.digest = h;
+  S.f64Digest = h64;
+  return S;
 }
+
+#ifdef RF3_PLDDT_GRID_SIMD_DISPATCH
+static void compareSnapshots(const char* label, const ParitySnapshot& ref, const ParitySnapshot& got,
+                             size_t& lossDiffs, size_t& gradDiffs) {
+  if (ref.lossBits.size() != got.lossBits.size() || ref.gradBits.size() != got.gradBits.size()) {
+    std::fprintf(stderr, "SIZE MISMATCH (%s): losses %zu vs %zu, grads %zu vs %zu\n",
+                 label, ref.lossBits.size(), got.lossBits.size(), ref.gradBits.size(), got.gradBits.size());
+    ++lossDiffs;
+    ++gradDiffs;
+    return;
+  }
+  size_t ld = 0, gd = 0;
+  for (size_t i = 0; i < ref.lossBits.size(); ++i) {
+    if (ref.lossBits[i] != got.lossBits[i]) {
+      if (ld < 4) {
+        std::fprintf(stderr, "LOSS DIFF (%s) idx=%zu: %016llx != %016llx\n",
+                     label, i, (unsigned long long)ref.lossBits[i], (unsigned long long)got.lossBits[i]);
+      }
+      ++ld;
+    }
+  }
+  for (size_t i = 0; i < ref.gradBits.size(); ++i) {
+    if (ref.gradBits[i] != got.gradBits[i]) {
+      if (gd < 4) {
+        std::fprintf(stderr, "GRAD DIFF (%s) idx=%zu: %016llx != %016llx\n",
+                     label, i, (unsigned long long)ref.gradBits[i], (unsigned long long)got.gradBits[i]);
+      }
+      ++gd;
+    }
+  }
+  lossDiffs += ld;
+  gradDiffs += gd;
+}
+#endif
 
 static void runBench(int M, int iters) {
   const int dense = 8;
   const int nRes = M / dense;
   PlddtCase C = makeGlobularCase(7777 + (uint64_t)M, nRes, dense, 50);
   std::vector<double> g(C.logitsF.size(), 0.0);
-  volatile double sink = rf3::plddtLoss(C.L, C.x, C.xt, C.gm, C.logitsF.data(), 50, 1.0, g.data());
+  auto callOnce = [&]() -> double {
+#ifdef GRAD_F64
+    return rf3::plddtLoss(C.L, C.x, C.xt, C.gm, C.logitsD.data(), 50, 1.0, g.data());
+#else
+    return rf3::plddtLoss(C.L, C.x, C.xt, C.gm, C.logitsF.data(), 50, 1.0, g.data());
+#endif
+  };
+  volatile double sink = callOnce();
   std::vector<double> times;
   times.reserve((size_t)iters);
   for (int i = 0; i < iters; ++i) {
     const auto t0 = std::chrono::steady_clock::now();
-    sink = sink + rf3::plddtLoss(C.L, C.x, C.xt, C.gm, C.logitsF.data(), 50, 1.0, g.data());
+    sink = sink + callOnce();
     times.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   }
   std::sort(times.begin(), times.end());
-  std::printf("BENCH M=%d median=%.4f ms min=%.4f ms (iters=%d sink=%.6f)\n",
-              M, times[times.size() / 2], times[0], iters, (double)sink);
+  std::printf("BENCH M=%d tier=%s mode=%d hw=%d build=%s prec=%s median=%.4f ms min=%.4f ms (iters=%d sink=%.6f)\n",
+              M, activeGridTierName(), activeGridMode(), hwGridMode(), buildModeName(), precModeName(),
+              times[times.size() / 2], times[0], iters, (double)sink);
 }
 
 }  // namespace
@@ -294,52 +416,94 @@ int main(int argc, char** argv) {
   int benchIters = 9;
   int forceSimd = -1;
   std::string expectedDigest;
+  std::string expectedF64Digest;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--bench") == 0) doBench = true;
     else if (std::strcmp(argv[i], "--bench-only") == 0) { doBench = true; benchOnly = true; }
     else if (std::strcmp(argv[i], "--ref-digest") == 0 && i + 1 < argc) expectedDigest = argv[++i];
+    else if (std::strcmp(argv[i], "--ref-f64-digest") == 0 && i + 1 < argc) expectedF64Digest = argv[++i];
     else if (std::strcmp(argv[i], "--atoms") == 0 && i + 1 < argc) benchAtoms = std::atoi(argv[++i]);
     else if (std::strcmp(argv[i], "--iters") == 0 && i + 1 < argc) benchIters = std::atoi(argv[++i]);
     else if (std::strcmp(argv[i], "--force-simd") == 0 && i + 1 < argc) forceSimd = std::atoi(argv[++i]);
   }
 
 #ifdef RF3_PLDDT_GRID_SIMD_DISPATCH
-  if (forceSimd >= 0) rf3::detail::plddtGridSimdOverride() = forceSimd;
+  if (forceSimd >= 0) {
+    rf3::detail::plddtGridSimdOverride() = forceSimd;
+#ifdef RF3_PLDDT_GRID_DISPATCH_QUERY
+    const int active = activeGridMode();
+    const int hw = hwGridMode();
+    if (forceSimd > hw || (forceSimd > 0 && active != forceSimd)) {
+      std::fprintf(stderr, "UNSUPPORTED: requested --force-simd %d exceeds active mode=%d hw=%d tier=%s build=%s\n",
+                   forceSimd, active, hw, activeGridTierName(), buildModeName());
+      return 2;
+    }
+#endif
+  }
 #else
-  (void)forceSimd;
+  if (forceSimd > 0) {
+    std::fprintf(stderr, "UNSUPPORTED: requested --force-simd %d on baseline header without SIMD dispatch\n", forceSimd);
+    return 2;
+  }
 #endif
 
   if (!benchOnly) {
-    size_t diffs = 0;
-    const uint64_t digestAuto = runAllParityCases(/*includeLarge=*/true);
+    size_t lossDiffs = 0;
+    size_t gradDiffs = 0;
+    const ParityCases cases(/*includeLarge=*/true);
+    const int autoMode = activeGridMode();
+    const int hwMode = hwGridMode();
+    const char* autoTier = activeGridTierName();
+    const ParitySnapshot snapAuto = runAllParityCases(cases, /*includeLarge=*/true);
 
 #ifdef RF3_PLDDT_GRID_SIMD_DISPATCH
     if (forceSimd < 0) {
-      // Cross-check forced AVX2 and forced scalar against auto dispatch across all 4 rounding modes!
-      rf3::detail::plddtGridSimdOverride() = 1;
-      const uint64_t digestAvx2 = runAllParityCases(/*includeLarge=*/true);
-      if (digestAvx2 != digestAuto) {
-        std::fprintf(stderr, "DIFF auto vs forced-AVX2: %016llx != %016llx\n",
-                     (unsigned long long)digestAuto, (unsigned long long)digestAvx2);
-        ++diffs;
+      // Cross-check every lower supported tier element-by-element (both loss and full grad buffer) against auto.
+      if (hwMode >= 1 && autoMode != 1) {
+        rf3::detail::plddtGridSimdOverride() = 1;
+        const int m1 = activeGridMode();
+        const char* t1 = activeGridTierName();
+        const ParitySnapshot snapAvx2 = runAllParityCases(cases, /*includeLarge=*/true);
+        size_t ld = 0, gd = 0;
+        compareSnapshots("auto vs forced-AVX2", snapAuto, snapAvx2, ld, gd);
+        std::printf("TIER_CHECK tier=%s mode=%d hw=%d vs=%s LOSS_DIFFS=%zu GRAD_DIFFS=%zu DIGEST=%016llx F64_DIGEST=%016llx\n",
+                    t1, m1, hwMode, autoTier, ld, gd,
+                    (unsigned long long)snapAvx2.digest, (unsigned long long)snapAvx2.f64Digest);
+        lossDiffs += ld;
+        gradDiffs += gd;
       }
-      rf3::detail::plddtGridSimdOverride() = 0;
-      const uint64_t digestScalar = runAllParityCases(/*includeLarge=*/true);
-      if (digestScalar != digestAuto) {
-        std::fprintf(stderr, "DIFF auto vs forced-scalar: %016llx != %016llx\n",
-                     (unsigned long long)digestAuto, (unsigned long long)digestScalar);
-        ++diffs;
+      if (autoMode != 0) {
+        rf3::detail::plddtGridSimdOverride() = 0;
+        const int m0 = activeGridMode();
+        const char* t0 = activeGridTierName();
+        const ParitySnapshot snapScalar = runAllParityCases(cases, /*includeLarge=*/true);
+        size_t ld = 0, gd = 0;
+        compareSnapshots("auto vs forced-scalar", snapAuto, snapScalar, ld, gd);
+        std::printf("TIER_CHECK tier=%s mode=%d hw=%d vs=%s LOSS_DIFFS=%zu GRAD_DIFFS=%zu DIGEST=%016llx F64_DIGEST=%016llx\n",
+                    t0, m0, hwMode, autoTier, ld, gd,
+                    (unsigned long long)snapScalar.digest, (unsigned long long)snapScalar.f64Digest);
+        lossDiffs += ld;
+        gradDiffs += gd;
       }
       rf3::detail::plddtGridSimdOverride() = -1;
     }
 #endif
 
+    const size_t totalDiffs = lossDiffs + gradDiffs;
     char hexBuf[32];
-    std::snprintf(hexBuf, sizeof(hexBuf), "%016llx", (unsigned long long)digestAuto);
-    std::printf("DIFFS=%zu DIGEST=%s\n", diffs, hexBuf);
-    if (diffs != 0) return 1;
+    char hexF64Buf[32];
+    std::snprintf(hexBuf, sizeof(hexBuf), "%016llx", (unsigned long long)snapAuto.digest);
+    std::snprintf(hexF64Buf, sizeof(hexF64Buf), "%016llx", (unsigned long long)snapAuto.f64Digest);
+    std::printf("DIFFS=%zu LOSS_DIFFS=%zu GRAD_DIFFS=%zu LOSS_COUNT=%zu GRAD_ELEMS=%zu TIER=%s MODE=%d HW=%d BUILD=%s PREC=%s DIGEST=%s F64_DIGEST=%s\n",
+                totalDiffs, lossDiffs, gradDiffs, snapAuto.lossBits.size(), snapAuto.gradBits.size(),
+                autoTier, autoMode, hwMode, buildModeName(), precModeName(), hexBuf, hexF64Buf);
+    if (totalDiffs != 0) return 1;
     if (!expectedDigest.empty() && expectedDigest != hexBuf) {
       std::fprintf(stderr, "REF DIGEST MISMATCH: got=%s expected=%s\n", hexBuf, expectedDigest.c_str());
+      return 1;
+    }
+    if (!expectedF64Digest.empty() && expectedF64Digest != hexF64Buf) {
+      std::fprintf(stderr, "REF F64 DIGEST MISMATCH: got=%s expected=%s\n", hexF64Buf, expectedF64Digest.c_str());
       return 1;
     }
   }

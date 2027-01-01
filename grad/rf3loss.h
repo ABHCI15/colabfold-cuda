@@ -40,6 +40,17 @@
 #define RF3_X86_RUNTIME_AVX512 0
 #endif
 #define RF3_PLDDT_GRID_SIMD_DISPATCH 1
+#define RF3_PLDDT_GRID_DISPATCH_QUERY 1
+#if defined(LF_GRAD_RF3_PLDDT_HOST) && LF_GRAD_RF3_PLDDT_HOST && !defined(LF_GRAD_RF3_PLDDT_HOST_IMPL)
+#define RF3_PLDDT_HOST_DECL_ONLY 1
+#else
+#define RF3_PLDDT_HOST_DECL_ONLY 0
+#endif
+#if defined(LF_GRAD_RF3_PLDDT_HOST_IMPL) && LF_GRAD_RF3_PLDDT_HOST_IMPL
+#define RF3_PLDDT_API
+#else
+#define RF3_PLDDT_API inline
+#endif
 #include "of3loss.h"
 
 namespace rf3 {
@@ -535,6 +546,14 @@ static inline double fillExpAvx2Fma(const R* __restrict__ lg, int K_arg, double*
 }
 #endif
 
+#if RF3_PLDDT_HOST_DECL_ONLY
+// With a host object (grad/rf3loss_host.cpp), only that translation unit compiles the
+// per-function SIMD targets and runtime dispatch; callers see declarations only.
+int& plddtGridSimdOverride() noexcept;
+int plddtGridHwMode() noexcept;
+int plddtGridActiveMode() noexcept;
+const char* plddtGridDispatchName() noexcept;
+#else
 static inline float distSq3F(float ex, float ey, float ez) noexcept {
   return ex * ex + ey * ey + ez * ez;
 }
@@ -586,7 +605,7 @@ static inline int distSq3FFmaMode() noexcept {
 }
 
 // Optional test override for plddtLoss spatial-grid SIMD dispatch: -1 = auto, 0 = scalar, 1 = AVX2, 2 = AVX-512F.
-inline int& plddtGridSimdOverride() noexcept {
+RF3_PLDDT_API int& plddtGridSimdOverride() noexcept {
   static int ov = -1;
   return ov;
 }
@@ -596,13 +615,23 @@ static inline int hwSimdPlddtGridMode() noexcept {
 #if defined(__AVX512F__)
   return 2;
 #elif RF3_X86_RUNTIME_AVX512
-  static const int mode = (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("popcnt")) ? 2 :
-                          __builtin_cpu_supports("avx2") ? 1 : 0;
+  static const int mode = [] {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return (__builtin_cpu_supports("avx512f") && __builtin_cpu_supports("popcnt")) ? 2 :
+           __builtin_cpu_supports("avx2") ? 1 : 0;
+  }();
   return mode;
 #elif defined(__AVX2__)
   return 1;
 #elif RF3_X86_RUNTIME_AVX2
-  static const int mode = __builtin_cpu_supports("avx2") ? 1 : 0;
+  static const int mode = [] {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("avx2") ? 1 : 0;
+  }();
   return mode;
 #else
   return 0;
@@ -617,7 +646,12 @@ static inline bool hwSimdHasFma() noexcept {
 #if defined(__FMA__) || defined(__AVX512F__)
   return true;
 #elif RF3_X86_RUNTIME_AVX2
-  static const bool has = __builtin_cpu_supports("fma");
+  static const bool has = [] {
+#if defined(__GNUC__) && !defined(__clang__)
+    __builtin_cpu_init();
+#endif
+    return __builtin_cpu_supports("fma") != 0;
+  }();
   return has;
 #else
   return false;
@@ -625,6 +659,25 @@ static inline bool hwSimdHasFma() noexcept {
 #else
   return false;
 #endif
+}
+
+RF3_PLDDT_API int plddtGridHwMode() noexcept {
+  return hwSimdPlddtGridMode();
+}
+
+RF3_PLDDT_API int plddtGridActiveMode() noexcept {
+  const int hw = hwSimdPlddtGridMode();
+  const int ov = plddtGridSimdOverride();
+  int m = (ov >= 0) ? std::min(ov, hw) : hw;
+  if (m == 1 && distSq3FFmaMode() != 0 && !hwSimdHasFma()) m = 0;
+  return m;
+}
+
+RF3_PLDDT_API const char* plddtGridDispatchName() noexcept {
+  const int m = plddtGridActiveMode();
+  if (m == 2) return "AVX-512F";
+  if (m == 1) return (distSq3FFmaMode() != 0 && hwSimdHasFma()) ? "AVX2+FMA" : "AVX2";
+  return "scalar";
 }
 
 struct PlddtVox {
@@ -1149,6 +1202,7 @@ static inline void dispatchPlddtGridWorker(
   (void)fmaMode;
   plddtGridWorkerScalar(buckets, tasks, ti0, ti1, pTx, pTy, pTz, pPx, pPy, pPz, pTok, q4W, cntW);
 }
+#endif  // !RF3_PLDDT_HOST_DECL_ONLY
 
 static inline int hwSimdExpMode() noexcept {
 #if RF3_ZIV_EXP_OK && !defined(__CUDACC__)
@@ -1919,8 +1973,14 @@ inline Frames frames(const of3::Layout& L, const int* names, const std::vector<s
 
 // pLDDT: logits [atoms * 50] (by headRow); per atom l, its lDDT over the resolved atoms m of other tokens within 15 A
 // in the truth (every type: no 30 A case), thresholds 0.5 / 1 / 2 / 4 as hard steps; over the resolved atoms
-template <class R> inline double plddtLoss(const of3::Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
-                                           const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
+#if RF3_PLDDT_HOST_DECL_ONLY
+// Single host-C++ definitions for float and double live in grad/rf3loss_host.cpp.
+template <class R>
+double plddtLoss(const of3::Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
+                 const std::vector<double>& gm, const R* logits, int K, double scale, double* g);
+#else
+template <class R> RF3_PLDDT_API double plddtLoss(const of3::Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
+                                                  const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
   if (K <= 0) return 0.0;
   const size_t A = std::min({L.atoms(), L.exists.size(), gm.size(), x.size() / 3, xt.size() / 3});
   std::vector<size_t> live;
@@ -2074,19 +2134,23 @@ template <class R> inline double plddtLoss(const of3::Layout& L, const std::vect
     }
   }
 
+  const int gridSimd = detail::plddtGridActiveMode();
   std::vector<int> q4Atom(M, 0), cntAtom(M, 0);
   if (!tasks.empty()) {
-    const int hwSimd = detail::hwSimdPlddtGridMode();
-    const int ov = detail::plddtGridSimdOverride();
-    const int gridSimd = (ov >= 0) ? std::min(ov, hwSimd) : hwSimd;
     const int fmaMode = detail::distSq3FFmaMode();
 
     uint64_t totalCost = 0;
     for (const auto& t : tasks) totalCost += t.cost;
     const size_t hw = (size_t)std::max(1u, std::thread::hardware_concurrency());
-    const uint64_t costPerThread = (gridSimd == 2) ? 1500000ull : (gridSimd == 1 ? 800000ull : 200000ull);
-    const size_t wantW = (totalCost < costPerThread) ? 1u : (size_t)((totalCost + costPerThread - 1u) / costPerThread);
-    const int W = (int)std::min<size_t>(of3::LOSS_THREADS, std::min(hw, std::min(tasks.size(), wantW)));
+    int W = 1;
+    if (gridSimd == 0) {
+      // Preserve the baseline scalar worker-count rule when running scalar (including single-file nvcc builds).
+      W = totalCost < 20000ull ? 1 : (int)std::min<size_t>(of3::LOSS_THREADS, std::min(hw, tasks.size()));
+    } else {
+      const uint64_t costPerThread = (gridSimd == 2) ? 1500000ull : 800000ull;
+      const size_t wantW = (totalCost < costPerThread) ? 1u : (size_t)((totalCost + costPerThread - 1u) / costPerThread);
+      W = (int)std::min<size_t>(of3::LOSS_THREADS, std::min(hw, std::min(tasks.size(), wantW)));
+    }
     std::vector<int> q4All((size_t)W * padFin, 0);
     std::vector<int> cntAll((size_t)W * padFin, 0);
 
@@ -2153,7 +2217,8 @@ template <class R> inline double plddtLoss(const of3::Layout& L, const std::vect
     }
     return part;
   };
-  if (M < 16384) {
+  // Preserve the baseline M < 1024 serial-tail cutoff on the scalar path; SIMD paths amortize wider chunks.
+  if (M < (gridSimd == 0 ? size_t(1024) : size_t(16384))) {
     // Preserve exact rowsInParallel(M, ...) chunk reduction order on 1 thread to avoid a second thread spawn.
     const int T = (int)std::min<size_t>(of3::LOSS_THREADS, std::max<size_t>(M, 1));
     double sum = 0;
@@ -2162,6 +2227,7 @@ template <class R> inline double plddtLoss(const of3::Layout& L, const std::vect
   }
   return of3::rowsInParallel(M, evalChunk) / den;
 }
+#endif  // RF3_PLDDT_HOST_DECL_ONLY
 
 // experimentally resolved: logits [atoms * 2] over every real atom
 template <class R> inline double resolvedLoss(const of3::Layout& L, const std::vector<double>& gm, const R* logits, double scale, double* g) {
@@ -2428,3 +2494,6 @@ template <class R> inline double paeLoss(const Frames& F, int n, const std::vect
 }
 
 }  // namespace rf3
+
+#undef RF3_PLDDT_HOST_DECL_ONLY
+#undef RF3_PLDDT_API
