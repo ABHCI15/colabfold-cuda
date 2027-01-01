@@ -4800,6 +4800,9 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) lnNormHeadsK(const float* __
     )
 #if LF_OWN2(4, 1)
 {
+  // lnNormHeads tries four warps first. lnNormHeadsSmem<512>(4) is 80 KiB,
+  // within the 99 KiB or larger opt-in block limit from sm_80 on. T4 needs the fallback.
+  if constexpr (WARPS == 2 && C <= 512 && LF_NEVER_PRE_AMPERE) LF_TRAP
   constexpr int N = 16, R = 16 * WARPS, KS = C / 16, K = C / 32;
   extern __shared__ __align__(16) unsigned char smem[];
   half* Xs = (half*)smem; half* Ws = Xs + R * C;
