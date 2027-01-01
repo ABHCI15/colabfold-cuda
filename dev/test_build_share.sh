@@ -241,6 +241,14 @@ targets() {
   test_archs="120a"
   run "$r" af2
   want "af2 sm120a keeps sm12+shared" "$(grep -Ec ' (af2_msa8_12|af2fp8gemm12|af2msatr12|af2opm12|af2pairtr12|af2_msa_ada|af2_opm_ada|af2flash8_12|af2grid12)_tu$' "$r/bin/calls")" 9
+  want "af2 default skips BFW" "$(grep -c ' flash8_ada_tu$' "$r/bin/calls")" 0
+  run "$r" --define=LF_AF2_FLASH8H_BFW_SM12=1 af2
+  want "af2 opt-in BFW" "$(grep -c ' flash8_ada_tu$' "$r/bin/calls")" 1
+  run "$r" --define=LF_AF2_FLASH8H_BFW_SM12=1 af2
+  want "af2 BFW ready" "$(grep -c ' flash8_ada_tu$' "$r/bin/calls")" 0
+  echo '// edited' >> "$r/af3/src/flash8_ada_tu.cu"
+  run "$r" --define=LF_AF2_FLASH8H_BFW_SM12=1 af2
+  want "af2 rebuilds after BFW edit" "$(grep -c ' flash8_ada_tu$' "$r/bin/calls")" 1
   test_archs="130"
   run "$r" af2
   want "af2 sm130 keeps >=120" "$(grep -Ec ' (af2_msa8_12|af2fp8gemm12|af2msatr12|af2opm12|af2pairtr12|af2_msa_ada|af2_opm_ada|af2flash8_12|af2grid12)_tu$' "$r/bin/calls")" 9

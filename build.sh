@@ -962,6 +962,9 @@ for port in "${ports[@]}"; do
     # The grid and triangle dispatchers reference explicit instantiations in the two hot units.
     # Keep the sources hashed for the ready check and the sources linked into cf-af2 in sync.
     af2_hopper=("$here"/af3/src/flash90*.cu "$here"/af3/src/opmfused90_tu.cu "$here"/af3/src/tout90{,_hot}_tu.cu "$here"/af3/src/gout90*_tu.cu)
+    case " ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in
+      *"-DLF_AF2_FLASH8H_BFW_SM12=1 "*|*"-DLF_AF2_FLASH8H_BFW_SM12 "*) af2_hopper+=("$here/af3/src/flash8_ada_tu.cu") ;;
+    esac
     extra=("${af2_hopper[@]}" "$here"/omm/relax/*.h "$here"/omm/relax/*.cuh "$here"/omm/relax/relax_lib.cu "$here"/cpp/relax/*.h "$here"/cpp/relax/*.inc "$here"/cpp/relax/lbfgs/*)
   fi
   # Standalone cf-af2 prunes Hopper forms AF2 cannot reach (LF_AF2_ONLY=1); joint af3+af2 builds
@@ -1078,11 +1081,6 @@ for port in "${ports[@]}"; do
   # (af2 links omm's relax - AlphaFold2's amber relax, cf-af2 --relax - as a unit of its own: the CUDA backend in
   # omm/relax, the shared code in cpp/relax, both on its include path)
   [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu" "${af2_hopper[@]}")
-  if [ "$port" = af2 ]; then
-    case " ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in
-      *"-DLF_AF2_FLASH8H_BFW_SM12=1 "*|*"-DLF_AF2_FLASH8H_BFW_SM12 "*) others+=("$here/af3/src/flash8_ada_tu.cu") ;;
-    esac
-  fi
   # Overlap source-tree preparation (host_cut, device_cut, optin_units) before launching compiles.
   port_kcut=""; kcut_pid=""; dcut_pid=""; optin_pid=""; optin_out="$job_dir/dormant.$port"
   if [ -n "$use_cut" ]; then
