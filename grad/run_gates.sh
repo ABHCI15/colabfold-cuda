@@ -9,6 +9,9 @@
 #     --define=NAME[=VAL]  extra -D macro passed to nvcc (repeatable)
 set -u
 SM=80; J=16; DEFS=(); perf_parity=0
+# With --define=LF_GRAD_*_HOST=1 only drivers that call that host code
+# get its declarations and its C++ file. Keep both in one nvcc invocation.
+declare -A grad_host=()
 for a in "$@"; do
   case "$a" in
     --sm=[0-9]*) SM="${a#--sm=}" ;;
@@ -19,7 +22,19 @@ for a in "$@"; do
       case "$d" in
         ''|*[!A-Za-z0-9_=.-]*) echo "invalid --define= value: $d" >&2; exit 1 ;;
       esac
-      DEFS+=("-D$d") ;;
+      case "${d%%=*}" in
+        LF_GRAD_PX_PERM_HOST|LF_GRAD_RF3_PLDDT_HOST|\
+        LF_GRAD_B2_DIFF_HOST|LF_GRAD_AF2_LOSS_HOST|\
+        LF_GRAD_PX_LOSS_HOST|LF_GRAD_B2_SYM_HOST|\
+        LF_GRAD_B2_CONTACT_HOST)
+          v=1
+          if [[ $d == *=* ]]; then v=${d#*=}; fi
+          case "$v" in
+            0|1) grad_host[${d%%=*}]=$v ;;
+            *) echo "expected 0 or 1 for $d" >&2; exit 1 ;;
+          esac ;;
+        *) DEFS+=("-D$d") ;;
+      esac ;;
     *) echo "unknown argument $a (--sm=<compute capability>, --jobs=<n>, --perf-parity, --define=NAME[=VAL])" >&2; exit 1 ;;
   esac
 done
@@ -40,14 +55,40 @@ build_logs=()
 wait_for_build_slot() {
   while [ "$(jobs -rp | wc -l)" -ge "$J" ]; do wait -n; done
 }
+# Append to the current build's objects. Never pass a declaration-only
+# macro to a driver without the matching definition.
+add_grad_host() {
+  local key=LF_GRAD_${1}_HOST
+  if [[ ${grad_host[$key]:-0} == 1 ]]; then
+    objects+=("-D$key=1" "grad/${2}_host.cpp")
+  fi
+}
 build() {
   local out=$1; shift
+  local objects=()
+  # A driver can call more than one of these routines. Continue matching.
+  case "${out#grad/}" in
+    train-protenix|train-protenix-f64|train-mol1|test-protenixperm)
+      add_grad_host PX_PERM protenixperm ;;&
+    train-rf3|train-rf3-f64|test-of3loss)
+      add_grad_host RF3_PLDDT rf3loss ;;&
+    train-boltz2|train-boltz2-f64|test-boltz2loss)
+      add_grad_host B2_DIFF boltz2loss ;;&
+    test-af2loss)
+      add_grad_host AF2_LOSS af2loss ;;&
+    train-protenix|train-protenix-f64|train-mol1|test-of3loss)
+      add_grad_host PX_LOSS pxloss ;;&
+    train-boltz2|train-boltz2-f64|test-boltz2sym)
+      add_grad_host B2_SYM boltz2sym ;;&
+    train-boltz2|train-boltz2-f64|test-boltz2contact|test-boltz2contact-f64)
+      add_grad_host B2_CONTACT boltz2contact ;;
+  esac
   local log="$BL/${out##*/}.log"
   build_logs+=("$log")
   wait_for_build_slot
   rm -f "$out"   # (a failed build must not leave a stale binary for the runs)
   # wait -n may reap this job before built(). Only a successful compiler writes the marker.
-  ( "${NV[@]}" "$@" -o "$out" -lcublas -lcublasLt -ldl -lcurand > "$log" 2>&1 && : > "$log.ok" ) &
+  ( "${NV[@]}" "$@" ${objects[@]+"${objects[@]}"} -o "$out" -lcublas -lcublasLt -ldl -lcurand > "$log" 2>&1 && : > "$log.ok" ) &
 }
 built() {   # every build finished, its errors printed
   wait
