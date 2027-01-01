@@ -259,7 +259,7 @@ static inline bool cpuHasAvx512() noexcept {
 
 #if B2_HAVE_ZIV_EXP
 __attribute__((target("avx512f,avx512dq,avx512vl,fma")))
-static inline uint32_t exp8Avx512Ziv(__m512d vx, double* __restrict__ ys, const ExpTab128& tab) noexcept {
+static inline __m512d exp8Avx512ZivVec(__m512d vx, const ExpTab128& tab, uint32_t& badOut) noexcept {
   const __m512d vAbs = _mm512_abs_pd(vx);
   const __mmask8 inMask = _mm512_cmp_pd_mask(vAbs, _mm512_set1_pd(707.0), _CMP_LE_OQ);
   const __m512d cx = _mm512_maskz_mov_pd(inMask, vx);
@@ -287,17 +287,24 @@ static inline uint32_t exp8Avx512Ziv(__m512d vx, double* __restrict__ ys, const 
   const __m512d vs = _mm512_add_pd(vThi, vylo);
   const __m512d verr = _mm512_abs_pd(_mm512_add_pd(_mm512_sub_pd(vThi, vs), vylo));
   const __m512d vres = _mm512_castsi512_pd(_mm512_add_epi64(_mm512_castpd_si512(vs), vq));
-  _mm512_storeu_pd(ys, vres);
 
   const __mmask8 jNz = _mm512_cmpneq_epi64_mask(vj, _mm512_setzero_si512());
   const __mmask8 okTiny = (__mmask8)~(tinyR & jNz);
   const __mmask8 okS = _mm512_cmp_pd_mask(vs, _mm512_set1_pd(1.0), _CMP_GE_OQ);
   const __mmask8 okE = _mm512_cmp_pd_mask(verr, _mm512_set1_pd(kExpZivThresh), _CMP_LT_OQ);
-  return (uint32_t)((uint8_t)~(inMask & okTiny & okS & okE));
+  badOut = (uint32_t)((uint8_t)~(inMask & okTiny & okS & okE));
+  return vres;
+}
+
+__attribute__((target("avx512f,avx512dq,avx512vl,fma")))
+static inline uint32_t exp8Avx512Ziv(__m512d vx, double* __restrict__ ys, const ExpTab128& tab) noexcept {
+  uint32_t bad = 0;
+  _mm512_storeu_pd(ys, exp8Avx512ZivVec(vx, tab, bad));
+  return bad;
 }
 
 __attribute__((target("avx2,fma")))
-static inline uint32_t exp4Avx2Ziv(__m256d vx, double* __restrict__ ys, const ExpTab128& tab) noexcept {
+static inline __m256d exp4Avx2ZivVec(__m256d vx, const ExpTab128& tab, uint32_t& badOut) noexcept {
   const __m256d vAbsMask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fffffffffffffffll));
   const __m256d vAbs = _mm256_and_pd(vx, vAbsMask);
   const __m256d vIn = _mm256_cmp_pd(vAbs, _mm256_set1_pd(707.0), _CMP_LE_OQ);
@@ -330,14 +337,21 @@ static inline uint32_t exp4Avx2Ziv(__m256d vx, double* __restrict__ ys, const Ex
   const __m256d vs = _mm256_add_pd(vThi, vylo);
   const __m256d verr = _mm256_and_pd(_mm256_add_pd(_mm256_sub_pd(vThi, vs), vylo), vAbsMask);
   const __m256d vres = _mm256_castsi256_pd(_mm256_add_epi64(_mm256_castpd_si256(vs), vq));
-  _mm256_storeu_pd(ys, vres);
 
   const __m256d vJZero = _mm256_castsi256_pd(_mm256_cmpeq_epi64(vj, _mm256_setzero_si256()));
   const __m256d vBadTiny = _mm256_andnot_pd(vJZero, vTinyR);
   const __m256d okS = _mm256_cmp_pd(vs, _mm256_set1_pd(1.0), _CMP_GE_OQ);
   const __m256d okE = _mm256_cmp_pd(verr, _mm256_set1_pd(kExpZivThresh), _CMP_LT_OQ);
   const int okMask = _mm256_movemask_pd(_mm256_andnot_pd(vBadTiny, _mm256_and_pd(vIn, _mm256_and_pd(okS, okE))));
-  return (uint32_t)((~okMask) & 0xFu);
+  badOut = (uint32_t)((~okMask) & 0xFu);
+  return vres;
+}
+
+__attribute__((target("avx2,fma")))
+static inline uint32_t exp4Avx2Ziv(__m256d vx, double* __restrict__ ys, const ExpTab128& tab) noexcept {
+  uint32_t bad = 0;
+  _mm256_storeu_pd(ys, exp4Avx2ZivVec(vx, tab, bad));
+  return bad;
 }
 
 __attribute__((target("avx2,fma")))
@@ -716,6 +730,854 @@ static inline void exp4Fast(const double x[4], double y[4], bool zivOk = zivExpO
   for (int k = 0; k < 4; ++k) y[k] = std::exp(x[k]);
 }
 
+#define B2_DIFF_HAS_SIMD_DISPATCH 1
+
+// With a host object (LF_GRAD_B2_DIFF_HOST=1), only boltz2loss_host.cpp sees
+// the ISA-specific diffusion kernels and runtime dispatch; callers see declarations
+// only. Keep the header-only path intact for standalone callers.
+#if defined(LF_GRAD_B2_DIFF_HOST) && LF_GRAD_B2_DIFF_HOST && !defined(LF_GRAD_B2_DIFF_HOST_IMPL)
+void setDiffSimdTierCap(int maxTier) noexcept;
+int diffSimdTierCap() noexcept;
+bool diffTuContractsFma() noexcept;
+int diffSimdMode() noexcept;
+const char* diffSimdName(int mode) noexcept;
+const char* diffSimdName() noexcept;
+#else
+#ifdef LF_GRAD_B2_DIFF_HOST_IMPL
+#define B2_DIFF_API
+#else
+#define B2_DIFF_API inline
+#endif
+
+struct DiffVox {
+  int64_t cx, cy, cz;
+  int start, count;
+};
+
+static inline void sortDiffHits(PodBuf<uint32_t>& hitB, PodBuf<double>& hitDg,
+                                PodBuf<uint32_t>& tmpB, PodBuf<double>& tmpDg,
+                                std::vector<uint64_t>& hitMask, std::vector<double>& hitDgDense,
+                                size_t M) {
+  const size_t nh = hitB.n;
+  if (nh <= 1) return;
+  if (nh <= 48) {
+    uint32_t* __restrict__ bp = hitB.p;
+    double* __restrict__ dp = hitDg.p;
+    for (size_t i = 1; i < nh; ++i) {
+      const uint32_t kb = bp[i];
+      const double kd = dp[i];
+      size_t j = i;
+      while (j > 0 && bp[j - 1] > kb) {
+        bp[j] = bp[j - 1];
+        dp[j] = dp[j - 1];
+        --j;
+      }
+      bp[j] = kb;
+      dp[j] = kd;
+    }
+    return;
+  }
+  // L1-resident bitset + dense dg sort for M <= 8192 (all b are distinct and < M): O(nh + M/64), zero sort passes.
+  if (M <= 8192) {
+    const uint32_t* __restrict__ inB = hitB.p;
+    const double* __restrict__ inDg = hitDg.p;
+    uint64_t* __restrict__ maskP = hitMask.data();
+    double* __restrict__ dgP = hitDgDense.data();
+    uint32_t minW = (uint32_t)hitMask.size(), maxW = 0;
+    for (size_t i = 0; i < nh; ++i) {
+      const uint32_t b = inB[i];
+      const uint32_t w = b >> 6;
+      if (w < minW) minW = w;
+      if (w > maxW) maxW = w;
+      maskP[w] |= (1ull << (b & 63u));
+      dgP[b] = inDg[i];
+    }
+    uint32_t* __restrict__ outB = hitB.p;
+    double* __restrict__ outDg = hitDg.p;
+    size_t k = 0;
+    for (uint32_t w = minW; w <= maxW; ++w) {
+      uint64_t m = maskP[w];
+      if (!m) continue;
+      maskP[w] = 0ull;
+      const uint32_t base = w << 6;
+      while (m) {
+        const uint32_t b = base | (uint32_t)__builtin_ctzll(m);
+        m &= m - 1ull;
+        outB[k] = b;
+        outDg[k] = dgP[b];
+        ++k;
+      }
+    }
+    return;
+  }
+  const uint32_t maxKey = (M > 0) ? (uint32_t)(M - 1) : 0u;
+  int nPass = 1;
+  if (maxKey >= 256u) nPass = 2;
+  if (maxKey >= 65536u) nPass = 3;
+  if (maxKey >= 16777216u) nPass = 4;
+
+  uint32_t cnt[4][256];
+  std::memset(cnt, 0, (size_t)nPass * 256u * sizeof(uint32_t));
+  const uint32_t* __restrict__ initB = hitB.p;
+  if (nPass == 2) {
+    for (size_t i = 0; i < nh; ++i) {
+      const uint32_t k = initB[i];
+      ++cnt[0][k & 255u];
+      ++cnt[1][(k >> 8) & 255u];
+    }
+  } else {
+    for (size_t i = 0; i < nh; ++i) {
+      const uint32_t k = initB[i];
+      for (int p = 0; p < nPass; ++p) ++cnt[p][(k >> (p * 8)) & 255u];
+    }
+  }
+
+  tmpB.clear();
+  tmpDg.clear();
+  tmpB.reserveExtra(nh);
+  tmpDg.reserveExtra(nh);
+
+  uint32_t* srcB = hitB.p;
+  double* srcDg = hitDg.p;
+  uint32_t* dstB = tmpB.p;
+  double* dstDg = tmpDg.p;
+
+  for (int p = 0; p < nPass; ++p) {
+    const int shift = p * 8;
+    const uint32_t topBin = (p + 1 == nPass) ? ((maxKey >> shift) & 255u) : 255u;
+    uint32_t* __restrict__ cp = cnt[p];
+    bool trivial = false;
+    uint32_t sum = 0;
+    for (uint32_t b = 0; b <= topBin; ++b) {
+      const uint32_t c = cp[b];
+      if (c == (uint32_t)nh) {
+        trivial = true;
+        break;
+      }
+      cp[b] = sum;
+      sum += c;
+    }
+    if (trivial) continue;
+    for (size_t i = 0; i < nh; ++i) {
+      const uint32_t k = srcB[i];
+      const uint32_t pos = cp[(k >> shift) & 255u]++;
+      dstB[pos] = k;
+      dstDg[pos] = srcDg[i];
+    }
+    std::swap(srcB, dstB);
+    std::swap(srcDg, dstDg);
+  }
+  if (srcB != hitB.p) {
+    tmpB.n = nh;
+    tmpDg.n = nh;
+    std::swap(hitB, tmpB);
+    std::swap(hitDg, tmpDg);
+  }
+}
+
+static inline void scanDiffNbrsScalar(
+    double axt0, double axt1, double axt2, uint32_t a, double cut, double cut2,
+    const DiffVox* __restrict__ buckets, const int* __restrict__ nbs, int nb0, int nb1,
+    const double* __restrict__ cTx, const double* __restrict__ cTy, const double* __restrict__ cTz,
+    const uint32_t* __restrict__ cB, PodBuf<uint32_t>& hitB, PodBuf<double>& hitDg) {
+  for (int ni = nb0; ni < nb1; ++ni) {
+    const auto& bk = buckets[(size_t)nbs[ni]];
+    const int start = bk.start;
+    const int cntB = bk.count;
+    uint32_t* __restrict__ hbOut = hitB.reserveExtra((size_t)cntB);
+    double* __restrict__ hdOut = hitDg.reserveExtra((size_t)cntB);
+    size_t nh = 0;
+    for (int p = 0; p < cntB; ++p) {
+      const int idx = start + p;
+      const uint32_t b = cB[idx];
+      if (b == a) continue;
+      const double d0 = axt0 - cTx[idx];
+      const double d1 = axt1 - cTy[idx];
+      const double d2 = axt2 - cTz[idx];
+      double sq = 0;
+      sq += d0 * d0;
+      sq += d1 * d1;
+      sq += d2 * d2;
+      if (sq <= cut2) {
+        const double dg = sqrtNonNeg(sq);
+        if (dg < cut) {
+          hbOut[nh] = b;
+          hdOut[nh] = dg;
+          ++nh;
+        }
+      }
+    }
+    hitB.n += nh;
+    hitDg.n += nh;
+  }
+}
+
+template <bool WantDx>
+static inline uint32_t evalDiffHitsScalar(
+    double ax0, double ax1, double ax2, double scale, bool zivOk,
+    const double* __restrict__ lx0, const double* __restrict__ lx1, const double* __restrict__ lx2,
+    const uint32_t* __restrict__ hitB, const double* __restrict__ hitDg, size_t nh,
+    double* __restrict__ eP, uint32_t* __restrict__ mbP,
+    double* __restrict__ u0P, double* __restrict__ u1P, double* __restrict__ u2P) noexcept {
+  uint32_t gCnt = 0;
+  for (size_t h = 0; h < nh; ++h) {
+    const uint32_t b = hitB[h];
+    const double dg = hitDg[h];
+    const double v0 = ax0 - lx0[b] + 1e-6;
+    const double v1 = ax1 - lx1[b] + 1e-6;
+    const double v2 = ax2 - lx2[b] + 1e-6;
+    double dp2 = 0;
+    dp2 += v0 * v0;
+    dp2 += v1 * v1;
+    dp2 += v2 * v2;
+    const double dp = sqrtNonNeg(dp2);
+    const double del = std::fabs(dg - dp);
+    const double exArg[4] = {-(0.5 - del), -(1.0 - del), -(2.0 - del), -(4.0 - del)};
+    double exVal[4];
+    exp4Fast(exArg, exVal, zivOk);
+    double e = 0;
+    if constexpr (WantDx) {
+      double de = 0;
+      for (int q = 0; q < 4; ++q) {
+        const double s = 1.0 / (1.0 + exVal[q]);
+        e += s / 4.0;
+        de -= s * (1.0 - s) / 4.0;
+      }
+      eP[h] = e;
+      if (dp != 0 && dp != dg) {
+        const double g0 = de * (dp > dg ? 1.0 : -1.0);
+        mbP[gCnt] = b;
+        u0P[gCnt] = -scale * g0 * v0 / dp;
+        u1P[gCnt] = -scale * g0 * v1 / dp;
+        u2P[gCnt] = -scale * g0 * v2 / dp;
+        ++gCnt;
+      }
+    } else {
+      (void)scale; (void)mbP; (void)u0P; (void)u1P; (void)u2P;
+      for (int q = 0; q < 4; ++q) e += (1.0 / (1.0 + exVal[q])) / 4.0;
+      eP[h] = e;
+    }
+  }
+  return gCnt;
+}
+
+inline std::atomic<int>& diffSimdTierCapStorage() noexcept {
+  static std::atomic<int> cap{-1};
+  return cap;
+}
+
+// Optional runtime SIMD tier cap for b2::diffusionLoss:
+//   < 0 or >= 2 : uncapped (auto, up to AVX-512F when supported by CPU)
+//   1           : cap at AVX2 (when supported by CPU, else scalar)
+//   0           : force scalar
+// CPU feature checks are always strictly enforced; capping can only lower the tier.
+B2_DIFF_API void setDiffSimdTierCap(int maxTier) noexcept {
+  diffSimdTierCapStorage().store(maxTier, std::memory_order_relaxed);
+}
+
+B2_DIFF_API int diffSimdTierCap() noexcept {
+  return diffSimdTierCapStorage().load(std::memory_order_relaxed);
+}
+
+// Detect whether the current translation unit contracts a*a + c into FMA.
+// Exact across all 4 IEEE-754 rounding modes: (1 + 2^-52)^2 - (1 + 2^-51) is
+// 2^-104 with FMA and 0.0 (RN/RD/RZ) or 2^-52 (RU) without FMA.
+B2_DIFF_API bool diffTuContractsFma() noexcept {
+  static const bool yes = []() noexcept {
+    volatile double a = 0x1.0000000000001p+0;
+    volatile double c = -(1.0 + 0x1p-51);
+    const double av = a, cv = c;
+    const double r = av * av + cv;
+    return r == 0x1p-104;
+  }();
+  return yes;
+}
+
+// Active runtime dispatch mode for b2::diffusionLoss:
+//   0 = scalar, 1 = AVX2 (non-FMA), 2 = AVX-512F (non-FMA),
+//   3 = AVX2 + FMA, 4 = AVX-512F + FMA.
+B2_DIFF_API int diffSimdMode() noexcept {
+#if defined(B2_DIFF_FORCE_SCALAR)
+  return 0;
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__GNUC__) && !defined(__CUDACC__)
+  const int cap = diffSimdTierCapStorage().load(std::memory_order_relaxed);
+  if (cap == 0) return 0;
+  const bool contract = diffTuContractsFma();
+#if !defined(B2_DIFF_FORCE_AVX2)
+  if ((cap < 0 || cap >= 2) && cpuHasAvx512()) return contract ? 4 : 2;
+#endif
+  if (cpuHasAvx2Fma()) return contract ? 3 : 1;
+  return 0;
+#else
+  return 0;
+#endif
+}
+
+B2_DIFF_API const char* diffSimdName(int mode) noexcept {
+  switch (mode) {
+    case 4: return "AVX-512F+FMA";
+    case 3: return "AVX2+FMA";
+    case 2: return "AVX-512F";
+    case 1: return "AVX2";
+    default: return "scalar";
+  }
+}
+
+B2_DIFF_API const char* diffSimdName() noexcept {
+  return diffSimdName(diffSimdMode());
+}
+
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__GNUC__) && !defined(__CUDACC__)
+
+#if defined(__GNUC__) && !defined(__clang__)
+#define B2_DIFF_NO_CONTRACT_ATTR , optimize("fp-contract=off")
+#define B2_DIFF_CLANG_FP_CONTRACT_OFF
+#elif defined(__clang__)
+#define B2_DIFF_NO_CONTRACT_ATTR
+#define B2_DIFF_CLANG_FP_CONTRACT_OFF _Pragma("clang fp contract(off)")
+#else
+#define B2_DIFF_NO_CONTRACT_ATTR
+#define B2_DIFF_CLANG_FP_CONTRACT_OFF
+#endif
+
+#define B2_DIFF_D2_512_NOFMA(d0, d1, d2) \
+  _mm512_add_pd(_mm512_add_pd(_mm512_mul_pd(d0, d0), _mm512_mul_pd(d1, d1)), _mm512_mul_pd(d2, d2))
+#define B2_DIFF_D2_512_FMA(d0, d1, d2) \
+  _mm512_fmadd_pd(d2, d2, _mm512_fmadd_pd(d1, d1, _mm512_mul_pd(d0, d0)))
+#define B2_DIFF_D2_256_NOFMA(d0, d1, d2) \
+  _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(d0, d0), _mm256_mul_pd(d1, d1)), _mm256_mul_pd(d2, d2))
+#define B2_DIFF_D2_256_FMA(d0, d1, d2) \
+  _mm256_fmadd_pd(d2, d2, _mm256_fmadd_pd(d1, d1, _mm256_mul_pd(d0, d0)))
+#define B2_DIFF_D2_SCALAR_NOFMA(v0, v1, v2) (((v0) * (v0) + (v1) * (v1)) + (v2) * (v2))
+#define B2_DIFF_D2_SCALAR_FMA(v0, v1, v2) std::fma((v2), (v2), std::fma((v1), (v1), (v0) * (v0)))
+
+#if B2_HAVE_ZIV_EXP
+#define B2_DIFF_EXP8_VEC_AVX512(va, vexOut)                                                                        \
+  __m512d vexOut;                                                                                                  \
+  if (__builtin_expect(zivOk, 1)) {                                                                                \
+    uint32_t bad_ = 0;                                                                                             \
+    vexOut = exp8Avx512ZivVec(va, tab, bad_);                                                                      \
+    if (__builtin_expect(bad_ != 0u, 0)) {                                                                         \
+      alignas(64) double tmpA_[8], tmpY_[8];                                                                       \
+      _mm512_store_pd(tmpA_, va);                                                                                  \
+      _mm512_store_pd(tmpY_, vexOut);                                                                              \
+      while (bad_) { int k_ = __builtin_ctz(bad_); bad_ &= bad_ - 1u; tmpY_[k_] = std::exp(tmpA_[k_]); }          \
+      vexOut = _mm512_load_pd(tmpY_);                                                                              \
+    }                                                                                                              \
+  } else {                                                                                                         \
+    alignas(64) double tmpA_[8], tmpY_[8];                                                                         \
+    _mm512_store_pd(tmpA_, va);                                                                                    \
+    for (int k_ = 0; k_ < 8; ++k_) tmpY_[k_] = std::exp(tmpA_[k_]);                                                \
+    vexOut = _mm512_load_pd(tmpY_);                                                                                \
+  }
+#define B2_DIFF_EXP4_VEC_AVX2(va, vexOut)                                                                          \
+  __m256d vexOut;                                                                                                  \
+  if (__builtin_expect(zivOk, 1)) {                                                                                \
+    uint32_t bad_ = 0;                                                                                             \
+    vexOut = exp4Avx2ZivVec(va, tab, bad_);                                                                        \
+    if (__builtin_expect(bad_ != 0u, 0)) {                                                                         \
+      alignas(32) double tmpA_[4], tmpY_[4];                                                                       \
+      _mm256_store_pd(tmpA_, va);                                                                                  \
+      _mm256_store_pd(tmpY_, vexOut);                                                                              \
+      while (bad_) { int k_ = __builtin_ctz(bad_); bad_ &= bad_ - 1u; tmpY_[k_] = std::exp(tmpA_[k_]); }          \
+      vexOut = _mm256_load_pd(tmpY_);                                                                              \
+    }                                                                                                              \
+  } else {                                                                                                         \
+    alignas(32) double tmpA_[4], tmpY_[4];                                                                         \
+    _mm256_store_pd(tmpA_, va);                                                                                    \
+    for (int k_ = 0; k_ < 4; ++k_) tmpY_[k_] = std::exp(tmpA_[k_]);                                                \
+    vexOut = _mm256_load_pd(tmpY_);                                                                                \
+  }
+#define B2_DIFF_EXP4_TAIL(exArg, exVal)                                                                            \
+  if (zivOk) {                                                                                                     \
+    uint32_t bad = exp4Avx2Ziv(_mm256_loadu_pd(exArg), exVal, tab);                                                \
+    while (bad) { int k = __builtin_ctz(bad); bad &= bad - 1u; exVal[k] = std::exp(exArg[k]); }                   \
+  } else {                                                                                                         \
+    for (int q = 0; q < 4; ++q) exVal[q] = std::exp(exArg[q]);                                                     \
+  }
+#else
+#define B2_DIFF_EXP8_VEC_AVX512(va, vexOut)                                                                        \
+  __m512d vexOut;                                                                                                  \
+  {                                                                                                                \
+    (void)zivOk;                                                                                                   \
+    alignas(64) double tmpA_[8], tmpY_[8];                                                                         \
+    _mm512_store_pd(tmpA_, va);                                                                                    \
+    for (int k_ = 0; k_ < 8; ++k_) tmpY_[k_] = std::exp(tmpA_[k_]);                                                \
+    vexOut = _mm512_load_pd(tmpY_);                                                                                \
+  }
+#define B2_DIFF_EXP4_VEC_AVX2(va, vexOut)                                                                          \
+  __m256d vexOut;                                                                                                  \
+  {                                                                                                                \
+    (void)zivOk;                                                                                                   \
+    alignas(32) double tmpA_[4], tmpY_[4];                                                                         \
+    _mm256_store_pd(tmpA_, va);                                                                                    \
+    for (int k_ = 0; k_ < 4; ++k_) tmpY_[k_] = std::exp(tmpA_[k_]);                                                \
+    vexOut = _mm256_load_pd(tmpY_);                                                                                \
+  }
+#define B2_DIFF_EXP4_TAIL(exArg, exVal)                                                                            \
+  do {                                                                                                             \
+    for (int q = 0; q < 4; ++q) exVal[q] = std::exp(exArg[q]);                                                     \
+  } while (0)
+#endif
+
+#define B2_DIFF_DEFINE_AVX512_KERNELS(SUFFIX, D2_VEC, D2_SCALAR)                                                   \
+  __attribute__((noinline, target("avx512f,avx512dq,avx512vl,fma") B2_DIFF_NO_CONTRACT_ATTR))                     \
+  static void scanDiffNbrsAvx512##SUFFIX(                                                                          \
+      double axt0, double axt1, double axt2, uint32_t a, double cut, double cut2,                                  \
+      const DiffVox* __restrict__ buckets, const int* __restrict__ nbs, int nb0, int nb1,                          \
+      const double* __restrict__ cTx, const double* __restrict__ cTy, const double* __restrict__ cTz,              \
+      const uint32_t* __restrict__ cB, PodBuf<uint32_t>& hitB, PodBuf<double>& hitDg) {                            \
+    B2_DIFF_CLANG_FP_CONTRACT_OFF                                                                                  \
+    const __m512d vax = _mm512_set1_pd(axt0);                                                                      \
+    const __m512d vay = _mm512_set1_pd(axt1);                                                                      \
+    const __m512d vaz = _mm512_set1_pd(axt2);                                                                      \
+    const __m512d vcut2 = _mm512_set1_pd(cut2);                                                                    \
+    const __m512d vcut = _mm512_set1_pd(cut);                                                                      \
+    const __m256i va32 = _mm256_set1_epi32((int)a);                                                                \
+    for (int ni = nb0; ni < nb1; ++ni) {                                                                           \
+      const auto& bk = buckets[(size_t)nbs[ni]];                                                                   \
+      const int start = bk.start;                                                                                  \
+      const int cntB = bk.count;                                                                                   \
+      uint32_t* __restrict__ hbOut = hitB.reserveExtra((size_t)cntB + 8u);                                         \
+      double* __restrict__ hdOut = hitDg.reserveExtra((size_t)cntB + 8u);                                          \
+      size_t nh = 0;                                                                                               \
+      for (int p = 0; p < cntB; p += 8) {                                                                          \
+        const int rem = cntB - p;                                                                                  \
+        const uint32_t validMask = rem >= 8 ? 0xFFu : ((1u << rem) - 1u);                                          \
+        const int idx = start + p;                                                                                 \
+        const __m512d d0 = _mm512_sub_pd(vax, _mm512_loadu_pd(cTx + idx));                                         \
+        const __m512d d1 = _mm512_sub_pd(vay, _mm512_loadu_pd(cTy + idx));                                         \
+        const __m512d d2 = _mm512_sub_pd(vaz, _mm512_loadu_pd(cTz + idx));                                         \
+        const __m512d vsq = D2_VEC(d0, d1, d2);                                                                    \
+        uint32_t m = (uint32_t)_mm512_cmp_pd_mask(vsq, vcut2, _CMP_LE_OQ) & validMask;                             \
+        if (m) {                                                                                                   \
+          const __m512d vdg = _mm512_sqrt_pd(vsq);                                                                 \
+          m &= (uint32_t)_mm512_cmp_pd_mask(vdg, vcut, _CMP_LT_OQ);                                                \
+          if (m) {                                                                                                 \
+            const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(cB + idx));                     \
+            const uint32_t selfM = (uint32_t)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(vb, va32)));\
+            m &= ~selfM;                                                                                           \
+            if (m == 0xFFu) {                                                                                      \
+              _mm256_storeu_si256(reinterpret_cast<__m256i*>(hbOut + nh), vb);                                     \
+              _mm512_storeu_pd(hdOut + nh, vdg);                                                                   \
+              nh += 8;                                                                                             \
+            } else if (m) {                                                                                        \
+              _mm256_storeu_si256(reinterpret_cast<__m256i*>(hbOut + nh),                                          \
+                                  _mm256_maskz_compress_epi32((__mmask8)m, vb));                                   \
+              _mm512_storeu_pd(hdOut + nh, _mm512_maskz_compress_pd((__mmask8)m, vdg));                            \
+              nh += (size_t)__builtin_popcount(m);                                                                 \
+            }                                                                                                      \
+          }                                                                                                        \
+        }                                                                                                          \
+      }                                                                                                            \
+      hitB.n += nh;                                                                                                \
+      hitDg.n += nh;                                                                                               \
+    }                                                                                                              \
+  }                                                                                                                \
+                                                                                                                   \
+  template <bool WantDx>                                                                                           \
+  __attribute__((noinline, target("avx512f,avx512dq,avx512vl,fma") B2_DIFF_NO_CONTRACT_ATTR))                     \
+  static uint32_t evalDiffHitsAvx512##SUFFIX(                                                                      \
+      double ax0, double ax1, double ax2, double scale, bool zivOk,                                                \
+      const double* __restrict__ lx0, const double* __restrict__ lx1, const double* __restrict__ lx2,              \
+      const uint32_t* __restrict__ hitB, const double* __restrict__ hitDg, size_t nh,                              \
+      double* __restrict__ eP, uint32_t* __restrict__ mbP,                                                         \
+      double* __restrict__ u0P, double* __restrict__ u1P, double* __restrict__ u2P) noexcept {                     \
+    B2_DIFF_CLANG_FP_CONTRACT_OFF                                                                                  \
+    const ExpTab128& tab = expTab128();                                                                            \
+    (void)tab;                                                                                                     \
+    const __m512d vax0 = _mm512_set1_pd(ax0);                                                                      \
+    const __m512d vax1 = _mm512_set1_pd(ax1);                                                                      \
+    const __m512d vax2 = _mm512_set1_pd(ax2);                                                                      \
+    const __m512d v1e6 = _mm512_set1_pd(1e-6);                                                                     \
+    const __m512d vZero = _mm512_setzero_pd();                                                                     \
+    const __m512d vOne = _mm512_set1_pd(1.0);                                                                      \
+    const __m512d vNegOne = _mm512_set1_pd(-1.0);                                                                  \
+    const __m512d v025 = _mm512_set1_pd(0.25);                                                                     \
+    const __m512d vSignBit = _mm512_set1_pd(-0.0);                                                                 \
+    const __m512d vNegScale = _mm512_set1_pd(-scale);                                                              \
+    (void)vNegOne; (void)vNegScale;                                                                                \
+    uint32_t gCnt = 0;                                                                                             \
+    size_t h = 0;                                                                                                  \
+    for (; h + 8 <= nh; h += 8) {                                                                                  \
+      const uint32_t* bp = hitB + h;                                                                               \
+      const uint32_t b0 = bp[0], b1 = bp[1], b2 = bp[2], b3 = bp[3];                                               \
+      const uint32_t b4 = bp[4], b5 = bp[5], b6 = bp[6], b7 = bp[7];                                               \
+      const __m512d vdg = _mm512_loadu_pd(hitDg + h);                                                              \
+      const __m512d vbx0 = _mm512_setr_pd(lx0[b0], lx0[b1], lx0[b2], lx0[b3], lx0[b4], lx0[b5], lx0[b6], lx0[b7]); \
+      const __m512d vbx1 = _mm512_setr_pd(lx1[b0], lx1[b1], lx1[b2], lx1[b3], lx1[b4], lx1[b5], lx1[b6], lx1[b7]); \
+      const __m512d vbx2 = _mm512_setr_pd(lx2[b0], lx2[b1], lx2[b2], lx2[b3], lx2[b4], lx2[b5], lx2[b6], lx2[b7]); \
+      const __m512d vv0 = _mm512_add_pd(_mm512_sub_pd(vax0, vbx0), v1e6);                                          \
+      const __m512d vv1 = _mm512_add_pd(_mm512_sub_pd(vax1, vbx1), v1e6);                                          \
+      const __m512d vv2 = _mm512_add_pd(_mm512_sub_pd(vax2, vbx2), v1e6);                                          \
+      const __m512d vdp = _mm512_sqrt_pd(D2_VEC(vv0, vv1, vv2));                                                   \
+      const __m512d vdel = _mm512_abs_pd(_mm512_sub_pd(vdg, vdp));                                                 \
+      const __m512d va0 = _mm512_xor_pd(_mm512_sub_pd(_mm512_set1_pd(0.5), vdel), vSignBit);                       \
+      const __m512d va1 = _mm512_xor_pd(_mm512_sub_pd(vOne, vdel), vSignBit);                                      \
+      B2_DIFF_EXP8_VEC_AVX512(va0, vex0)                                                                           \
+      B2_DIFF_EXP8_VEC_AVX512(va1, vex1)                                                                           \
+      const __m512d vs0 = _mm512_div_pd(vOne, _mm512_add_pd(vOne, vex0));                                          \
+      const __m512d vs1 = _mm512_div_pd(vOne, _mm512_add_pd(vOne, vex1));                                          \
+      __m512d ve = _mm512_add_pd(_mm512_add_pd(vZero, _mm512_mul_pd(vs0, v025)), _mm512_mul_pd(vs1, v025));        \
+      __m512d vde = vZero;                                                                                         \
+      if constexpr (WantDx) {                                                                                      \
+        vde = _mm512_sub_pd(vde, _mm512_mul_pd(_mm512_mul_pd(vs0, _mm512_sub_pd(vOne, vs0)), v025));               \
+        vde = _mm512_sub_pd(vde, _mm512_mul_pd(_mm512_mul_pd(vs1, _mm512_sub_pd(vOne, vs1)), v025));               \
+      }                                                                                                            \
+      const __m512d va2 = _mm512_xor_pd(_mm512_sub_pd(_mm512_set1_pd(2.0), vdel), vSignBit);                       \
+      const __m512d va3 = _mm512_xor_pd(_mm512_sub_pd(_mm512_set1_pd(4.0), vdel), vSignBit);                       \
+      B2_DIFF_EXP8_VEC_AVX512(va2, vex2)                                                                           \
+      B2_DIFF_EXP8_VEC_AVX512(va3, vex3)                                                                           \
+      const __m512d vs2 = _mm512_div_pd(vOne, _mm512_add_pd(vOne, vex2));                                          \
+      const __m512d vs3 = _mm512_div_pd(vOne, _mm512_add_pd(vOne, vex3));                                          \
+      ve = _mm512_add_pd(_mm512_add_pd(ve, _mm512_mul_pd(vs2, v025)), _mm512_mul_pd(vs3, v025));                   \
+      _mm512_storeu_pd(eP + h, ve);                                                                                \
+      if constexpr (WantDx) {                                                                                      \
+        vde = _mm512_sub_pd(vde, _mm512_mul_pd(_mm512_mul_pd(vs2, _mm512_sub_pd(vOne, vs2)), v025));               \
+        vde = _mm512_sub_pd(vde, _mm512_mul_pd(_mm512_mul_pd(vs3, _mm512_sub_pd(vOne, vs3)), v025));               \
+        const __mmask8 gm = (__mmask8)(_mm512_cmp_pd_mask(vdp, vZero, _CMP_NEQ_UQ) &                               \
+                                       _mm512_cmp_pd_mask(vdp, vdg, _CMP_NEQ_UQ));                                 \
+        if (__builtin_expect(gm != 0, 1)) {                                                                        \
+          const __mmask8 gt = _mm512_cmp_pd_mask(vdp, vdg, _CMP_GT_OQ);                                            \
+          const __m512d vg0 = _mm512_mul_pd(vde, _mm512_mask_blend_pd(gt, vNegOne, vOne));                         \
+          const __m512d vsg = _mm512_mul_pd(vNegScale, vg0);                                                       \
+          const __m512d vdpSafe = _mm512_mask_blend_pd(gm, vOne, vdp);                                             \
+          const __m512d vu0 = _mm512_div_pd(_mm512_mul_pd(vsg, vv0), vdpSafe);                                     \
+          const __m512d vu1 = _mm512_div_pd(_mm512_mul_pd(vsg, vv1), vdpSafe);                                     \
+          const __m512d vu2 = _mm512_div_pd(_mm512_mul_pd(vsg, vv2), vdpSafe);                                     \
+          if (__builtin_expect(gm == (__mmask8)0xFFu, 1)) {                                                        \
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(mbP + gCnt),                                            \
+                                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bp)));                         \
+            _mm512_storeu_pd(u0P + gCnt, vu0);                                                                     \
+            _mm512_storeu_pd(u1P + gCnt, vu1);                                                                     \
+            _mm512_storeu_pd(u2P + gCnt, vu2);                                                                     \
+            gCnt += 8;                                                                                             \
+          } else {                                                                                                 \
+            alignas(64) double tu0[8], tu1[8], tu2[8];                                                             \
+            _mm512_store_pd(tu0, vu0);                                                                             \
+            _mm512_store_pd(tu1, vu1);                                                                             \
+            _mm512_store_pd(tu2, vu2);                                                                             \
+            uint32_t mm = (uint32_t)gm;                                                                            \
+            while (mm) {                                                                                           \
+              const int k = __builtin_ctz(mm);                                                                     \
+              mm &= mm - 1u;                                                                                       \
+              mbP[gCnt] = bp[k];                                                                                   \
+              u0P[gCnt] = tu0[k];                                                                                  \
+              u1P[gCnt] = tu1[k];                                                                                  \
+              u2P[gCnt] = tu2[k];                                                                                  \
+              ++gCnt;                                                                                              \
+            }                                                                                                      \
+          }                                                                                                        \
+        }                                                                                                          \
+      } else {                                                                                                     \
+        (void)vde;                                                                                                 \
+      }                                                                                                            \
+    }                                                                                                              \
+    for (; h < nh; ++h) {                                                                                          \
+      const uint32_t b = hitB[h];                                                                                  \
+      const double dg = hitDg[h];                                                                                  \
+      const double v0 = ax0 - lx0[b] + 1e-6;                                                                       \
+      const double v1 = ax1 - lx1[b] + 1e-6;                                                                       \
+      const double v2 = ax2 - lx2[b] + 1e-6;                                                                       \
+      const double dp = sqrtNonNeg(D2_SCALAR(v0, v1, v2));                                                         \
+      const double del = std::fabs(dg - dp);                                                                       \
+      const double exArg[4] = {-(0.5 - del), -(1.0 - del), -(2.0 - del), -(4.0 - del)};                            \
+      double exVal[4];                                                                                             \
+      B2_DIFF_EXP4_TAIL(exArg, exVal)                                                                              \
+      double e = 0;                                                                                                \
+      if constexpr (WantDx) {                                                                                      \
+        double de = 0;                                                                                             \
+        for (int q = 0; q < 4; ++q) {                                                                              \
+          const double s = 1.0 / (1.0 + exVal[q]);                                                                 \
+          e += s / 4.0;                                                                                            \
+          de -= s * (1.0 - s) / 4.0;                                                                               \
+        }                                                                                                          \
+        eP[h] = e;                                                                                                 \
+        if (dp != 0 && dp != dg) {                                                                                 \
+          const double g0 = de * (dp > dg ? 1.0 : -1.0);                                                           \
+          mbP[gCnt] = b;                                                                                           \
+          u0P[gCnt] = -scale * g0 * v0 / dp;                                                                       \
+          u1P[gCnt] = -scale * g0 * v1 / dp;                                                                       \
+          u2P[gCnt] = -scale * g0 * v2 / dp;                                                                       \
+          ++gCnt;                                                                                                  \
+        }                                                                                                          \
+      } else {                                                                                                     \
+        (void)mbP; (void)u0P; (void)u1P; (void)u2P;                                                                \
+        for (int q = 0; q < 4; ++q) e += (1.0 / (1.0 + exVal[q])) / 4.0;                                           \
+        eP[h] = e;                                                                                                 \
+      }                                                                                                            \
+    }                                                                                                              \
+    return gCnt;                                                                                                   \
+  }
+
+#define B2_DIFF_DEFINE_AVX2_KERNELS(SUFFIX, D2_VEC, D2_SCALAR)                                                     \
+  __attribute__((noinline, target("avx2,fma") B2_DIFF_NO_CONTRACT_ATTR))                                           \
+  static void scanDiffNbrsAvx2##SUFFIX(                                                                            \
+      double axt0, double axt1, double axt2, uint32_t a, double cut, double cut2,                                  \
+      const DiffVox* __restrict__ buckets, const int* __restrict__ nbs, int nb0, int nb1,                          \
+      const double* __restrict__ cTx, const double* __restrict__ cTy, const double* __restrict__ cTz,              \
+      const uint32_t* __restrict__ cB, PodBuf<uint32_t>& hitB, PodBuf<double>& hitDg) {                            \
+    B2_DIFF_CLANG_FP_CONTRACT_OFF                                                                                  \
+    const __m256d vax = _mm256_set1_pd(axt0);                                                                      \
+    const __m256d vay = _mm256_set1_pd(axt1);                                                                      \
+    const __m256d vaz = _mm256_set1_pd(axt2);                                                                      \
+    const __m256d vcut2 = _mm256_set1_pd(cut2);                                                                    \
+    const __m256d vcut = _mm256_set1_pd(cut);                                                                      \
+    const __m128i va32 = _mm_set1_epi32((int)a);                                                                   \
+    for (int ni = nb0; ni < nb1; ++ni) {                                                                           \
+      const auto& bk = buckets[(size_t)nbs[ni]];                                                                   \
+      const int start = bk.start;                                                                                  \
+      const int cntB = bk.count;                                                                                   \
+      uint32_t* __restrict__ hbOut = hitB.reserveExtra((size_t)cntB + 4u);                                         \
+      double* __restrict__ hdOut = hitDg.reserveExtra((size_t)cntB + 4u);                                          \
+      size_t nh = 0;                                                                                               \
+      for (int p = 0; p < cntB; p += 4) {                                                                          \
+        const int rem = cntB - p;                                                                                  \
+        const uint32_t validMask = rem >= 4 ? 0xFu : ((1u << rem) - 1u);                                           \
+        const int idx = start + p;                                                                                 \
+        const __m256d d0 = _mm256_sub_pd(vax, _mm256_loadu_pd(cTx + idx));                                         \
+        const __m256d d1 = _mm256_sub_pd(vay, _mm256_loadu_pd(cTy + idx));                                         \
+        const __m256d d2 = _mm256_sub_pd(vaz, _mm256_loadu_pd(cTz + idx));                                         \
+        const __m256d vsq = D2_VEC(d0, d1, d2);                                                                    \
+        uint32_t m = (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(vsq, vcut2, _CMP_LE_OQ)) & validMask;              \
+        if (m) {                                                                                                   \
+          const __m256d vdg = _mm256_sqrt_pd(vsq);                                                                 \
+          m &= (uint32_t)_mm256_movemask_pd(_mm256_cmp_pd(vdg, vcut, _CMP_LT_OQ));                                 \
+          if (m) {                                                                                                 \
+            const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(cB + idx));                        \
+            const uint32_t selfM = (uint32_t)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(vb, va32)));         \
+            m &= ~selfM;                                                                                           \
+            if (m == 0xFu) {                                                                                       \
+              _mm_storeu_si128(reinterpret_cast<__m128i*>(hbOut + nh), vb);                                        \
+              _mm256_storeu_pd(hdOut + nh, vdg);                                                                   \
+              nh += 4;                                                                                             \
+            } else if (m) {                                                                                        \
+              alignas(32) double dgs[4];                                                                           \
+              _mm256_store_pd(dgs, vdg);                                                                           \
+              while (m) {                                                                                          \
+                const int lane = __builtin_ctz(m);                                                                 \
+                m &= m - 1u;                                                                                       \
+                hbOut[nh] = cB[idx + lane];                                                                        \
+                hdOut[nh] = dgs[lane];                                                                             \
+                ++nh;                                                                                              \
+              }                                                                                                    \
+            }                                                                                                      \
+          }                                                                                                        \
+        }                                                                                                          \
+      }                                                                                                            \
+      hitB.n += nh;                                                                                                \
+      hitDg.n += nh;                                                                                               \
+    }                                                                                                              \
+  }                                                                                                                \
+                                                                                                                   \
+  template <bool WantDx>                                                                                           \
+  __attribute__((noinline, target("avx2,fma") B2_DIFF_NO_CONTRACT_ATTR))                                           \
+  static uint32_t evalDiffHitsAvx2##SUFFIX(                                                                        \
+      double ax0, double ax1, double ax2, double scale, bool zivOk,                                                \
+      const double* __restrict__ lx0, const double* __restrict__ lx1, const double* __restrict__ lx2,              \
+      const uint32_t* __restrict__ hitB, const double* __restrict__ hitDg, size_t nh,                              \
+      double* __restrict__ eP, uint32_t* __restrict__ mbP,                                                         \
+      double* __restrict__ u0P, double* __restrict__ u1P, double* __restrict__ u2P) noexcept {                     \
+    B2_DIFF_CLANG_FP_CONTRACT_OFF                                                                                  \
+    const ExpTab128& tab = expTab128();                                                                            \
+    (void)tab;                                                                                                     \
+    const __m256d vax0 = _mm256_set1_pd(ax0);                                                                      \
+    const __m256d vax1 = _mm256_set1_pd(ax1);                                                                      \
+    const __m256d vax2 = _mm256_set1_pd(ax2);                                                                      \
+    const __m256d v1e6 = _mm256_set1_pd(1e-6);                                                                     \
+    const __m256d vZero = _mm256_setzero_pd();                                                                     \
+    const __m256d vOne = _mm256_set1_pd(1.0);                                                                      \
+    const __m256d vNegOne = _mm256_set1_pd(-1.0);                                                                  \
+    const __m256d v025 = _mm256_set1_pd(0.25);                                                                     \
+    const __m256d vAbsMask = _mm256_castsi256_pd(_mm256_set1_epi64x(0x7fffffffffffffffll));                        \
+    const __m256d vSignBit = _mm256_set1_pd(-0.0);                                                                 \
+    const __m256d vNegScale = _mm256_set1_pd(-scale);                                                              \
+    (void)vNegOne; (void)vNegScale;                                                                                \
+    uint32_t gCnt = 0;                                                                                             \
+    size_t h = 0;                                                                                                  \
+    for (; h + 4 <= nh; h += 4) {                                                                                  \
+      const uint32_t* bp = hitB + h;                                                                               \
+      const uint32_t b0 = bp[0], b1 = bp[1], b2 = bp[2], b3 = bp[3];                                               \
+      const __m256d vdg = _mm256_loadu_pd(hitDg + h);                                                              \
+      const __m256d vbx0 = _mm256_setr_pd(lx0[b0], lx0[b1], lx0[b2], lx0[b3]);                                     \
+      const __m256d vbx1 = _mm256_setr_pd(lx1[b0], lx1[b1], lx1[b2], lx1[b3]);                                     \
+      const __m256d vbx2 = _mm256_setr_pd(lx2[b0], lx2[b1], lx2[b2], lx2[b3]);                                     \
+      const __m256d vv0 = _mm256_add_pd(_mm256_sub_pd(vax0, vbx0), v1e6);                                          \
+      const __m256d vv1 = _mm256_add_pd(_mm256_sub_pd(vax1, vbx1), v1e6);                                          \
+      const __m256d vv2 = _mm256_add_pd(_mm256_sub_pd(vax2, vbx2), v1e6);                                          \
+      const __m256d vdp = _mm256_sqrt_pd(D2_VEC(vv0, vv1, vv2));                                                   \
+      const __m256d vdel = _mm256_and_pd(_mm256_sub_pd(vdg, vdp), vAbsMask);                                       \
+      const __m256d va0 = _mm256_xor_pd(_mm256_sub_pd(_mm256_set1_pd(0.5), vdel), vSignBit);                       \
+      const __m256d va1 = _mm256_xor_pd(_mm256_sub_pd(vOne, vdel), vSignBit);                                      \
+      B2_DIFF_EXP4_VEC_AVX2(va0, vex0)                                                                             \
+      B2_DIFF_EXP4_VEC_AVX2(va1, vex1)                                                                             \
+      const __m256d vs0 = _mm256_div_pd(vOne, _mm256_add_pd(vOne, vex0));                                          \
+      const __m256d vs1 = _mm256_div_pd(vOne, _mm256_add_pd(vOne, vex1));                                          \
+      __m256d ve = _mm256_add_pd(_mm256_add_pd(vZero, _mm256_mul_pd(vs0, v025)), _mm256_mul_pd(vs1, v025));        \
+      __m256d vde = vZero;                                                                                         \
+      if constexpr (WantDx) {                                                                                      \
+        vde = _mm256_sub_pd(vde, _mm256_mul_pd(_mm256_mul_pd(vs0, _mm256_sub_pd(vOne, vs0)), v025));               \
+        vde = _mm256_sub_pd(vde, _mm256_mul_pd(_mm256_mul_pd(vs1, _mm256_sub_pd(vOne, vs1)), v025));               \
+      }                                                                                                            \
+      const __m256d va2 = _mm256_xor_pd(_mm256_sub_pd(_mm256_set1_pd(2.0), vdel), vSignBit);                       \
+      const __m256d va3 = _mm256_xor_pd(_mm256_sub_pd(_mm256_set1_pd(4.0), vdel), vSignBit);                       \
+      B2_DIFF_EXP4_VEC_AVX2(va2, vex2)                                                                             \
+      B2_DIFF_EXP4_VEC_AVX2(va3, vex3)                                                                             \
+      const __m256d vs2 = _mm256_div_pd(vOne, _mm256_add_pd(vOne, vex2));                                          \
+      const __m256d vs3 = _mm256_div_pd(vOne, _mm256_add_pd(vOne, vex3));                                          \
+      ve = _mm256_add_pd(_mm256_add_pd(ve, _mm256_mul_pd(vs2, v025)), _mm256_mul_pd(vs3, v025));                   \
+      _mm256_storeu_pd(eP + h, ve);                                                                                \
+      if constexpr (WantDx) {                                                                                      \
+        vde = _mm256_sub_pd(vde, _mm256_mul_pd(_mm256_mul_pd(vs2, _mm256_sub_pd(vOne, vs2)), v025));               \
+        vde = _mm256_sub_pd(vde, _mm256_mul_pd(_mm256_mul_pd(vs3, _mm256_sub_pd(vOne, vs3)), v025));               \
+        const __m256d vgm = _mm256_and_pd(_mm256_cmp_pd(vdp, vZero, _CMP_NEQ_UQ),                                  \
+                                          _mm256_cmp_pd(vdp, vdg, _CMP_NEQ_UQ));                                   \
+        const int gm = _mm256_movemask_pd(vgm);                                                                    \
+        if (__builtin_expect(gm != 0, 1)) {                                                                        \
+          const __m256d vgt = _mm256_cmp_pd(vdp, vdg, _CMP_GT_OQ);                                                 \
+          const __m256d vg0 = _mm256_mul_pd(vde, _mm256_blendv_pd(vNegOne, vOne, vgt));                            \
+          const __m256d vsg = _mm256_mul_pd(vNegScale, vg0);                                                       \
+          const __m256d vdpSafe = _mm256_blendv_pd(vOne, vdp, vgm);                                                \
+          const __m256d vu0 = _mm256_div_pd(_mm256_mul_pd(vsg, vv0), vdpSafe);                                     \
+          const __m256d vu1 = _mm256_div_pd(_mm256_mul_pd(vsg, vv1), vdpSafe);                                     \
+          const __m256d vu2 = _mm256_div_pd(_mm256_mul_pd(vsg, vv2), vdpSafe);                                     \
+          if (__builtin_expect(gm == 0xF, 1)) {                                                                    \
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(mbP + gCnt),                                               \
+                             _mm_loadu_si128(reinterpret_cast<const __m128i*>(bp)));                             \
+            _mm256_storeu_pd(u0P + gCnt, vu0);                                                                     \
+            _mm256_storeu_pd(u1P + gCnt, vu1);                                                                     \
+            _mm256_storeu_pd(u2P + gCnt, vu2);                                                                     \
+            gCnt += 4;                                                                                             \
+          } else {                                                                                                 \
+            alignas(32) double tu0[4], tu1[4], tu2[4];                                                             \
+            _mm256_store_pd(tu0, vu0);                                                                             \
+            _mm256_store_pd(tu1, vu1);                                                                             \
+            _mm256_store_pd(tu2, vu2);                                                                             \
+            uint32_t mm = (uint32_t)gm;                                                                            \
+            while (mm) {                                                                                           \
+              const int k = __builtin_ctz(mm);                                                                     \
+              mm &= mm - 1u;                                                                                       \
+              mbP[gCnt] = bp[k];                                                                                   \
+              u0P[gCnt] = tu0[k];                                                                                  \
+              u1P[gCnt] = tu1[k];                                                                                  \
+              u2P[gCnt] = tu2[k];                                                                                  \
+              ++gCnt;                                                                                              \
+            }                                                                                                      \
+          }                                                                                                        \
+        }                                                                                                          \
+      } else {                                                                                                     \
+        (void)vde;                                                                                                 \
+      }                                                                                                            \
+    }                                                                                                              \
+    for (; h < nh; ++h) {                                                                                          \
+      const uint32_t b = hitB[h];                                                                                  \
+      const double dg = hitDg[h];                                                                                  \
+      const double v0 = ax0 - lx0[b] + 1e-6;                                                                       \
+      const double v1 = ax1 - lx1[b] + 1e-6;                                                                       \
+      const double v2 = ax2 - lx2[b] + 1e-6;                                                                       \
+      const double dp = sqrtNonNeg(D2_SCALAR(v0, v1, v2));                                                         \
+      const double del = std::fabs(dg - dp);                                                                       \
+      const double exArg[4] = {-(0.5 - del), -(1.0 - del), -(2.0 - del), -(4.0 - del)};                            \
+      double exVal[4];                                                                                             \
+      B2_DIFF_EXP4_TAIL(exArg, exVal)                                                                              \
+      double e = 0;                                                                                                \
+      if constexpr (WantDx) {                                                                                      \
+        double de = 0;                                                                                             \
+        for (int q = 0; q < 4; ++q) {                                                                              \
+          const double s = 1.0 / (1.0 + exVal[q]);                                                                 \
+          e += s / 4.0;                                                                                            \
+          de -= s * (1.0 - s) / 4.0;                                                                               \
+        }                                                                                                          \
+        eP[h] = e;                                                                                                 \
+        if (dp != 0 && dp != dg) {                                                                                 \
+          const double g0 = de * (dp > dg ? 1.0 : -1.0);                                                           \
+          mbP[gCnt] = b;                                                                                           \
+          u0P[gCnt] = -scale * g0 * v0 / dp;                                                                       \
+          u1P[gCnt] = -scale * g0 * v1 / dp;                                                                       \
+          u2P[gCnt] = -scale * g0 * v2 / dp;                                                                       \
+          ++gCnt;                                                                                                  \
+        }                                                                                                          \
+      } else {                                                                                                     \
+        (void)mbP; (void)u0P; (void)u1P; (void)u2P;                                                                \
+        for (int q = 0; q < 4; ++q) e += (1.0 / (1.0 + exVal[q])) / 4.0;                                           \
+        eP[h] = e;                                                                                                 \
+      }                                                                                                            \
+    }                                                                                                              \
+    return gCnt;                                                                                                   \
+  }
+
+B2_DIFF_DEFINE_AVX512_KERNELS(NoFma, B2_DIFF_D2_512_NOFMA, B2_DIFF_D2_SCALAR_NOFMA)
+B2_DIFF_DEFINE_AVX512_KERNELS(Fma, B2_DIFF_D2_512_FMA, B2_DIFF_D2_SCALAR_FMA)
+B2_DIFF_DEFINE_AVX2_KERNELS(NoFma, B2_DIFF_D2_256_NOFMA, B2_DIFF_D2_SCALAR_NOFMA)
+B2_DIFF_DEFINE_AVX2_KERNELS(Fma, B2_DIFF_D2_256_FMA, B2_DIFF_D2_SCALAR_FMA)
+
+__attribute__((noinline, target("avx512f") B2_DIFF_NO_CONTRACT_ATTR))
+static void scatterDiffRowAvx512(const double* __restrict__ up, const uint32_t* __restrict__ mb,
+                                 size_t pos, size_t end, double denLddt,
+                                 double* __restrict__ dxa, uint32_t a) noexcept {
+  B2_DIFF_CLANG_FP_CONTRACT_OFF
+  const __m512d vden = _mm512_set1_pd(denLddt);
+  double dla = dxa[a];
+  for (; pos + 8 <= end; pos += 8) {
+    alignas(64) double gs[8];
+    _mm512_store_pd(gs, _mm512_div_pd(_mm512_loadu_pd(up + pos), vden));
+    dla += gs[0]; dxa[mb[pos + 0]] -= gs[0];
+    dla += gs[1]; dxa[mb[pos + 1]] -= gs[1];
+    dla += gs[2]; dxa[mb[pos + 2]] -= gs[2];
+    dla += gs[3]; dxa[mb[pos + 3]] -= gs[3];
+    dla += gs[4]; dxa[mb[pos + 4]] -= gs[4];
+    dla += gs[5]; dxa[mb[pos + 5]] -= gs[5];
+    dla += gs[6]; dxa[mb[pos + 6]] -= gs[6];
+    dla += gs[7]; dxa[mb[pos + 7]] -= gs[7];
+  }
+  for (; pos < end; ++pos) {
+    const double g = up[pos] / denLddt;
+    dla += g;
+    dxa[mb[pos]] -= g;
+  }
+  dxa[a] = dla;
+}
+
+__attribute__((noinline, target("avx2") B2_DIFF_NO_CONTRACT_ATTR))
+static void scatterDiffRowAvx2(const double* __restrict__ up, const uint32_t* __restrict__ mb,
+                               size_t pos, size_t end, double denLddt,
+                               double* __restrict__ dxa, uint32_t a) noexcept {
+  B2_DIFF_CLANG_FP_CONTRACT_OFF
+  const __m256d vden = _mm256_set1_pd(denLddt);
+  double dla = dxa[a];
+  for (; pos + 4 <= end; pos += 4) {
+    alignas(32) double gs[4];
+    _mm256_store_pd(gs, _mm256_div_pd(_mm256_loadu_pd(up + pos), vden));
+    dla += gs[0]; dxa[mb[pos + 0]] -= gs[0];
+    dla += gs[1]; dxa[mb[pos + 1]] -= gs[1];
+    dla += gs[2]; dxa[mb[pos + 2]] -= gs[2];
+    dla += gs[3]; dxa[mb[pos + 3]] -= gs[3];
+  }
+  for (; pos < end; ++pos) {
+    const double g = up[pos] / denLddt;
+    dla += g;
+    dxa[mb[pos]] -= g;
+  }
+  dxa[a] = dla;
+}
+
+#undef B2_DIFF_DEFINE_AVX512_KERNELS
+#undef B2_DIFF_DEFINE_AVX2_KERNELS
+#undef B2_DIFF_EXP8_VEC_AVX512
+#undef B2_DIFF_EXP4_VEC_AVX2
+#undef B2_DIFF_EXP4_TAIL
+#undef B2_DIFF_D2_512_NOFMA
+#undef B2_DIFF_D2_512_FMA
+#undef B2_DIFF_D2_256_NOFMA
+#undef B2_DIFF_D2_256_FMA
+#undef B2_DIFF_D2_SCALAR_NOFMA
+#undef B2_DIFF_D2_SCALAR_FMA
+#undef B2_DIFF_NO_CONTRACT_ATTR
+#undef B2_DIFF_CLANG_FP_CONTRACT_OFF
+
+#endif
+#endif
+
 // 0-ULP bit-identical crossEntropy using Ziv-certified SIMD exp (AVX-512 / AVX2 / NEON) and branchless SIMD gradient update.
 template <class R>
 inline double crossEntropyFast(const R* __restrict__ lg, int K, int bin, double scale, double* __restrict__ g) {
@@ -1057,10 +1919,16 @@ struct DiffusionWeights { double dna = 5, rna = 5, ligand = 10, sigmaData = 16, 
 // Boltz-2's own below) computes 1 - lddt and adds its scaled gradient - of3dev::SmoothLddt on the device, whose eps
 // are OpenFold3's (test-boltz2loss says by how much that moves it)
 
-inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
-                               const std::vector<double>& gm, double sigma, const DiffusionWeights& W,
-                               std::vector<double>* dx, double scale = 1,
-                               const std::function<double(double, std::vector<double>*)>& smoothLddt = {}) {
+#if defined(LF_GRAD_B2_DIFF_HOST) && LF_GRAD_B2_DIFF_HOST && !defined(LF_GRAD_B2_DIFF_HOST_IMPL)
+Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
+                        const std::vector<double>& gm, double sigma, const DiffusionWeights& W,
+                        std::vector<double>* dx, double scale = 1,
+                        const std::function<double(double, std::vector<double>*)>& smoothLddt = {});
+#else
+B2_DIFF_API Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, const std::vector<double>& xt,
+                                    const std::vector<double>& gm, double sigma, const DiffusionWeights& W,
+                                    std::vector<double>* dx, double scale = 1,
+                                    const std::function<double(double, std::vector<double>*)>& smoothLddt = {}) {
   Diffusion D;
   if (!B.L || B.L->n <= 0 || B.L->dense <= 0) {
     if (B.L && B.L->n == 0 && B.L->dense > 0) {
@@ -1167,13 +2035,11 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
     } else {
       // Exact 15.0625 A (241/16) voxels: +-1 cells cover 15.0 A (protein/ligand) and +-2 cells cover 30.125 > 30.0 A (nucleotide).
       constexpr double invCell = 16.0 / 241.0;
-      struct Vox { int64_t cx, cy, cz; int start, count; };
-      struct CellAtom { double x, y, z; uint32_t b; };
       size_t hcap = 64;
       while (hcap < M * 2u + 16u) hcap <<= 1;
       const size_t hmask = hcap - 1;
       std::vector<uint32_t> htab(hcap, 0u);
-      std::vector<Vox> buckets;
+      std::vector<detail::DiffVox> buckets;
       buckets.reserve(M / 4 + 16);
       std::vector<int> atomBid(M, -1);
 
@@ -1203,12 +2069,20 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
       }
       int totalFin = 0;
       for (auto& bk : buckets) { bk.start = totalFin; totalFin += bk.count; bk.count = 0; }
-      std::vector<CellAtom> cellAtoms((size_t)totalFin);
+      // SoA voxel coordinates + indices with 8-lane zero tail padding for safe unmasked AVX-512/AVX2 loads.
+      std::vector<double> cTx((size_t)totalFin + 8, 0.0);
+      std::vector<double> cTy((size_t)totalFin + 8, 0.0);
+      std::vector<double> cTz((size_t)totalFin + 8, 0.0);
+      std::vector<uint32_t> cB((size_t)totalFin + 8, 0u);
       for (size_t b = 0; b < M; ++b) {
         const int bid = atomBid[b];
         if (bid >= 0) {
           auto& bk = buckets[(size_t)bid];
-          cellAtoms[(size_t)(bk.start + bk.count++)] = {lxt0[b], lxt1[b], lxt2[b], (uint32_t)b};
+          const size_t dst = (size_t)(bk.start + bk.count++);
+          cTx[dst] = lxt0[b];
+          cTy[dst] = lxt1[b];
+          cTz[dst] = lxt2[b];
+          cB[dst] = (uint32_t)b;
         }
       }
 
@@ -1266,9 +2140,24 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
       std::atomic<size_t> nextBlk{0};
       const bool wantDx = (dx != nullptr);
 
+      const int simdMode = detail::diffSimdMode();
+
       of3::runLossParts(T, [&](int) {
-        std::vector<std::pair<uint32_t, double>> hits;
-        hits.reserve(1024);
+        detail::PodBuf<uint32_t> hitB, tmpB;
+        detail::PodBuf<double> hitDg, tmpDg;
+        std::vector<uint64_t> hitMask(M <= 8192 ? (M + 63) / 64 : 0, 0ull);
+        std::vector<double> hitDgDense(M <= 8192 ? M : 0);
+        hitB.reserveExtra(1024);
+        hitDg.reserveExtra(1024);
+        const bool zivOk = detail::zivExpOk();
+        const detail::DiffVox* const bkData = buckets.data();
+        const double* const cTxP = cTx.data();
+        const double* const cTyP = cTy.data();
+        const double* const cTzP = cTz.data();
+        const uint32_t* const cBP = cB.data();
+        const double* const lx0P = lx0.data();
+        const double* const lx1P = lx1.data();
+        const double* const lx2P = lx2.data();
         while (true) {
           const size_t blk = nextBlk.fetch_add(1, std::memory_order_relaxed);
           if (blk >= nBlk) break;
@@ -1285,75 +2174,65 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
             const int* nbs = nuc ? nbr2Ids.data() : nbr1Ids.data();
             const int nb0 = nuc ? nbr2Off[(size_t)bidA] : nbr1Off[(size_t)bidA];
             const int nb1 = nuc ? nbr2Off[(size_t)bidA + 1] : nbr1Off[(size_t)bidA + 1];
-            hits.clear();
-            for (int ni = nb0; ni < nb1; ++ni) {
-              const auto& bk = buckets[(size_t)nbs[ni]];
-              const CellAtom* ptr = cellAtoms.data() + bk.start;
-              const int cntB = bk.count;
-              for (int p = 0; p < cntB; ++p) {
-                const uint32_t b = ptr[p].b;
-                if (b == (uint32_t)a) continue;
-                const double d0 = axt0 - ptr[p].x;
-                const double d1 = axt1 - ptr[p].y;
-                const double d2 = axt2 - ptr[p].z;
-                double sq = 0;
-                sq += d0 * d0;
-                sq += d1 * d1;
-                sq += d2 * d2;
-                if (sq <= cut2) {
-                  const double dg = detail::sqrtNonNeg(sq);
-                  if (dg < cut) hits.push_back({b, dg});
-                }
-              }
+            hitB.clear();
+            hitDg.clear();
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__GNUC__) && !defined(__CUDACC__)
+            if (simdMode == 4) {
+              detail::scanDiffNbrsAvx512Fma(axt0, axt1, axt2, (uint32_t)a, cut, cut2,
+                                            bkData, nbs, nb0, nb1, cTxP, cTyP, cTzP, cBP, hitB, hitDg);
+            } else if (simdMode == 2) {
+              detail::scanDiffNbrsAvx512NoFma(axt0, axt1, axt2, (uint32_t)a, cut, cut2,
+                                              bkData, nbs, nb0, nb1, cTxP, cTyP, cTzP, cBP, hitB, hitDg);
+            } else if (simdMode == 3) {
+              detail::scanDiffNbrsAvx2Fma(axt0, axt1, axt2, (uint32_t)a, cut, cut2,
+                                          bkData, nbs, nb0, nb1, cTxP, cTyP, cTzP, cBP, hitB, hitDg);
+            } else if (simdMode == 1) {
+              detail::scanDiffNbrsAvx2NoFma(axt0, axt1, axt2, (uint32_t)a, cut, cut2,
+                                            bkData, nbs, nb0, nb1, cTxP, cTyP, cTzP, cBP, hitB, hitDg);
+            } else
+#endif
+            {
+              detail::scanDiffNbrsScalar(axt0, axt1, axt2, (uint32_t)a, cut, cut2,
+                                         bkData, nbs, nb0, nb1, cTxP, cTyP, cTzP, cBP, hitB, hitDg);
             }
-            if (hits.empty()) continue;
-            if (nb1 - nb0 > 1) {
-              std::sort(hits.begin(), hits.end(), [](const auto& p, const auto& q) { return p.first < q.first; });
-            }
+            const size_t nh = hitB.n;
+            if (nh == 0) continue;
+            if (nb1 - nb0 > 1) detail::sortDiffHits(hitB, hitDg, tmpB, tmpDg, hitMask, hitDgDense, M);
             const double ax0 = lx0[a], ax1 = lx1[a], ax2 = lx2[a];
-            const size_t nh = hits.size();
             double* __restrict__ eP = out.e.reserveExtra(nh);
             uint32_t* __restrict__ mbP = wantDx ? out.mb.reserveExtra(nh) : nullptr;
             double* __restrict__ u0P = wantDx ? out.u0.reserveExtra(nh) : nullptr;
             double* __restrict__ u1P = wantDx ? out.u1.reserveExtra(nh) : nullptr;
             double* __restrict__ u2P = wantDx ? out.u2.reserveExtra(nh) : nullptr;
             uint32_t gCnt = 0;
-            const bool zivOk = detail::zivExpOk();
-            for (size_t h = 0; h < nh; ++h) {
-              const uint32_t b = hits[h].first;
-              const double dg = hits[h].second;
-              const double v0 = ax0 - lx0[b] + 1e-6;
-              const double v1 = ax1 - lx1[b] + 1e-6;
-              const double v2 = ax2 - lx2[b] + 1e-6;
-              double dp2 = 0;
-              dp2 += v0 * v0;
-              dp2 += v1 * v1;
-              dp2 += v2 * v2;
-              const double dp = detail::sqrtNonNeg(dp2);
-              const double del = std::fabs(dg - dp);
-              const double exArg[4] = {-(0.5 - del), -(1.0 - del), -(2.0 - del), -(4.0 - del)};
-              double exVal[4];
-              detail::exp4Fast(exArg, exVal, zivOk);
-              double e = 0, de = 0;
-              if (wantDx) {
-                for (int q = 0; q < 4; ++q) {
-                  const double s = 1.0 / (1.0 + exVal[q]);
-                  e += s / 4.0;
-                  de -= s * (1.0 - s) / 4.0;
-                }
-                eP[h] = e;
-                if (dp != 0 && dp != dg) {
-                  const double g0 = de * (dp > dg ? 1.0 : -1.0);
-                  mbP[gCnt] = b;
-                  u0P[gCnt] = -scale * g0 * v0 / dp;
-                  u1P[gCnt] = -scale * g0 * v1 / dp;
-                  u2P[gCnt] = -scale * g0 * v2 / dp;
-                  ++gCnt;
-                }
-              } else {
-                for (int q = 0; q < 4; ++q) e += (1.0 / (1.0 + exVal[q])) / 4.0;
-                eP[h] = e;
-              }
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__GNUC__) && !defined(__CUDACC__)
+            if (simdMode == 4) {
+              gCnt = wantDx ? detail::evalDiffHitsAvx512Fma<true>(ax0, ax1, ax2, scale, zivOk, lx0P, lx1P, lx2P,
+                                                                  hitB.p, hitDg.p, nh, eP, mbP, u0P, u1P, u2P)
+                            : detail::evalDiffHitsAvx512Fma<false>(ax0, ax1, ax2, scale, zivOk, lx0P, lx1P, lx2P,
+                                                                   hitB.p, hitDg.p, nh, eP, mbP, u0P, u1P, u2P);
+            } else if (simdMode == 2) {
+              gCnt = wantDx ? detail::evalDiffHitsAvx512NoFma<true>(ax0, ax1, ax2, scale, zivOk, lx0P, lx1P, lx2P,
+                                                                    hitB.p, hitDg.p, nh, eP, mbP, u0P, u1P, u2P)
+                            : detail::evalDiffHitsAvx512NoFma<false>(ax0, ax1, ax2, scale, zivOk, lx0P, lx1P, lx2P,
+                                                                     hitB.p, hitDg.p, nh, eP, mbP, u0P, u1P, u2P);
+            } else if (simdMode == 3) {
+              gCnt = wantDx ? detail::evalDiffHitsAvx2Fma<true>(ax0, ax1, ax2, scale, zivOk, lx0P, lx1P, lx2P,
+                                                                hitB.p, hitDg.p, nh, eP, mbP, u0P, u1P, u2P)
+                            : detail::evalDiffHitsAvx2Fma<false>(ax0, ax1, ax2, scale, zivOk, lx0P, lx1P, lx2P,
+                                                                 hitB.p, hitDg.p, nh, eP, mbP, u0P, u1P, u2P);
+            } else if (simdMode == 1) {
+              gCnt = wantDx ? detail::evalDiffHitsAvx2NoFma<true>(ax0, ax1, ax2, scale, zivOk, lx0P, lx1P, lx2P,
+                                                                  hitB.p, hitDg.p, nh, eP, mbP, u0P, u1P, u2P)
+                            : detail::evalDiffHitsAvx2NoFma<false>(ax0, ax1, ax2, scale, zivOk, lx0P, lx1P, lx2P,
+                                                                   hitB.p, hitDg.p, nh, eP, mbP, u0P, u1P, u2P);
+            } else
+#endif
+            {
+              gCnt = wantDx ? detail::evalDiffHitsScalar<true>(ax0, ax1, ax2, scale, zivOk, lx0P, lx1P, lx2P,
+                                                               hitB.p, hitDg.p, nh, eP, mbP, u0P, u1P, u2P)
+                            : detail::evalDiffHitsScalar<false>(ax0, ax1, ax2, scale, zivOk, lx0P, lx1P, lx2P,
+                                                                hitB.p, hitDg.p, nh, eP, mbP, u0P, u1P, u2P);
             }
             out.e.n += nh;
             if (wantDx && gCnt > 0) {
@@ -1394,24 +2273,35 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
             for (const auto& rs : out.rows) {
               const uint32_t a = rs.a;
               const size_t end = pos + rs.count;
-              double dla = dxa[a];
-              for (; pos + 4 <= end; pos += 4) {
-                const double g0 = up[pos + 0] / denLddt;
-                const double g1 = up[pos + 1] / denLddt;
-                const double g2 = up[pos + 2] / denLddt;
-                const double g3 = up[pos + 3] / denLddt;
-                const uint32_t m0 = mb[pos + 0], m1 = mb[pos + 1], m2 = mb[pos + 2], m3 = mb[pos + 3];
-                dla += g0; dxa[m0] -= g0;
-                dla += g1; dxa[m1] -= g1;
-                dla += g2; dxa[m2] -= g2;
-                dla += g3; dxa[m3] -= g3;
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__GNUC__) && !defined(__CUDACC__)
+              if (simdMode == 4 || simdMode == 2) {
+                detail::scatterDiffRowAvx512(up, mb, pos, end, denLddt, dxa, a);
+                pos = end;
+              } else if (simdMode == 3 || simdMode == 1) {
+                detail::scatterDiffRowAvx2(up, mb, pos, end, denLddt, dxa, a);
+                pos = end;
+              } else
+#endif
+              {
+                double dla = dxa[a];
+                for (; pos + 4 <= end; pos += 4) {
+                  const double g0 = up[pos + 0] / denLddt;
+                  const double g1 = up[pos + 1] / denLddt;
+                  const double g2 = up[pos + 2] / denLddt;
+                  const double g3 = up[pos + 3] / denLddt;
+                  const uint32_t m0 = mb[pos + 0], m1 = mb[pos + 1], m2 = mb[pos + 2], m3 = mb[pos + 3];
+                  dla += g0; dxa[m0] -= g0;
+                  dla += g1; dxa[m1] -= g1;
+                  dla += g2; dxa[m2] -= g2;
+                  dla += g3; dxa[m3] -= g3;
+                }
+                for (; pos < end; ++pos) {
+                  const double g = up[pos] / denLddt;
+                  dla += g;
+                  dxa[mb[pos]] -= g;
+                }
+                dxa[a] = dla;
               }
-              for (; pos < end; ++pos) {
-                const double g = up[pos] / denLddt;
-                dla += g;
-                dxa[mb[pos]] -= g;
-              }
-              dxa[a] = dla;
             }
           }
         };
@@ -1436,6 +2326,8 @@ inline Diffusion diffusionLoss(const Layout& B, const std::vector<double>& x, co
   D.total = W.mse * lw * D.mse + D.lddt;
   return D;
 }
+#undef B2_DIFF_API
+#endif
 
 // ---------------------------------------------------------------- distogram (distogram_loss, one conformer)
 inline int clampBin(double v, int K) {
