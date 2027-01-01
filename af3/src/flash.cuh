@@ -1595,6 +1595,12 @@ __global__ void flashGridF32Generic(const float* __restrict__ qkvg, const float*
 template <int D, int WARPS, int BK, int MT = 2, int RR = 1> __host__ __device__ constexpr size_t fa2Stage() {
   return (size_t)RR * 2 * BK * fa2Ldk<D>() * 2 + (size_t)(16 * MT * WARPS) * (BK + 8) * 2;
 }
+#ifndef LF_FA2_A16
+#define LF_FA2_A16 1
+#endif
+// Shared with flash2RA16(): four blocks including the driver reserve.
+constexpr size_t FA2_A16_MIN_PER_SM = 4 * (1024 +
+    std::max(2 * fa2Stage<32, 2, 48, 2, 2>(), (size_t)2 * 2 * 16 * 2 * (32 + 8) * 2));
 // (4 warps a block - every shipped form - asks the compiler for three blocks an SM, which it reached anyway at 168 registers:
 // its schedule moves, --bench-grid 1.20 -> 1.19 ms at 1,000 tokens, 4.60 -> 4.51 at 2,000, 40.1 -> 39.4 at 6,000, byte-
 // identical; four blocks spill, 4-8% slower; 32-key tiles at four or five blocks an SM are 3% and 40% behind at 4,000)
@@ -1655,6 +1661,20 @@ __global__ void __launch_bounds__(WARPS * RR * 32, fa2LaunchMinBlocks<D, WARPS, 
     size_t rowStride, size_t posStride, size_t outRowStride, size_t outPosStride, int sw)
 #if LF_OWN(3)
 {
+#if defined(LF_AF3_MAIN_TU)
+  // AF3's 32-wide grid. flashRegStaged() needs cc < 8.0, fa2Bk32() needs
+  // 8.9 or 12.x and go12::on() needs 8.9 or 12.x. Keep the standalone probes.
+  if constexpr (LF_ON_SM90A && D == 32 && WARPS == 2 && MT == 2 && RR == 2 && !NB) {
+    if constexpr (ONE || (BK == 32 && SPEC && A16)) LF_TRAP
+#if LF_GATE_OUT_SM12
+    if constexpr (NOGATE) LF_TRAP
+#endif
+    // flash2RA16() fits four blocks and fg2rl2Retry() excludes cc 9.0.
+    // LF_FA2_A16=0 still needs both f32 fallbacks on Hopper.
+    if constexpr (SPEC && !A16 && (BK == 48 || BK == 64) && LF_FA2_A16 &&
+                  FA2_A16_MIN_PER_SM <= 228 * 1024) LF_TRAP
+  }
+#endif
 #if LF_GRID48_FIXED80
   if constexpr (GRID48) {
     static_assert(D == 32 && BK == 48 && WARPS == 2 && RR == 2 && MT == 2 && !NB && !ONE && SPEC && A16);
@@ -3320,16 +3340,12 @@ inline bool flash2RWideKeys() {
 // cc 121 GB10) compiled natively (ptxVersion >= 120), fitBlocks relaxes A16 launch_bounds to 2 blk/SM (188 regs, 0 spills,
 // BK=48) or 3 blk/SM (149 regs, 0 spills, BK=32). Attention-internal f16 accumulation (the precision policy's allowance).
 // --define=LF_FA2_A16=0: never; --define=LF_FA2_A16_SM12=0: off on sm_12x
-#ifndef LF_FA2_A16
-#define LF_FA2_A16 1
-#endif
 inline bool flash2RA16() {
   static const bool on = [] {
     int dev = 0, perSm = 0; CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&perSm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
-    const size_t block = std::max(2 * fa2Stage<32, 2, 48, 2, 2>(), (size_t)2 * 2 * 16 * 2 * (32 + 8) * 2);
     if (!LF_FA2_A16) return false;
-    if ((size_t)perSm >= 4 * (block + 1024)) return true;
+    if ((size_t)perSm >= FA2_A16_MIN_PER_SM) return true;
     if constexpr (LF_FA2_A16_SM89 != 0) {
       const int cc = ccOf();
       if (cc == 89) {
