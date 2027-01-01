@@ -1033,28 +1033,22 @@ __global__ void __launch_bounds__(128, 4) triLse16AttnK(
   int nextVk = 0;
   auto prefetchAny = [&](int it) {
 #if LF_TRICENT16
-    const int nTiles = (int)sKb[MAX_NK16];
-    const int nk16L  = nk16;
-    const int q0L    = q0;
-    const size_t WDL = WD;
-    const size_t W4L = W4;
-    const half* biasHeadL = biasHead;
     if (it < nTiles) {
       const int kBase = (int)sKb[it] * BK;
       nextVk = min(BK, n - kBase);
       if (kvKey < nextVk) {
-        const half* kp = kvBasePtr + (size_t)(kBase + kvKey) * W4L + WDL + kvCol;
+        const half* kp = kvBasePtr + (size_t)(kBase + kvKey) * W4 + WD + kvCol;
         regK = *reinterpret_cast<const uint4*>(kp);
-        regV = *reinterpret_cast<const uint4*>(kp + WDL);
+        regV = *reinterpret_cast<const uint4*>(kp + WD);
       } else {
         regK = make_uint4(0u, 0u, 0u, 0u);
         regV = make_uint4(0u, 0u, 0u, 0u);
       }
       if (bRowOk && bc + 8 <= nextVk) {
-        regB = *reinterpret_cast<const uint4*>(biasHeadL + (size_t)(q0L + bq) * (size_t)biasStride + kBase + bc);
+        regB = *reinterpret_cast<const uint4*>(biasHead + (size_t)(q0 + bq) * (size_t)biasStride + kBase + bc);
       } else if (bRowOk && bc < nextVk) {
         alignas(16) half tmp[8];
-        const half* bp = biasHeadL + (size_t)(q0L + bq) * (size_t)biasStride + kBase + bc;
+        const half* bp = biasHead + (size_t)(q0 + bq) * (size_t)biasStride + kBase + bc;
 #pragma unroll
         for (int i = 0; i < 8; ++i) tmp[i] = (bc + i < nextVk) ? bp[i] : __float2half(-INFINITY);
         memcpy(&regB, tmp, sizeof(regB));
