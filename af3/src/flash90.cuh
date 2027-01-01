@@ -336,7 +336,7 @@ inline uint32_t spSelEnv(bool is8 = true, int n = -1) {
     const uint32_t x = (uint32_t)strtoul(e, nullptr, 0);
     return x ? (x | 1u) : 0u;
   }();
-  return set ? ev : (is8 ? 0x13u : ((spLate16Env() == 3 && (n < 0 || n >= spLate16MinNEnv())) ? 0x0Bu : 0x03u));
+  return set ? ev : (is8 ? 0x03u : ((spLate16Env() == 3 && (n < 0 || n >= spLate16MinNEnv())) ? 0x0Bu : 0x03u));
 }
 inline bool spReuse() { return spSelEnv() != 0u && spModeEnv() == 2 && spLm64Env() <= 0; }
 inline LF_TLS bool SPARSE_SELECT_PASS = true;
