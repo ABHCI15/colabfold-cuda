@@ -67,11 +67,18 @@ inline int diffusionFlag(const char* f, DiffusionOptions& o) {
   if (!strcmp(f, "--update=multistep")) { o.exponential = o.multistep = true; o.given = true; return 1; }
   if (value("--schedule=", "karras", "geometric", o.geometric)) {
     if (bad) return -1;
+    o.splitAt = 0; o.splitAbove = 0;
     o.scheduleGiven = o.given = true; return 1;
   }
   if (value("--update=", "euler", "exponential", o.exponential)) {
     if (bad) return -1;
-    o.multistep = false; o.given = true; return 1;
+    o.multistep = false;
+#if LF_ALGO_PHI_TAPER
+    o.msWeightMode = 0;
+    o.phiP = 1.0;
+    o.termW0Sigma = 0.0;
+#endif
+    o.given = true; return 1;
   }
   if (!strcmp(f, "--no-churn")) { o.churn = false; o.given = true; return 1; }
   if (!strncmp(f, "--step-scale=", 13)) {
