@@ -5549,7 +5549,7 @@ inline bool flash8hSm12Dispatch(const half* qkvg, const uint8_t* K8, const uint8
     }
   }
 #endif
-#if LF_FLASH8H_BFW_SM12 && defined(LF_AF3_MAIN_TU)
+#if LF_FLASH8H_BFW_SM12 && (defined(LF_AF3_MAIN_TU) || LF_AF2_FLASH8H_BFW_SM12)
   if (((ccOf() == 120 && gemm16Sms() >= LF_FLASH8H_BFW_SM12_SMS) || (LF_FLASH8H_BFW_SM121 && ccOf() == 121)) &&
       !qBias && heads > 0 && (NK & 63) == 0 && fitsSmem(flash8_ada::SMEM_H16)) {
     const int q64 = (n + 63) >> 6;

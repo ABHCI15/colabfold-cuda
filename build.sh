@@ -1078,6 +1078,11 @@ for port in "${ports[@]}"; do
   # (af2 links omm's relax - AlphaFold2's amber relax, cf-af2 --relax - as a unit of its own: the CUDA backend in
   # omm/relax, the shared code in cpp/relax, both on its include path)
   [ "$port" != af2 ] || others+=("$here/omm/relax/relax_lib.cu" "${af2_hopper[@]}")
+  if [ "$port" = af2 ]; then
+    case " ${defines[*]-} ${NVCC_PREPEND_FLAGS-} ${NVCC_APPEND_FLAGS-} " in
+      *"-DLF_AF2_FLASH8H_BFW_SM12=1 "*|*"-DLF_AF2_FLASH8H_BFW_SM12 "*) others+=("$here/af3/src/flash8_ada_tu.cu") ;;
+    esac
+  fi
   # Overlap source-tree preparation (host_cut, device_cut, optin_units) before launching compiles.
   port_kcut=""; kcut_pid=""; dcut_pid=""; optin_pid=""; optin_out="$job_dir/dormant.$port"
   if [ -n "$use_cut" ]; then
@@ -1169,7 +1174,7 @@ for port in "${ports[@]}"; do
         af2:af2_msa8_12_tu.cu|af2:af2fp8gemm12_tu.cu|af2:af2msatr12_tu.cu|af2:af2opm12_tu.cu|af2:af2pairtr12_tu.cu|\
         ef2:ef2mx8_tu.cu|rfd4p:triin8_12_tu.cu)
           [ -z "$omit_sm120" ] || continue ;;
-        af3:f8l128_tu.cu|af3:gin8h12_tu.cu|af3:flash8_ada_tu.cu|af3:gout_trans8h_ada_tu.cu|\
+        af3:f8l128_tu.cu|af3:gin8h12_tu.cu|af[23]:flash8_ada_tu.cu|af3:gout_trans8h_ada_tu.cu|\
         af2:af2_msa_ada_tu.cu|af2:af2_opm_ada_tu.cu|af2:af2flash8_12_tu.cu|af2:af2grid12_tu.cu|\
         ef2:ef2trans12_tu.cu)
           [ -z "$omit_sm89_120" ] || continue ;;
