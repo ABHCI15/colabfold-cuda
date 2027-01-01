@@ -105,8 +105,13 @@
 #include <cstdint>
 #include <type_traits>
 #include <cuda_fp16.h>
+#include "kshard.h"
 
 namespace ofoldFlash80 {
+
+// useW6FlashNow() admits only cc 80/86/87 in mode 2. An LP build
+// also accepts --ofold-w6-attn on later cards.
+static constexpr bool skipW6 = LF_NEVER_CC8 && LF_OFOLD_FLASH80_W6 == 2 && !LF_OFOLD_MOE_LP;
 
 #if LF_OFOLD_FLASH80_V2
 struct AttnP16 {
@@ -4052,6 +4057,7 @@ struct W6CertTileMap {
 __global__ void __launch_bounds__(256, 2)
 ofoldCertBiasSeedK(const half* __restrict__ biasH, long long bH, long long bQ,
                    uint16_t* __restrict__ seedOut, int Lq, int Lk, int H) {
+  if constexpr (skipW6) LF_TRAP
   const int qb = (int)blockIdx.x;
   const int h = (int)blockIdx.y;
   const int nq = (Lq + 127) >> 7;
@@ -4188,6 +4194,7 @@ __device__ __forceinline__ void w6StageOne64x64(
 template <bool HAS_MASK>
 __global__ void __launch_bounds__(256, 2)
 ofoldFlash80V2RR2K(ofoldFlash80::AttnP16 p) {
+  if constexpr (skipW6) LF_TRAP
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int D = 32, RR = 2, MT = 2, BK = 64, BQ = 128;
   constexpr uint32_t KV_BYTES = (uint32_t)(RR * 2 * BK * D * 2);  // 16,384 B
@@ -6289,6 +6296,7 @@ ofoldFlash80HaccRR2Bk32K(ofoldFlash80::AttnP16 p) {
 template <int DP, int WARPS, int MT, int BK, int STAGES, bool HAS_MASK, bool STAGE_B, int MIN_BLKS>
 __global__ void __launch_bounds__(WARPS * 32, MIN_BLKS)
 ofoldFlash80V2W6K(ofoldFlash80::AttnP16 p) {
+  if constexpr (skipW6) LF_TRAP
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   constexpr int NT = WARPS * 32;
   constexpr int BQ = WARPS * MT * 16;
@@ -7326,6 +7334,7 @@ ofoldFlash80HaccW6K(ofoldFlash80::AttnP16 p) {
 template <bool USE_HACC, bool HAS_MASK>
 __global__ void __launch_bounds__(64, 6)
 localAtomFlash80W6K(ofoldFlash80::AttnP16 p, int nw) {
+  if constexpr (skipW6) LF_TRAP
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   __shared__ __align__(16) half smem0[64 * 64];  // 8,192 B: K[0..63] -> V[64..127]
   __shared__ __align__(16) half smem1[64 * 64];  // 8,192 B: V[0..63] -> O staging
