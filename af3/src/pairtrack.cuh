@@ -6997,7 +6997,13 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
                           (lfmath::allowApprox() || (LF_GRID_PACK && LF_G256_4X4 && fl90::vsmoothWideOn() &&
                            !flashRegStaged() && !FLASH_QHI && !hasW(pre + ".outputProjectionBias"))) &&
                           fl90::gated4x4VScale(n, heads, D) != 1.f && ginw90::use(C, 4 * Wd, pairs, heads);
+#if LF_P2_GIN256_HACC
+    const bool p2Hacc256 = C == tri90::CZ && heads * 32 == C && D == 32 && !fp8TriHopper() &&
+                           ginw90::use(C, 4 * Wd, pairs, heads);
+    g256 = !rawBias && C == tri90::CZ && !packs256 && !p2Hacc256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && tri90::gridIn256Use(4 * Wd, pairs, heads);
+#else
     g256 = !rawBias && C == tri90::CZ && !packs256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && tri90::gridIn256Use(4 * Wd, pairs, heads);
+#endif
     gw90 = !rawBias && !g256 && (!streamNorm || g256Stream) && !mg::splitting(pair) && ginw90::use(C, 4 * Wd, pairs, heads);
   }
   const bool gFused = g256 || gw90;
@@ -7764,7 +7770,14 @@ void gridAttention(float* pair, const float* mask, int n, int C, int heads, int 
         }
 #endif
         const int nqProj = wqQk16 ? (3 * Wd) : (4 * Wd);
+#if LF_P2_GIN256_HACC && LF_P2_GIN256_QBYTES && defined(LF_AF3_MAIN_TU)
+        const bool p2Q8 = !g256 && C == tri90::CZ && heads * 32 == C && ginw90::P2_HACC256_MODEL &&
+                          !sparseAllowed() && approxAllowed(2) && fl90::trunkHacc16();
+        const float q8s = (!wqQk16 && LF_Q16_BYTES && ((bytes16::active() && (LF_Q16_BYTES_256 || !g256)) || p2Q8) &&
+                           gated16 && !g256K8 && vs != 1.f && D == 32 && lfmath::allowApprox()) ? scale * LOG2E : 0.f;
+#else
         const float q8s = (!wqQk16 && LF_Q16_BYTES && bytes16::active() && (LF_Q16_BYTES_256 || !g256) && gated16 && !g256K8 && vs != 1.f && D == 32 && lfmath::allowApprox()) ? scale * LOG2E : 0.f;
+#endif
 #if LF_BILINEAR_QK_D32_ANY
         fl90::QK32_ATTN = false;
 #endif
