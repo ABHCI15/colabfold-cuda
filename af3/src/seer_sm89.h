@@ -1,5 +1,13 @@
 // seer_sm89.h - Opt-in Ada (sm_89) Seer-Mean64 block-sparse pair attention (--fp8 --approx=2, 900..4096t).
 // Separate translation unit (seer_sm89_tu.cu); compiles to nothing when LF_SEER_SM89 == 0.
+// The dispatch in af3.cu wants more than the switch and the token range: the default precision path
+// (--fast is retired and ignored; the internal fast is set outside --f32), --spatt, approx level 2,
+// at least one recycle, a 128-wide pair with fp8Attn() -- still required even in a build that
+// includes LF_SEER_SM89_WIDE, whose alternative needs width 256 or 320 with a 32-wide head -- an
+// unsharded job carrying batch.asymId, and early stopping disabled.
+// A positive --recycle-tolerance turns this selector off, and other fast sparse paths with it. Before timing, check a
+// profile for the launch: seer_sm89::flash8hSeerSm89K, and on a 128-SM RTX 4090 with LF_SEER_SM89_FUSE_GIN also
+// seer_sm89::gridInP16SeerSm89K in place of emb12::queryK.
 #pragma once
 #ifndef LF_SEER_SM89
 #define LF_SEER_SM89 0
