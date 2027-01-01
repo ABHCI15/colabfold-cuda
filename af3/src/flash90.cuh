@@ -987,8 +987,18 @@ inline void oddQueries(const Params& p, int tiles) {
   else if (last > 32) mixedQueries<E8, 9, 48>(p);
   else if (last > 16) mixedQueries<E8, 9, 32>(p);
   else if (tiles == 5) mixedQueries<E8, 5>(p);
-  else if (tiles == 7) mixedQueries<E8, 7>(p);
-  else mixedQueries<E8, 9>(p);
+  else {
+    // oddQueries<false> sits under !(n <= 576 && stream16(n)) (n >= 321), so tiles in {7, 9} is unreachable;
+    // oddQueries<true> sits under !(n <= 576 && stream8(n)) (n >= 449), so tiles == 9 is unreachable.
+    if constexpr (E8) {
+      if (tiles == 7) { mixedQueries<true, 7>(p); return; }
+      fprintf(stderr, "flash90: unreachable oddQueries<true> (n=%d, tiles=%d)\n", p.n, tiles);
+      lfExit(1);
+    } else {
+      fprintf(stderr, "flash90: unreachable oddQueries<false> (n=%d, tiles=%d)\n", p.n, tiles);
+      lfExit(1);
+    }
+  }
 }
 // Resident bias for 769..832 (13 half tiles) and 833..896 (14 E4M3 tiles) on 114 SMs (H100A 04f2748 / 115d4ef6).
 template <bool E8, int LAST, int TILES = E8 ? 14 : 13>
@@ -1064,7 +1074,17 @@ inline void shortBias200(const Params& p, unsigned blocks) {
   };
   if (LF_SHORT200_HACC && q.approx && q.pvOvf) { go(std::integral_constant<int, 24>{}); return; }
   if constexpr (!E8) {
-    if (q.approx) { go(std::integral_constant<int, 17>{}); return; }
+    if (q.approx) {
+#if LF_SHORT200_HACC
+      // Unreachable: tu_run32 and the single-TU path always supply non-null pvOvf when q.approx is true
+      // (runStrided forbids GATE_OUT.in and cannot reach shortBias200).
+      fprintf(stderr, "flash90: unreachable shortBias200 approx without pvOvf (n=%d)\n", q.n);
+      lfExit(1);
+#else
+      go(std::integral_constant<int, 17>{});
+      return;
+#endif
+    }
   }
   go(std::integral_constant<int, 0>{});
 }
@@ -2855,9 +2875,9 @@ void runR(const half* qkvg, const half* bias, int stride, OT* out, int n, int he
             static const bool rbLong = true;
             if (rb && rbLong && n > 512 && n <= 13 * BK) {
               if (sms == 114 && heads == 4 && r == (size_t)n && n >= 593 && n <= 624) {
-                if (n <= 608) tenTiles<true, 32>(p, sms);
-                else tenTiles<true, 48>(p, sms);
-                continue;
+                // Unreachable: s8_4x2Env is fixed true and stream8(n) (n >= 449) already continued above.
+                fprintf(stderr, "flash90: unreachable tenTiles<true> (n=%d)\n", n);
+                lfExit(1);
               }
               if (sms == 114 && heads == 4 && n >= 721 && r >= 96) {
 #if defined(LF_FLASH90_LINKED) || defined(LF_FLASH90_TU)
